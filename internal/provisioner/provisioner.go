@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/url"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -127,13 +128,17 @@ func (s *Service) IsListedAnnouncement(ev nostr.Event) bool {
 }
 
 // linkedOwner returns the organization explicitly linked to this Nostr
-// identity by an existing repository mapping.
-func (s *Service) linkedOwner(ctx context.Context, npub, pubkey string) (string, bool, error) {
+// identity by an existing repository mapping. An identity with historical
+// mappings in several namespaces is ambiguous; preferredOwner, when given, is
+// consulted only then, so new repositories continue to be provisioned under
+// the identity's currently resolved namespace. A single link is always reused
+// as-is, without resolving a name.
+func (s *Service) linkedOwner(ctx context.Context, npub, pubkey string, preferredOwner func() string) (string, bool, error) {
 	mappings, err := s.store.ListMappings(ctx)
 	if err != nil {
 		return "", false, fmt.Errorf("list ownership links: %w", err)
 	}
-	owner := ""
+	var owners []string
 	for _, m := range mappings {
 		if m.Npub != npub || m.TenantHost != "" {
 			continue
@@ -144,10 +149,27 @@ func (s *Service) linkedOwner(ctx context.Context, npub, pubkey string) (string,
 		if m.Owner == "" {
 			return "", false, fmt.Errorf("stored ownership link for %s has no organization", npub)
 		}
-		if owner != "" && owner != m.Owner {
-			return "", false, fmt.Errorf("conflicting organization links for %s: %s and %s", npub, owner, m.Owner)
+		if !slices.Contains(owners, m.Owner) {
+			owners = append(owners, m.Owner)
 		}
-		owner = m.Owner
+	}
+	owner := ""
+	switch {
+	case len(owners) == 1:
+		owner = owners[0]
+	case len(owners) > 1:
+		if preferredOwner != nil {
+			preferred := preferredOwner()
+			for _, candidate := range owners {
+				if preferred != "" && strings.EqualFold(candidate, preferred) {
+					owner = candidate
+					break
+				}
+			}
+		}
+		if owner == "" {
+			return "", false, fmt.Errorf("conflicting organization links for %s: %s and %s", npub, owners[0], owners[1])
+		}
 	}
 	if owner != "" {
 		for _, m := range mappings {
@@ -320,6 +342,17 @@ func (s *Service) provisionFromAnnouncement(ctx context.Context, npub string, pu
 		// Try the source relay first (it just delivered this event, likely has kind 0 too).
 		relayURLs = append([]string{sourceRelay}, relayURLs...)
 	}
+	resolvedOwner := ""
+	resolveOwner := func() string {
+		if resolvedOwner == "" {
+			if localOnly {
+				resolvedOwner = pubkey[:min(39, len(pubkey))]
+			} else {
+				resolvedOwner = s.resolver.ResolveOrgName(ctx, pubkey, relayURLs)
+			}
+		}
+		return resolvedOwner
+	}
 
 	// A stored mapping is the explicit ownership link that permits an existing
 	// Gitea namespace to be reused. Without one, creation is strict and any
@@ -393,13 +426,13 @@ func (s *Service) provisionFromAnnouncement(ctx context.Context, npub string, pu
 			return placementErr
 		}
 		if !placed || errors.Is(placementErr, errTenantPlacementDeclined) {
-			orgName, orgLinked, err = s.linkedOwner(ctx, npub, pubkey)
+			orgName, orgLinked, err = s.linkedOwner(ctx, npub, pubkey, resolveOwner)
 			if err != nil {
 				return err
 			}
 		}
 	} else {
-		orgName, orgLinked, err = s.linkedOwner(ctx, npub, pubkey)
+		orgName, orgLinked, err = s.linkedOwner(ctx, npub, pubkey, resolveOwner)
 		if err != nil {
 			return err
 		}
@@ -407,11 +440,7 @@ func (s *Service) provisionFromAnnouncement(ctx context.Context, npub string, pu
 	if !orgLinked {
 		// Resolve a stable domain-qualified NIP-05 name, falling back to a
 		// collision-resistant hex prefix when no verified identifier exists.
-		if localOnly {
-			orgName = pubkey[:min(39, len(pubkey))]
-		} else {
-			orgName = s.resolver.ResolveOrgName(ctx, pubkey, relayURLs)
-		}
+		orgName = resolveOwner()
 	}
 
 	if s.cfg.GRASP05Enabled {
