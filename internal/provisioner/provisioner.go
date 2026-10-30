@@ -96,8 +96,11 @@ func (s *Service) lockRepo(npub, _ string) *sync.Mutex {
 }
 
 // linkedOwner returns the organization explicitly linked to this Nostr
-// identity by an existing repository mapping.
-func (s *Service) linkedOwner(ctx context.Context, npub, pubkey string) (string, bool, error) {
+// identity by an existing repository mapping. When preferredOwner is set, only
+// that namespace is selected; this lets identities with historical mappings in
+// multiple namespaces continue provisioning new repositories under their
+// currently resolved NIP-05 namespace.
+func (s *Service) linkedOwner(ctx context.Context, npub, pubkey, preferredOwner string) (string, bool, error) {
 	mappings, err := s.store.ListMappings(ctx)
 	if err != nil {
 		return "", false, fmt.Errorf("list ownership links: %w", err)
@@ -112,6 +115,9 @@ func (s *Service) linkedOwner(ctx context.Context, npub, pubkey string) (string,
 		}
 		if m.Owner == "" {
 			return "", false, fmt.Errorf("stored ownership link for %s has no organization", npub)
+		}
+		if preferredOwner != "" && !strings.EqualFold(m.Owner, preferredOwner) {
+			continue
 		}
 		if owner != "" && owner != m.Owner {
 			return "", false, fmt.Errorf("conflicting organization links for %s: %s and %s", npub, owner, m.Owner)
@@ -256,6 +262,13 @@ func (s *Service) provisionFromAnnouncement(ctx context.Context, npub string, pu
 		// Try the source relay first (it just delivered this event, likely has kind 0 too).
 		relayURLs = append([]string{sourceRelay}, relayURLs...)
 	}
+	resolvedOwner := ""
+	resolveOwner := func() string {
+		if resolvedOwner == "" {
+			resolvedOwner = s.resolver.ResolveOrgName(ctx, pubkey, relayURLs)
+		}
+		return resolvedOwner
+	}
 
 	// A stored mapping is the explicit ownership link that permits an existing
 	// Gitea namespace to be reused. Without one, creation is strict and any
@@ -307,13 +320,13 @@ func (s *Service) provisionFromAnnouncement(ctx context.Context, npub string, pu
 			return placementErr
 		}
 		if !placed || errors.Is(placementErr, errTenantPlacementDeclined) {
-			orgName, orgLinked, err = s.linkedOwner(ctx, npub, pubkey)
+			orgName, orgLinked, err = s.linkedOwner(ctx, npub, pubkey, resolveOwner())
 			if err != nil {
 				return err
 			}
 		}
 	} else {
-		orgName, orgLinked, err = s.linkedOwner(ctx, npub, pubkey)
+		orgName, orgLinked, err = s.linkedOwner(ctx, npub, pubkey, resolveOwner())
 		if err != nil {
 			return err
 		}
@@ -321,7 +334,7 @@ func (s *Service) provisionFromAnnouncement(ctx context.Context, npub string, pu
 	if !orgLinked {
 		// Resolve a stable domain-qualified NIP-05 name, falling back to a
 		// collision-resistant hex prefix when no verified identifier exists.
-		orgName = s.resolver.ResolveOrgName(ctx, pubkey, relayURLs)
+		orgName = resolveOwner()
 	}
 
 	s.logger.Info("resolved org ownership", "npub", npub, "org_name", orgName, "repo_name", repoName, "linked", orgLinked, "tenant_placed", tenantPlaced)
