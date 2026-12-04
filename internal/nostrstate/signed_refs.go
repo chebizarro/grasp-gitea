@@ -21,6 +21,23 @@ func ParseLegacySignedRefs(ev nostr.Event) (map[string]string, string, error) {
 	return parseSignedRefs(ev, true)
 }
 
+const ReflectedBranchPrefix = "grasp-reflected/"
+
+func IsReflectedBranch(branch string) bool {
+	return branch == strings.TrimSuffix(ReflectedBranchPrefix, "/") || strings.HasPrefix(branch, ReflectedBranchPrefix)
+}
+
+func ParseParitySignedRefs(ev nostr.Event) (map[string]string, string, error) {
+	for _, tag := range ev.Tags {
+		if len(tag) > 0 {
+			if name, ok := strings.CutPrefix(tag[0], "refs/heads/"); ok && IsReflectedBranch(name) {
+				return nil, "", fmt.Errorf("signed state cannot claim reflected heads")
+			}
+		}
+	}
+	return ParseSignedRefs(ev)
+}
+
 func parseSignedRefs(ev nostr.Event, legacyHEAD bool) (refs map[string]string, head string, err error) {
 	refs = map[string]string{}
 	seen := map[string]bool{}

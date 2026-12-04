@@ -89,7 +89,7 @@ func (s *SQLiteStore) AdmissionIntents(ctx context.Context) ([]AdmissionRecord, 
 
 // WriteAdmission atomically records a hold or an intent and the associated
 // visibility suppression. The caller owns the LMDB writer until finalization.
-func (s *SQLiteStore) WriteAdmission(ctx context.Context, a AdmissionRecord, hold *PurgatoryEvent, suppress []string) error {
+func (s *SQLiteStore) WriteAdmission(ctx context.Context, a AdmissionRecord, hold *PurgatoryEvent, suppress []string, hydrateAt ...time.Time) error {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
@@ -110,10 +110,26 @@ func (s *SQLiteStore) WriteAdmission(ctx context.Context, a AdmissionRecord, hol
 		if err != nil {
 			return err
 		}
+		var existed bool
+		if len(hydrateAt) != 0 {
+			if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM purgatory_events WHERE event_id=?)`, a.ID).Scan(&existed); err != nil {
+				return err
+			}
+		}
 		_, err = tx.ExecContext(ctx, `INSERT INTO purgatory_events (event_id,pubkey,kind,d_tag,event_json,event_created_at,required_shas,repo_path,accepted_at,coordinate,origin,expires_at)
   VALUES (?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(event_id) DO UPDATE SET coordinate=excluded.coordinate,repo_path=excluded.repo_path,expires_at=COALESCE(purgatory_events.expires_at,excluded.expires_at)`, a.ID, hold.Pubkey, a.Kind, hold.DTag, string(a.Raw), a.Created, shas, hold.RepoPath, hold.AcceptedAt, a.Coordinate, a.Origin, hold.AcceptedAt.Add(30*time.Minute).UnixMilli())
 		if err != nil {
 			return err
+		}
+		if len(hydrateAt) != 0 && !existed && a.Coordinate != "" {
+			if a.Kind == 30617 {
+				if _, err := tx.ExecContext(ctx, `INSERT INTO repo_lifecycle(coordinate,visibility,disposition) SELECT ?, 'pending', ? WHERE NOT EXISTS(SELECT 1 FROM repo_admission WHERE coordinate=? AND kind=30617 AND phase='active') ON CONFLICT(coordinate) DO NOTHING`, a.Coordinate, a.Disposition, a.Coordinate); err != nil {
+					return err
+				}
+			}
+			if err := queueHydration(ctx, tx, a.Coordinate, a.Generation, hydrateAt[0]); err != nil {
+				return err
+			}
 		}
 	}
 	for _, id := range suppress {
@@ -215,6 +231,11 @@ func (s *SQLiteStore) FinishAdmission(ctx context.Context, a AdmissionRecord, ba
 			return err
 		}
 		if _, err = tx.ExecContext(ctx, `UPDATE repo_admission SET phase='active',accepted_seq=? WHERE event_id=? AND phase='intent'`, seq, a.ID); err != nil {
+			return err
+		}
+	}
+	if a.Kind == 30617 {
+		if _, err = tx.ExecContext(ctx, `UPDATE repo_lifecycle SET visibility='active', active_announcement_id=? WHERE coordinate=? AND visibility='pending'`, a.ID, a.Coordinate); err != nil {
 			return err
 		}
 	}

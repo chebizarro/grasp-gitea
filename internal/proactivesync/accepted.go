@@ -9,13 +9,60 @@ import (
 
 	"fiatjaf.com/nostr"
 	"github.com/sharegap/grasp-gitea/internal/nostrstate"
+	"github.com/sharegap/grasp-gitea/internal/repoadmission"
 )
+
+// ApplyGitFeed applies accepted Git views. Hydration can replay the same
+// admitted revision; both paths share the current-admission placement gate.
+func (s *Service) ApplyGitFeed(ctx context.Context, admission *repoadmission.Service, item repoadmission.FeedItem) error {
+	if !item.Visible {
+		return nil
+	}
+	switch item.Event.Kind {
+	case nostr.KindRepositoryState:
+		return admission.WithCurrentState(ctx, item, func(path string) error {
+			heads, err := admission.ReflectedHeads(ctx, item.Coordinate)
+			if err != nil {
+				return err
+			}
+			return s.applyAdmittedState(ctx, path, item.Event, func(ref string) bool {
+				branch, ok := strings.CutPrefix(ref, "refs/heads/")
+				return heads[ref] || (ok && nostrstate.IsReflectedBranch(branch))
+			})
+		})
+	case nostr.KindGitPullRequest, nostr.KindGitPullRequestUpdate:
+		return admission.WithCurrentPR(ctx, item, func(path, oid string) error {
+			ref := "refs/nostr/" + item.Event.ID.Hex()
+			current, err := exec.CommandContext(ctx, "git", "--git-dir", path, "for-each-ref", "--format=%(objectname) %(symref)", ref).Output()
+			if err != nil {
+				return err
+			}
+			if len(current) == 0 || string(current) == oid+" \n" {
+				if err := admission.TrackPRRef(ctx, item.Coordinate, item.Event.ID.Hex(), oid); err != nil {
+					return err
+				}
+			}
+			if string(current) == oid+" \n" {
+				return nil
+			}
+			if len(current) != 0 {
+				return fmt.Errorf("ref %s already exists with a different tip", ref)
+			}
+			return exec.CommandContext(ctx, "git", "--git-dir", path, "update-ref", "--no-deref", ref, oid, strings.Repeat("0", len(oid))).Run()
+		})
+	}
+	return nil
+}
 
 // ApplyAdmittedState changes branch/tag refs together, using expected-old
 // checks to detect concurrent Git writers. Admission calls it with current
 // placement and while holding the repository-placement gate. No relay or
 // network operation belongs here.
 func (s *Service) ApplyAdmittedState(ctx context.Context, path string, ev nostr.Event) error {
+	return s.applyAdmittedState(ctx, path, ev, func(string) bool { return false })
+}
+
+func (s *Service) applyAdmittedState(ctx context.Context, path string, ev nostr.Event, ownedByReflector func(string) bool) error {
 	desired, head, err := nostrstate.ParseLegacySignedRefs(ev)
 	if err != nil {
 		return err
@@ -23,7 +70,14 @@ func (s *Service) ApplyAdmittedState(ctx context.Context, path string, ev nostr.
 	git := func(args ...string) *exec.Cmd {
 		return exec.CommandContext(ctx, "git", append([]string{"--git-dir", path}, args...)...)
 	}
-	for _, oid := range desired {
+	for ref, oid := range desired {
+		if ownedByReflector(ref) {
+			delete(desired, ref)
+			if head == ref {
+				head = ""
+			}
+			continue
+		}
 		exists, err := s.git.ObjectExists(ctx, path, oid)
 		if err != nil {
 			return err
@@ -45,6 +99,9 @@ func (s *Service) ApplyAdmittedState(ctx context.Context, path string, ev nostr.
 		parts := strings.SplitN(line, " ", 3)
 		if len(parts) != 3 || parts[2] != "" {
 			return fmt.Errorf("unexpected symbolic or invalid branch/tag ref: %q", line)
+		}
+		if ownedByReflector(parts[0]) {
+			continue
 		}
 		old[parts[0]] = parts[1]
 		keys = append(keys, parts[0])

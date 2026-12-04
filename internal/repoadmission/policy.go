@@ -112,10 +112,23 @@ func (p Rules) Evaluate(ctx context.Context, in Input) (d Decision, err error) {
 			}
 		}
 		d.Disposition = "listed"
+		if p.Config.GRASP02Enabled && parity && key(d.Coordinate) != "" {
+			m, err := p.mapping(ctx, d.Coordinate)
+			if err != nil && !errors.Is(err, sql.ErrNoRows) {
+				return d, err
+			}
+			if m.Migrating {
+				return d, prerequisite("blocked: repository migration in progress")
+			}
+			d.RepoPath = p.path(m)
+		}
 		return d, nil
 	case nostr.KindRepositoryState:
 		if in.Origin != historical {
 			parse := nostrstate.ParseSignedRefs
+			if parity && p.Config.GRASP02Enabled {
+				parse = nostrstate.ParseParitySignedRefs
+			}
 			if !parity {
 				parse = nostrstate.ParseLegacySignedRefs
 			}
@@ -131,8 +144,11 @@ func (p Rules) Evaluate(ctx context.Context, in Input) (d Decision, err error) {
 		}
 		m, err := p.ResolveState(ctx, &ev)
 		if err != nil {
-			if parity && in.Origin == Sync && errors.Is(err, nostrauthz.ErrAuthorityUnavailable) {
+			if parity && (in.Origin == Sync || p.Config.GRASP02Enabled) && errors.Is(err, nostrauthz.ErrAuthorityUnavailable) {
 				return d, prerequisite("blocked: repository state authority unavailable")
+			}
+			if parity && p.Config.GRASP02Enabled && errors.Is(err, nostrauthz.ErrUnauthorized) {
+				return d, hostedStateUnauthorized("blocked: repository state signer is not authorized for a hosted repository")
 			}
 			if errors.Is(err, nostrauthz.ErrUnauthorized) || errors.Is(err, nostrauthz.ErrAmbiguousRepository) || errors.Is(err, nostrauthz.ErrAuthorityUnavailable) {
 				return d, rejected("blocked: repository state signer is not authorized for a hosted repository")

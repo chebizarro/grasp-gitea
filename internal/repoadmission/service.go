@@ -48,6 +48,7 @@ type Decision struct {
 	Parents             []string
 	Requirements        []string
 	Held                bool
+	pendingAnnouncement string
 	input               Input
 }
 
@@ -67,6 +68,8 @@ type Service struct {
 	policy     Policy
 	placement  PlacementGate
 	objectType func(context.Context, string, string) string
+	hydration  bool
+	staging    string
 	now        func() time.Time
 	// LMDB has one designated writer. Wire replacements may span more than
 	// one admitted repository coordinate, so the journal also serializes them.
@@ -82,6 +85,10 @@ type Service struct {
 }
 
 type Option func(*Service)
+
+func WithHydration(enabled bool) Option { return func(s *Service) { s.hydration = enabled } }
+
+func WithHydrationStaging(root string) Option { return func(s *Service) { s.staging = root } }
 
 func WithClock(now func() time.Time) Option { return func(s *Service) { s.now = now } }
 
@@ -103,6 +110,13 @@ type prerequisite string
 
 func (e prerequisite) Error() string   { return string(e) }
 func (e prerequisite) Unwrap() []error { return []error{ErrRejected, ErrPrerequisite} }
+
+type hostedStateUnauthorized string
+
+func (e hostedStateUnauthorized) Error() string { return string(e) }
+func (e hostedStateUnauthorized) Unwrap() []error {
+	return []error{ErrRejected, nostrauthz.ErrUnauthorized}
+}
 
 type rejected string
 
@@ -180,7 +194,44 @@ func (s *Service) evaluatePolicy(ctx context.Context, in Input) (Decision, error
 	if expired(in.Event, s.now()) {
 		return Decision{}, rejected("invalid: event has expired")
 	}
+	if s.hydration && s.staging != "" && in.Origin != historical && in.Event.Kind == nostr.KindRepositoryAnnouncement {
+		if err := validateHydrationAnnouncement(in.Event); err != nil {
+			return Decision{}, err
+		}
+		coordinate := coordinate(in.Event.PubKey, in.Event.Tags.GetD())
+		_, active, err := s.Visible(ctx, in.Event)
+		if err != nil {
+			return Decision{}, err
+		}
+		// A held successor supersedes other holds, not the published source
+		// topology. Keep the current visible source until actual replacement.
+		if !active {
+			newer, err := s.ledger.AnnouncementSuperseded(ctx, key(coordinate), in.Event.ID.Hex(), int64(in.Event.CreatedAt))
+			if err != nil {
+				return Decision{}, err
+			}
+			if newer {
+				return Decision{}, rejected("repository announcement superseded")
+			}
+		}
+		denied, err := s.ledger.AnnouncementTombstoned(ctx, store.AdmissionRecord{ID: in.Event.ID.Hex(), Coordinate: key(coordinate), Created: int64(in.Event.CreatedAt)}, in.Event.PubKey.Hex(), s.now())
+		if err != nil {
+			return Decision{}, err
+		}
+		if denied {
+			return Decision{}, rejected("repository announcement tombstoned")
+		}
+	}
 	d, err := s.policy(ctx, in)
+	if err != nil && s.hydration && s.staging != "" && in.Origin != historical && in.Event.Kind == nostr.KindRepositoryState && (errors.Is(err, ErrPrerequisite) || errors.Is(err, nostrauthz.ErrUnauthorized)) {
+		pending, pendingErr := s.pendingState(ctx, in.Event)
+		if pendingErr != nil {
+			return Decision{}, pendingErr
+		}
+		if pending.pendingAnnouncement != "" {
+			d, err = pending, nil
+		}
+	}
 	if err != nil {
 		return Decision{}, err
 	}
@@ -194,7 +245,16 @@ func (s *Service) evaluatePolicy(ctx context.Context, in Input) (Decision, error
 			return Decision{}, err
 		}
 		if !visible {
-			return Decision{}, rejected("blocked: repository is not visible")
+			if !s.hydration || s.staging == "" || (in.Event.Kind != nostr.KindRepositoryAnnouncement && d.pendingAnnouncement == "") {
+				return Decision{}, rejected("blocked: repository is not visible")
+			}
+			pending, err := s.ledger.PendingHydration(ctx, coord)
+			if err != nil {
+				return Decision{}, err
+			}
+			if !pending {
+				return Decision{}, rejected("blocked: repository is not pending hydration")
+			}
 		}
 		d.PlacementGeneration = gen
 	}
@@ -248,6 +308,15 @@ func (s *Service) RouteLiveSecret(ctx context.Context, in Input) error {
 
 func (s *Service) checkGit(ctx context.Context, d Decision) (Decision, error) {
 	in := d.input
+	if s.hydration && s.staging != "" && in.Origin != historical && in.Event.Kind == nostr.KindRepositoryAnnouncement {
+		d.Held = !s.announcementGitReady(ctx, d)
+		return d, nil
+	}
+	if d.pendingAnnouncement != "" {
+		d.Requirements = purgatory.RequiredSHAs(&in.Event)
+		d.Held = true
+		return d, nil
+	}
 	if d.RepoPath != "" {
 		d.Requirements = purgatory.RequiredSHAs(&in.Event)
 		branches := map[string]bool{}
@@ -257,6 +326,17 @@ func (s *Service) checkGit(ctx context.Context, d Decision) (Decision, error) {
 			}
 		}
 		pr := in.Event.Kind == nostr.KindGitPullRequest || in.Event.Kind == nostr.KindGitPullRequestUpdate
+		if s.hydration && pr {
+			count := 0
+			for _, tag := range in.Event.Tags {
+				if len(tag) > 0 && tag[0] == "c" {
+					count++
+				}
+			}
+			if count != 1 || len(d.Requirements) != 1 || !validHydrationOID(d.Requirements[0]) {
+				return Decision{}, rejected("invalid: PR must name one full commit OID")
+			}
+		}
 		for _, oid := range d.Requirements {
 			kind := s.objectType(ctx, d.RepoPath, oid)
 			if kind == "" {
@@ -291,6 +371,9 @@ func (s *Service) Submit(ctx context.Context, in Input) (bool, error) {
 	}
 	// Active duplicates never re-run the policy or enter the feed twice.
 	a, err := s.ledger.Admission(ctx, in.Event.ID.Hex())
+	if err == nil && a.Phase == "expired" && s.hydration {
+		return false, rejected("previously expired Git hold")
+	}
 	if err == nil && a.Phase != "held" && a.Phase != "intent" {
 		return false, nil
 	}
@@ -359,14 +442,22 @@ func (s *Service) Commit(ctx context.Context, decision Decision) (accepted bool,
 		if key(d.Coordinate) != key(decision.Coordinate) {
 			return errors.New("repository authority changed during admission")
 		}
+		if lookupErr == nil && s.hydration && a.Phase == "held" {
+			if err := s.checkHoldDeadline(ctx, a, checked.Held); err != nil {
+				return err
+			}
+		}
 		if lookupErr == nil && key(d.Coordinate) != a.Coordinate {
 			return errors.New("held repository authority changed")
 		}
-		if d.RepoPath != checked.RepoPath || d.PlacementGeneration != checked.PlacementGeneration || key(d.Coordinate) != key(checked.Coordinate) {
+		if d.RepoPath != checked.RepoPath || d.pendingAnnouncement != checked.pendingAnnouncement || d.PlacementGeneration != checked.PlacementGeneration || key(d.Coordinate) != key(checked.Coordinate) {
 			return errors.New("repository placement changed during Git checks")
 		}
 		d.Requirements, d.Held = checked.Requirements, checked.Held
 		accepted, err = s.commit(ctx, d)
+		if s.hydration && d.Held && err == nil && errors.Is(lookupErr, sql.ErrNoRows) {
+			s.signalFeed()
+		}
 		return err
 	}
 	if s.placement != nil && key(decision.Coordinate) != "" {
@@ -423,6 +514,10 @@ func (s *Service) commit(ctx context.Context, d Decision) (bool, error) {
 	if d.Held {
 		a.Phase = "held"
 		held := &store.PurgatoryEvent{Pubkey: ev.PubKey.Hex(), DTag: ev.Tags.GetD(), RepoPath: d.RepoPath, RequiredSHAs: d.Requirements, AcceptedAt: d.input.ReceivedAt}
+		if s.hydration {
+			due := HydrationDue(d.input.Origin, d.input.ReceivedAt)
+			return false, s.ledger.WriteAdmission(ctx, a, held, nil, due)
+		}
 		return false, s.ledger.WriteAdmission(ctx, a, held, nil)
 	}
 	var suppress []string
@@ -649,9 +744,17 @@ func (s *Service) Promote(ctx context.Context, broadcast func(nostr.Event)) erro
 	}
 	var failures error
 	for _, h := range held {
+		if s.hydration && h.Kind == int(nostr.KindRepositoryAnnouncement) {
+			continue
+		}
 		if s.now().Sub(h.AcceptedAt) >= purgatory.DefaultTTL {
 			s.writer.Lock()
-			err := s.ledger.ExpireAdmissionHold(ctx, h.EventID)
+			var err error
+			if s.hydration {
+				err = s.ledger.ExpireHydrationHold(ctx, h.EventID, h.AcceptedAt.Add(purgatory.DefaultTTL))
+			} else {
+				err = s.ledger.ExpireAdmissionHold(ctx, h.EventID)
+			}
 			s.writer.Unlock()
 			failures = errors.Join(failures, err)
 			continue

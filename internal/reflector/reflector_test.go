@@ -24,6 +24,7 @@ import (
 
 	"github.com/sharegap/grasp-gitea/internal/echofp"
 	"github.com/sharegap/grasp-gitea/internal/gitea"
+	"github.com/sharegap/grasp-gitea/internal/nostrauthz"
 	"github.com/sharegap/grasp-gitea/internal/relay"
 	"github.com/sharegap/grasp-gitea/internal/store"
 )
@@ -399,6 +400,46 @@ func TestReflectorAppliesAndRemovesInboundNIP32Label(t *testing.T) {
 	defer fake.mu.Unlock()
 	if got := fake.labels[1]; len(got) != 0 {
 		t.Fatalf("labels after removal = %#v", got)
+	}
+}
+
+func TestParityReflectorUsesOnlyLocalObjectsInsideGate(t *testing.T) {
+	ctx := t.Context()
+	st, m, addr := newReflectorTestStore(t)
+	repo := setupReflectorGitRepo(t)
+	reflectorGit(t, "", "--git-dir", repo.repoPath, "fetch", "--no-write-fetch-head", repo.workDir, repo.tip)
+	fake := newReflectorFakeGitea()
+	server := httptest.NewServer(fake)
+	defer server.Close()
+	r := New(st, gitea.NewClient(server.URL, "tok"), repo.repositoriesDir, nil)
+	r.validateGitCloneURL = func(context.Context, string) error { t.Fatal("parity reflector consulted clone URL"); return nil }
+	var gated int
+	r.SetParityGitGate(func(_ context.Context, _ nostr.Event, got store.Mapping, apply func() error) (bool, error) {
+		gated++
+		if got.GiteaRepoID != m.GiteaRepoID {
+			t.Fatal("wrong mapping")
+		}
+		return true, apply()
+	})
+	coord, _ := nostrauthz.ParseRepositoryCoordinate(addr)
+	author := nostr.Generate().Hex()
+	root := signedEvent(t, author, relay.KindPROpen, nostr.Tags{{"a", addr}, {"c", repo.tip}, {"clone", "https://unreachable.test/repo.git"}, {"branch-name", "main"}}, "PR")
+	if err := r.HandleAcceptedEvent(ctx, root, "wss://peer.test", coord); err != nil {
+		t.Fatal(err)
+	}
+	update := signedEvent(t, author, relay.KindPRUpdate, nostr.Tags{{"a", addr}, {"E", root.ID.Hex()}, {"P", m.Pubkey}, {"c", repo.base}}, "revision")
+	if err := r.HandleAcceptedEvent(ctx, update, "wss://peer.test", coord); err != nil {
+		t.Fatal(err)
+	}
+	if gated != 2 {
+		t.Fatalf("local branch updates took %d placement gates", gated)
+	}
+	ref := "refs/heads/grasp-reflected/" + root.ID.Hex()
+	if tip := strings.TrimSpace(reflectorGitOutput(t, "", "--git-dir", repo.repoPath, "rev-parse", ref)); tip != repo.base {
+		t.Fatalf("updated head %s", tip)
+	}
+	if _, err := os.Stat(filepath.Join(repo.repoPath, "FETCH_HEAD")); !os.IsNotExist(err) {
+		t.Fatalf("unexpected FETCH_HEAD: %v", err)
 	}
 }
 

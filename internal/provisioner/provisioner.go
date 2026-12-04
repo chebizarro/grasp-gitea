@@ -158,6 +158,16 @@ func (s *Service) linkedOwner(ctx context.Context, npub, pubkey string) (string,
 }
 
 func (s *Service) HandleAnnouncementEvent(ctx context.Context, ev *nostr.Event, relayURL string) error {
+	return s.handleAnnouncement(ctx, ev, relayURL, false)
+}
+
+// HandleParityAnnouncement provisions from signed input and local identity
+// data only. It is safe to call on a Git hydration retry deadline.
+func (s *Service) HandleParityAnnouncement(ctx context.Context, ev *nostr.Event, relayURL string) error {
+	return s.handleAnnouncement(ctx, ev, relayURL, true)
+}
+
+func (s *Service) handleAnnouncement(ctx context.Context, ev *nostr.Event, relayURL string, localOnly bool) error {
 	metrics.IncAnnouncementReceived()
 	if ev == nil {
 		metrics.IncAnnouncementRejected()
@@ -207,7 +217,7 @@ func (s *Service) HandleAnnouncementEvent(ctx context.Context, ev *nostr.Event, 
 		return fmt.Errorf("announcement %s does not list this service in relays tags", ev.ID)
 	}
 
-	if err := s.provisionFromAnnouncement(ctx, npub, ev.PubKey.Hex(), repoID, cloneURL, ev.ID.Hex(), relayURL, tenantPlacementIntent(ev.Tags)); err != nil {
+	if err := s.provisionFromAnnouncement(ctx, npub, ev.PubKey.Hex(), repoID, cloneURL, ev.ID.Hex(), relayURL, tenantPlacementIntent(ev.Tags), localOnly); err != nil {
 		metrics.IncAnnouncementRejected()
 		return err
 	}
@@ -250,7 +260,7 @@ func (s *Service) ManualProvision(ctx context.Context, npub string, pubkey strin
 	if cloneURL == "" {
 		cloneURL = fmt.Sprintf("%s/%s/%s.git", s.cfg.ClonePrefix, npub, repoID)
 	}
-	err := s.provisionFromAnnouncement(ctx, npub, pubkey, repoID, cloneURL, "manual", "manual", "")
+	err := s.provisionFromAnnouncement(ctx, npub, pubkey, repoID, cloneURL, "manual", "manual", "", false)
 	if err != nil {
 		metrics.IncManualProvisionFailures()
 		return Result{}, err
@@ -268,7 +278,7 @@ func (s *Service) ManualProvision(ctx context.Context, npub string, pubkey strin
 	return Result{Npub: npub, RepoID: repoID, Owner: orgName, Repo: repoID, Event: "manual"}, nil
 }
 
-func (s *Service) provisionFromAnnouncement(ctx context.Context, npub string, pubkey string, repoID string, cloneURL string, sourceEvent string, sourceRelay string, placementIntent string) error {
+func (s *Service) provisionFromAnnouncement(ctx context.Context, npub string, pubkey string, repoID string, cloneURL string, sourceEvent string, sourceRelay string, placementIntent string, localOnly bool) error {
 	if err := s.validatePolicy(ctx, npub, pubkey); err != nil {
 		return err
 	}
@@ -318,7 +328,15 @@ func (s *Service) provisionFromAnnouncement(ctx context.Context, npub string, pu
 		}
 	} else if placementIntent != "" && s.tenantPlacement != nil {
 		placed, placementErr := s.tenantPlacement.WithPlacement(ctx, placementIntent, func(lockedCtx context.Context, tenant store.ManagedTenant) error {
-			user, authorized := s.authorizeTenantPlacement(lockedCtx, pubkey, tenant, relayURLs)
+			var user string
+			var authorized bool
+			if localOnly {
+				if a, err := s.authStore.GetDomainAffiliation(lockedCtx, pubkey); err == nil && a.Status == store.DomainAffiliationVerified && a.Host == tenant.Host && !a.CheckedAt.IsZero() && time.Since(a.CheckedAt) >= 0 && time.Since(a.CheckedAt) <= time.Hour {
+					user, authorized = s.authorizeLinkedTenantMember(lockedCtx, pubkey, tenant)
+				}
+			} else {
+				user, authorized = s.authorizeTenantPlacement(lockedCtx, pubkey, tenant, relayURLs)
+			}
 			if !authorized {
 				return errTenantPlacementDeclined
 			}
@@ -350,7 +368,11 @@ func (s *Service) provisionFromAnnouncement(ctx context.Context, npub string, pu
 	if !orgLinked {
 		// Resolve a stable domain-qualified NIP-05 name, falling back to a
 		// collision-resistant hex prefix when no verified identifier exists.
-		orgName = s.resolver.ResolveOrgName(ctx, pubkey, relayURLs)
+		if localOnly {
+			orgName = pubkey[:min(39, len(pubkey))]
+		} else {
+			orgName = s.resolver.ResolveOrgName(ctx, pubkey, relayURLs)
+		}
 	}
 
 	s.logger.Info("resolved org ownership", "npub", npub, "org_name", orgName, "repo_name", repoName, "linked", orgLinked, "tenant_placed", tenantPlaced)
@@ -370,7 +392,7 @@ func (s *Service) provisionFromAnnouncement(ctx context.Context, npub string, pu
 
 	// A tenant org represents the domain, not one member; never overwrite its
 	// managed profile with a repository owner's kind:0 metadata.
-	if !tenantPlaced {
+	if !tenantPlaced && !localOnly {
 		if profile, err := nostrprofile.Fetch(ctx, pubkey, relayURLs); err != nil {
 			s.logger.Debug("nostr profile fetch failed (non-fatal)", "pubkey", pubkey, "error", err)
 		} else if profile != nil && !profile.IsEmpty() {
@@ -613,6 +635,10 @@ func (s *Service) authorizeTenantPlacement(ctx context.Context, pubkey string, t
 	}); err != nil {
 		return "", false
 	}
+	return s.authorizeLinkedTenantMember(ctx, pubkey, tenant)
+}
+
+func (s *Service) authorizeLinkedTenantMember(ctx context.Context, pubkey string, tenant store.ManagedTenant) (string, bool) {
 	link, err := s.authStore.GetIdentityLinkByPubkey(ctx, pubkey)
 	if err != nil || link.GiteaUserID <= 0 || link.GiteaUser == "" {
 		return "", false

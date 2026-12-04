@@ -161,6 +161,9 @@ func (s *Server) gitHTTPNpubProxy(w http.ResponseWriter, r *http.Request, npub, 
 			return
 		}
 		if !visible {
+			if s.pendingGit != nil && !mapping.Migrating && s.pendingGit(w, r, npub, repoID, gitSubpath) {
+				return
+			}
 			http.NotFound(w, r)
 			return
 		}
@@ -182,6 +185,9 @@ func (s *Server) gitHTTPNpubProxy(w http.ResponseWriter, r *http.Request, npub, 
 		err = sql.ErrNoRows
 	}
 	if errors.Is(err, sql.ErrNoRows) {
+		if s.pendingGit != nil && s.pendingGit(w, r, npub, repoID, gitSubpath) {
+			return
+		}
 		if gitSubpath == "" {
 			s.serveRepoLandingPage(w, r, npub, repoID, false)
 			return

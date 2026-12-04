@@ -287,6 +287,13 @@ func validateParityBoot(cfg *config.Config) error {
 	return nil
 }
 
+func handleAcceptedParityCI(ctx context.Context, intake *graspci.Coordinator, item repoadmission.FeedItem) error {
+	if !item.Visible {
+		return nil
+	}
+	return intake.HandleAccepted(ctx, item.Event, item.Coordinate, graspci.Provenance{Relay: item.SourceRelay, PlacementGeneration: item.PlacementGeneration})
+}
+
 func handleAcceptedGraspList(ctx context.Context, item repoadmission.FeedItem, handle relay.Handler) error {
 	if !item.Visible || item.Event.Kind != relay.KindUserGraspList {
 		return nil
@@ -422,7 +429,8 @@ func main() {
 	signal.Notify(reloadSignals, syscall.SIGHUP)
 	defer signal.Stop(reloadSignals)
 
-	embeddedRelayURL, relayRootHandler, shutdownEmbedded, admission, err := startEmbeddedRelay(ctx, cfg, policies, logger, provisionerSvc)
+	profiles := &profileRegistry{}
+	embeddedRelayURL, relayRootHandler, shutdownEmbedded, admission, err := startEmbeddedRelay(ctx, cfg, policies, logger, provisionerSvc, profiles)
 	if err != nil {
 		logger.Error("failed to start embedded relay", "error", err)
 		os.Exit(1)
@@ -466,11 +474,28 @@ func main() {
 	}
 
 	proactiveSyncDone := make(chan struct{})
+	var hydrator *proactivesync.Hydrator
+	if cfg.GRASP02Enabled {
+		if admission == nil {
+			logger.Error("GRASP-02 cannot run without embedded admission")
+			os.Exit(1)
+		}
+		hydrator = proactivesync.NewHydrator(proactiveSyncSvc, admission, st, cfg.ProactiveSyncInterval)
+		hydrator.SetAnnouncementProvisioner(provisionerSvc.HandleParityAnnouncement)
+		hydrator.SetReady(profiles.git.Store)
+	}
 	go func() {
 		defer close(proactiveSyncDone)
+		if hydrator != nil {
+			if err := hydrator.Run(ctx); err != nil && ctx.Err() == nil {
+				logger.Error("parity Git hydration failed", "error", err)
+				cancel()
+			}
+			return
+		}
 		proactiveSyncSvc.Run(ctx, cfg.ProactiveSyncInterval)
 	}()
-	logger.Info("GRASP-02 proactive sync scheduler started", "interval", cfg.ProactiveSyncInterval.String())
+	logger.Info("proactive sync scheduler started", "interval", cfg.ProactiveSyncInterval.String(), "git_only", hydrator != nil)
 
 	refsNostrReaper := refsnostr.NewReaper(
 		st,
@@ -481,6 +506,10 @@ func main() {
 	refsNostrReaperDone := make(chan struct{})
 	go func() {
 		defer close(refsNostrReaperDone)
+		if hydrator != nil {
+			admission.RunParityRefReaper(ctx, cfg.GiteaRepositoriesDir, logger)
+			return
+		}
 		refsNostrReaper.Run(ctx)
 	}()
 	logger.Info("refs/nostr lifecycle reaper started", "ttl", refsnostr.DefaultAcceptanceTTL.String(), "interval", refsnostr.DefaultSweepInterval.String())
@@ -499,6 +528,9 @@ func main() {
 	}
 	publisherSvc := publisher.NewWithServerSigner(serverSigner, st, relayURLs, cfg.GiteaRepositoriesDir, logger)
 	publisherSvc.SetPolicyStore(policies)
+	if hydrator != nil {
+		publisherSvc.SetStateHeadExclusions(st.ReflectedHeads)
+	}
 	publisherSvc.SetAdditionalRelayURLs(embeddedRelayURL)
 	configManager := configfabric.New(policies, publisherSvc, logger)
 	if seedImport != nil && !seedImport.StatusPublished {
@@ -608,6 +640,9 @@ func main() {
 	}
 
 	apiServer := api.New(cfg, provisionerSvc, publisherSvc, st, logger)
+	if hydrator != nil {
+		apiServer.SetPendingGit(hydrator.ServePendingGit)
+	}
 	apiServer.SetPolicyStore(policies)
 	apiServer.SetAffiliationStore(sharedStore)
 	apiServer.SetTenantOperator(tenantSvc)
@@ -783,6 +818,9 @@ func main() {
 		webhookHandler := webhook.New(publisherSvc, st, cfg.GiteaWebhookSecret, logger)
 		webhookHandler.SetGraspPublicURL(cfg.GraspPublicURL)
 		webhookHandler.SetRepositoriesDir(cfg.GiteaRepositoriesDir)
+		if hydrator != nil {
+			webhookHandler.SetGitArrival(hydrator.ObserveLocalPush)
+		}
 		if signerSvc != nil && signerSvc.Enabled() {
 			webhookHandler.SetActorSigning(signerSvc, outboxWorker, sharedStore)
 		}
@@ -791,6 +829,9 @@ func main() {
 	}
 
 	reflectorSvc := reflector.New(st, giteaClient, cfg.GiteaRepositoriesDir, logger)
+	if hydrator != nil {
+		reflectorSvc.SetParityGitGate(admission.WithCurrentReflection)
+	}
 	reflectorSvc.SetStatusSyncEnabled(cfg.NIP34StatusSyncEnabled)
 	if publisherSvc != nil && publisherSvc.Enabled() {
 		reflectorSvc.SetPatchRejectionPublisher(publisherSvc)
@@ -826,7 +867,7 @@ func main() {
 	if admission != nil {
 		if parityRelayClient != nil {
 			admissionDone.Go(func() {
-				if err := proactiveSyncSvc.RunSubscriptions(ctx, parityRelayClient, admission, st, embeddedRelayURL, cfg.GraspRelayURL); err != nil && ctx.Err() == nil {
+				if err := proactiveSyncSvc.RunSubscriptionsWithPolicy(ctx, parityRelayClient, admission, st, policies.Changes, profiles.relayReady, embeddedRelayURL, cfg.GraspRelayURL); err != nil && ctx.Err() == nil {
 					logger.Error("parity relay planner failed", "error", err)
 					cancel()
 				}
@@ -862,10 +903,7 @@ func main() {
 				}
 			})
 			consume("nip-c1:"+ciIntake.PublicKey.Hex(), func(ctx context.Context, item repoadmission.FeedItem) error {
-				if !item.Visible {
-					return nil
-				}
-				return ciIntake.HandleAccepted(ctx, item.Event, item.Coordinate, graspci.Provenance{Relay: item.SourceRelay, PlacementGeneration: item.PlacementGeneration})
+				return handleAcceptedParityCI(ctx, ciIntake, item)
 			})
 			client := parityRelayClient
 			if client == nil {
@@ -916,6 +954,9 @@ func main() {
 			}
 			return reflectorSvc.HandleAcceptedEvent(ctx, &item.Event, item.SourceRelay, item.Coordinate)
 		})
+		if hydrator != nil {
+			consume("git-hydration", hydrator.Accept)
+		}
 		consume("sync-targets", func(ctx context.Context, item repoadmission.FeedItem) error {
 			if !item.Visible {
 				return nil
@@ -925,7 +966,11 @@ func main() {
 				if !provisionerSvc.IsListedAnnouncement(item.Event) {
 					return nil
 				}
-				if err := provisionerSvc.HandleAnnouncementEvent(ctx, &item.Event, item.SourceRelay); err != nil {
+				provision := provisionerSvc.HandleAnnouncementEvent
+				if hydrator != nil {
+					provision = provisionerSvc.HandleParityAnnouncement
+				}
+				if err := provision(ctx, &item.Event, item.SourceRelay); err != nil {
 					return err
 				}
 				if parityRelayClient != nil {
@@ -933,6 +978,9 @@ func main() {
 				}
 				return nil
 			case relay.KindRepositoryState:
+				if hydrator != nil {
+					return nil // the Git feed worker hydrates before applying the view
+				}
 				return admission.WithCurrentState(ctx, item, func(path string) error {
 					return proactiveSyncSvc.ApplyAdmittedState(ctx, path, item.Event)
 				})
@@ -1013,7 +1061,16 @@ func main() {
 		return ingestionErr
 	}
 
-	subscriberDone := runLiveRelaySubscriber(ctx, policies, embeddedRelayURL, handler, logger)
+	var subscriberDone <-chan struct{}
+	if cfg.GRASP02Enabled {
+		// Repository EVENT ingress is the local admission callback and W2's
+		// targeted planner, never the broad legacy external subscriber.
+		done := make(chan struct{})
+		close(done)
+		subscriberDone = done
+	} else {
+		subscriberDone = runLiveRelaySubscriber(ctx, policies, embeddedRelayURL, handler, logger)
+	}
 	configSubscriberDone := runLiveConfigSubscriber(ctx, policies, embeddedRelayURL, configManager, logger)
 
 	// Loom rides a dedicated subscriber: the embedded repository relay rejects

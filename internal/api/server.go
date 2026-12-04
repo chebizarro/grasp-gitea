@@ -32,6 +32,7 @@ const (
 )
 
 type Server struct {
+	pendingGit              func(http.ResponseWriter, *http.Request, string, string, string) bool
 	provisioner             *provisioner.Service
 	publisher               *publisher.Service
 	store                   *store.SQLiteStore
@@ -103,6 +104,11 @@ func (s *Server) SetGiteaProxy(p *giteaproxy.Proxy) {
 	if p != nil {
 		s.giteaProxy = p
 	}
+}
+
+// SetPendingGit wires the write-only initial-push staging path in GRASP-02.
+func (s *Server) SetPendingGit(fn func(http.ResponseWriter, *http.Request, string, string, string) bool) {
+	s.pendingGit = fn
 }
 
 // SetRepositoryInspector installs the live Gitea repository metadata source
