@@ -1,0 +1,174 @@
+package store
+
+import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"fiatjaf.com/nostr"
+	"github.com/sharegap/grasp-gitea/internal/graspci/nixprovider"
+	"github.com/sharegap/grasp-gitea/internal/graspci/wire"
+	"github.com/sharegap/grasp-gitea/internal/graspci/workflow"
+)
+
+func TestNixLedgerFencedReservationAndReadyEdges(t *testing.T) {
+	ctx := t.Context()
+	db, err := Open(filepath.Join(t.TempDir(), "ci.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	provider, coord, recipient := nostr.Generate(), nostr.Generate(), nostr.Generate()
+	coordinator := coord.Public()
+	actor := provider.Public()
+	a, err := db.ParityCILedger(coordinator.Hex())
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := db.ParityCILedger(coordinator.Hex())
+	if err != nil {
+		t.Fatal(err)
+	}
+	catalog, err := nixprovider.NewCatalog([]nostr.PubKey{actor}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := nostr.Now()
+	endpoint := "wss://relay.example/"
+	repository := "30617:" + coordinator.Hex() + ":repo"
+	comm := strings.Repeat("a", 40)
+	path := ".grasp/nix/workflows/test.yaml"
+	hash := strings.Repeat("b", 64)
+	makeAllocation := func(run string, revision nostr.Timestamp) nixprovider.SignedAllocation {
+		t.Helper()
+		ev := nostr.Event{Kind: wire.ProviderOffering, CreatedAt: revision, Tags: nostr.Tags{{"d", "vm"}, {"W", "nix"}, {"S", "nix:x86_64-linux"}, {"allocation-key", "nip44-v2", recipient.Public().Hex(), endpoint}, {"isolation", "hardware-vm"}, {"capacity", "1", "1"}, {"expiration", fmt.Sprint(revision + 1800)}}}
+		if err := ev.Sign(provider); err != nil {
+			t.Fatal(err)
+		}
+		if changed, err := catalog.Observe(ctx, ev, endpoint, now); err != nil || !changed {
+			t.Fatalf("add advertisement: %v %v", changed, err)
+		}
+		offer := catalog.Candidates(now, nixprovider.Selection{System: "x86_64-linux"}, nil)[0]
+		signed, err := nixprovider.BuildAllocation(now, offer, nixprovider.AllocationRequest{Coordinator: coordinator, Run: run, JobID: "test", Job: &workflow.Job{System: "x86_64-linux", Steps: workflow.Steps{{ID: "test", Run: "test"}}}, Timeout: 60, Common: nostr.Tags{{"a", repository}, {"c", comm}, {"w", path, hash}, {"o", "push"}, {"r", "refs/heads/main"}}, Clones: []string{"https://git.example/repo.git"}, ResultRelays: []string{endpoint}, LatestStart: now + 60}, func(e *nostr.Event) error { return e.Sign(coord) })
+		if err != nil {
+			t.Fatal(err)
+		}
+		return signed
+	}
+	makeRun := func(ledger *ParityCILedger, id string) ParityCILease {
+		t.Helper()
+		run := ParityCIRun{RunID: id, ClaimKey: id, Coordinate: repository, TriggerID: strings.Repeat("a", 64), Commit: comm, WorkflowPath: path, WorkflowSHA256: hash, Backend: "nix", Family: "nix", Binding: `{"schema_version":1}`, Plan: `{"schema_version":1}`}
+		if ok, err := ledger.QueueNixWithGraph(ctx, run, nil, nil, []string{"test", "next"}, []CIPlanEdge{{Job: "next", Name: "test#test", PrerequisiteJob: "test", Step: "test"}}); err != nil || !ok {
+			t.Fatalf("queue: %v %v", ok, err)
+		}
+		claim, ok, err := ledger.Claim(ctx, id, 0, time.Minute)
+		if err != nil || !ok {
+			t.Fatalf("claim: %v %v", ok, err)
+		}
+		return claim
+	}
+	one, two := makeRun(a, strings.Repeat("1", 64)), makeRun(b, strings.Repeat("2", 64))
+	first, second := makeAllocation(one.RunID, now-2), makeAllocation(two.RunID, now-1)
+	reserve := func(ledger *ParityCILedger, lease ParityCILease, allocation nixprovider.SignedAllocation) (bool, error) {
+		return ledger.ReserveNixAllocation(ctx, lease, allocation.Raw, allocation.Advertisement, (now + 120).Time(), (now + 150).Time())
+	}
+	type attempt struct {
+		ledger     *ParityCILedger
+		lease      ParityCILease
+		allocation nixprovider.SignedAllocation
+	}
+	type outcome struct {
+		attempt
+		ok  bool
+		err error
+	}
+	ch := make(chan outcome, 2)
+	for _, v := range []attempt{{a, one, first}, {b, two, second}} {
+		go func() { ok, err := reserve(v.ledger, v.lease, v.allocation); ch <- outcome{v, ok, err} }()
+	}
+	var owner, blocked attempt
+	for range 2 {
+		v := <-ch
+		if v.ok && v.err == nil {
+			if owner.ledger != nil {
+				t.Fatal("capacity double claimed")
+			}
+			owner = v.attempt
+		} else if errors.Is(v.err, ErrCINixCapacityBusy) {
+			blocked = v.attempt
+		} else {
+			t.Fatalf("unexpected capacity attempt: %v %v", v.ok, v.err)
+		}
+	}
+	if owner.ledger == nil || blocked.ledger == nil {
+		t.Fatal("capacity did not serialize across ad rotations")
+	}
+	if ok, err := owner.ledger.RecordNixReceipt(ctx, owner.lease, owner.allocation.ID.Hex(), endpoint); err != nil || !ok {
+		t.Fatalf("receive: %v %v", ok, err)
+	}
+	ready, err := owner.ledger.NixReadyJobs(ctx, owner.lease.RunID, 10)
+	if err != nil || len(ready) != 0 {
+		t.Fatalf("relay ACK released a step: %v %v", ready, err)
+	}
+	if _, err := db.db.ExecContext(ctx, `UPDATE ci_runs SET lease_until=1 WHERE run_id=?`, owner.lease.RunID); err != nil {
+		t.Fatal(err)
+	}
+	current, ok, err := blocked.ledger.Recover(ctx, owner.lease.RunID, owner.lease.Revision, time.Minute)
+	if err != nil || !ok {
+		t.Fatalf("recover: %v %v", ok, err)
+	}
+	history, err := blocked.ledger.NixAllocations(ctx, owner.lease.RunID)
+	if err != nil || len(history) != 1 || !bytes.Equal(history[0].Raw, owner.allocation.Raw) || !history[0].Acknowledged {
+		t.Fatalf("recovery lost exact bytes or receipt: %v %v", len(history), err)
+	}
+	var e nostr.Event
+	if err := json.Unmarshal(history[0].Raw, &e); err != nil {
+		t.Fatal(err)
+	}
+	var tags nostr.Tags
+	for _, tag := range e.Tags {
+		switch tag[0] {
+		case "a", "c", "w", "o", "r", "job":
+			tags = append(tags, tag)
+		case "q":
+			if strings.HasPrefix(tag[1], "39842:") {
+				tags = append(tags, tag)
+			}
+		}
+	}
+	tags = append(tags, nostr.Tag{"q", e.ID.Hex(), endpoint, coordinator.Hex(), "job-allocation"}, nostr.Tag{"conclusion", "success"}, nostr.Tag{"started_at", fmt.Sprint(now)}, nostr.Tag{"step", "test", "Test", "0", "10", "success"})
+	result := nostr.Event{Kind: wire.JobResult, CreatedAt: now, Tags: tags}
+	if err := result.Sign(provider); err != nil {
+		t.Fatal(err)
+	}
+	obs, err := nixprovider.NewValidator().Validate(ctx, owner.allocation, result, endpoint, now, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := json.Marshal(result)
+	if err != nil {
+		t.Fatal(err)
+	}
+	evidence := CINixEvidence{Allocation: e.ID.Hex(), ID: result.ID.Hex(), Signer: result.PubKey.Hex(), Relay: endpoint, Raw: raw, Terminal: true, Conclusion: obs.Binding.Conclusion, ReadySteps: []string{"test"}}
+	if ok, err := owner.ledger.AcceptNixEvidence(ctx, owner.lease, evidence); err != nil || ok {
+		t.Fatalf("stale fence retained result: %v %v", ok, err)
+	}
+	if ok, err := blocked.ledger.AcceptNixEvidence(ctx, current, evidence); err != nil || !ok {
+		t.Fatalf("recovery rejected valid result: %v %v", ok, err)
+	}
+	if ok, err := blocked.ledger.AcceptNixEvidence(ctx, current, evidence); err != nil || ok {
+		t.Fatalf("replayed terminal result: %v %v", ok, err)
+	}
+	if ok, err := reserve(blocked.ledger, blocked.lease, blocked.allocation); err != nil || !ok {
+		t.Fatalf("completion did not free capacity: %v %v", ok, err)
+	}
+	var frozen string
+	if err := db.db.QueryRowContext(ctx, `SELECT frozen_evidence FROM ci_edges WHERE run_id=? AND job_id='next'`, owner.lease.RunID).Scan(&frozen); err != nil || frozen != result.ID.Hex() {
+		t.Fatalf("step evidence not frozen atomically: %q %v", frozen, err)
+	}
+}

@@ -18,7 +18,6 @@ type Requirements struct {
 
 type Constraint map[string]any
 
-var resourceKey = regexp.MustCompile(`^[A-Za-z0-9_.-]+$`)
 var equalityInteger = regexp.MustCompile(`^-?(0|[1-9][0-9]*)$`)
 
 func (r Requirements) Overlay(override Requirements) Requirements {
@@ -32,7 +31,7 @@ func (r Requirements) Overlay(override Requirements) Requirements {
 
 func (r Requirements) Validate() error {
 	for path, c := range r.Resources {
-		if len(path) > 128 || !resourceKey.MatchString(path) {
+		if !ValidResourceKey(path) {
 			return fmt.Errorf("invalid resource path %q", path)
 		}
 		if err := c.validate(); err != nil {
@@ -48,6 +47,10 @@ func (r Requirements) Validate() error {
 		}
 	}
 	return nil
+}
+
+func ValidResourceKey(s string) bool {
+	return s != "" && len(s) <= 512 && !strings.HasPrefix(s, "env/") && !strings.ContainsRune(s, 0)
 }
 
 func validPointer(s string) bool {
@@ -90,7 +93,7 @@ func integer(v any) (int64, bool) {
 	return n, n >= -max && n <= max
 }
 
-func scalarValue(v any) bool {
+func ScalarValue(v any) bool {
 	switch x := v.(type) {
 	case string:
 		return len(x) <= 8192
@@ -108,7 +111,7 @@ func (c Constraint) validate() error {
 	for op, v := range c {
 		switch op {
 		case "eq", "contains":
-			if scalarValue(v) {
+			if ScalarValue(v) {
 				continue
 			}
 		case "gte", "lte":
@@ -126,7 +129,7 @@ func scalarEqual(a, b any) bool {
 		m, ok := integer(b)
 		return ok && n == m
 	}
-	return scalarValue(a) && scalarValue(b) && reflect.DeepEqual(a, b)
+	return ScalarValue(a) && ScalarValue(b) && reflect.DeepEqual(a, b)
 }
 
 func (c Constraint) matches(v any) bool {

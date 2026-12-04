@@ -79,6 +79,23 @@ type CIStatusIntent struct {
 }
 
 func (s *ParityCILedger) QueueWithStatus(ctx context.Context, run ParityCIRun, publish []ParityCIPublish, status *CIStatusIntent, jobs ...string) (bool, error) {
+	return s.queueWithGraph(ctx, run, publish, status, jobs, nil)
+}
+
+// CIPlanEdge binds a consumer to one immutable prerequisite run/job/step.
+// Job and step are empty for a whole-workflow gate.
+type CIPlanEdge struct {
+	Job, Name, Run, PrerequisiteJob, Step string
+}
+
+func (s *ParityCILedger) QueueNixWithGraph(ctx context.Context, run ParityCIRun, publish []ParityCIPublish, status *CIStatusIntent, jobs []string, edges []CIPlanEdge) (bool, error) {
+	if run.Backend != "nix" || run.Family != "nix" || len(jobs) == 0 || len(jobs) > 256 || len(edges) > 8192 {
+		return false, errors.New("invalid Nix CI plan graph bounds")
+	}
+	return s.queueWithGraph(ctx, run, publish, status, jobs, edges)
+}
+
+func (s *ParityCILedger) queueWithGraph(ctx context.Context, run ParityCIRun, publish []ParityCIPublish, status *CIStatusIntent, jobs []string, edges []CIPlanEdge) (bool, error) {
 	c := s.claims
 	tx, err := c.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -104,6 +121,17 @@ func (s *ParityCILedger) QueueWithStatus(ctx context.Context, run ParityCIRun, p
 			return false, errors.New("empty CI job id")
 		}
 		if _, err := tx.ExecContext(ctx, c.query(`INSERT INTO ci_jobs(run_id,job_id,state,versioned_job_doc) VALUES($1,$2,'pending','{"schema_version":1}')`), run.RunID, job); err != nil {
+			return false, err
+		}
+	}
+	for _, edge := range edges {
+		if edge.Run == "" {
+			edge.Run = run.RunID
+		}
+		if edge.Job == "" || edge.Name == "" || (edge.Step != "" && edge.PrerequisiteJob == "") {
+			return false, errors.New("invalid Nix CI plan edge")
+		}
+		if _, err := tx.ExecContext(ctx, c.query(`INSERT INTO ci_edges(run_id, job_id, dependency_name, prerequisite_run_id, prerequisite_job_id, prerequisite_step_id) VALUES($1,$2,$3,$4,NULLIF($5,''),NULLIF($6,''))`), run.RunID, edge.Job, edge.Name, edge.Run, edge.PrerequisiteJob, edge.Step); err != nil {
 			return false, err
 		}
 	}

@@ -49,7 +49,9 @@ type WorkflowIntent struct {
 	Commit, Path, SHA256, Family, Backend string
 	Binding, Plan                         json.RawMessage
 	RestartSource                         string
+	TriggerBinding                        string
 	Jobs                                  []string
+	Edges                                 []store.CIPlanEdge
 }
 
 type IntakeLedger interface {
@@ -336,7 +338,17 @@ func (c *Coordinator) queue(ctx context.Context, trigger Trigger) error {
 				return err
 			}
 		}
-		if _, err := c.Ledger.QueueWithStatus(ctx, run, publications, status, p.Jobs...); err != nil {
+		if p.Backend == "nix" {
+			ledger, ok := c.Ledger.(interface {
+				QueueNixWithGraph(context.Context, store.ParityCIRun, []store.ParityCIPublish, *store.CIStatusIntent, []string, []store.CIPlanEdge) (bool, error)
+			})
+			if !ok {
+				return errors.New("Nix CI requires a durable graph ledger")
+			}
+			if _, err := ledger.QueueNixWithGraph(ctx, run, publications, status, p.Jobs, p.Edges); err != nil {
+				return err
+			}
+		} else if _, err := c.Ledger.QueueWithStatus(ctx, run, publications, status, p.Jobs...); err != nil {
 			return err
 		}
 	}
@@ -385,6 +397,9 @@ func (c *Coordinator) RepositoryReady(coordinate string) bool {
 // WorkflowRunID is the stable identity for one exact trigger and workflow binding.
 func WorkflowRunID(key nostr.PubKey, trigger Trigger, p WorkflowIntent) string {
 	domain, _ := json.Marshal([]string{key.Hex(), trigger.Coordinate.String(), trigger.Event.ID.Hex(), p.Commit, p.Path, p.SHA256, p.Family})
+	if p.Family == "nix" && p.TriggerBinding != "" {
+		domain, _ = json.Marshal([]string{key.Hex(), trigger.Coordinate.String(), trigger.Event.ID.Hex(), p.TriggerBinding, p.Commit, p.Family, p.Path, p.SHA256})
+	}
 	digest := sha256.Sum256(domain)
 	return hex.EncodeToString(digest[:])
 }
