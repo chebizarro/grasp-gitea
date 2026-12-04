@@ -759,6 +759,9 @@ func getTagValue(tags nostr.Tags, key string) string {
 // serviceRelayURL returns the relay URL announcements must advertise: the
 // canonical GRASP relay origin when configured, otherwise the hook relay.
 func (s *Service) serviceRelayURL() string {
+	if s.cfg.GRASP08Enabled {
+		return s.cfg.GraspRelayURL // private transport identity is fixed at boot
+	}
 	graspRelayURL, hookRelayURL := s.cfg.GraspRelayURL, s.cfg.HookRelayURL
 	if snapshot := s.policy.Current(); snapshot != nil {
 		graspRelayURL, hookRelayURL = snapshot.GraspRelayURL, snapshot.HookRelayURL

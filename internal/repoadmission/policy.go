@@ -20,6 +20,7 @@ import (
 )
 
 type Rules struct {
+	PrivateMember   func(nostr.PubKey) bool
 	Config          config.ParityConfig
 	RepositoriesDir string
 	Ledger          *store.SQLiteStore
@@ -118,15 +119,21 @@ func (p Rules) path(m store.Mapping) string {
 func (p Rules) Evaluate(ctx context.Context, in Input) (d Decision, err error) {
 	ev := in.Event
 	parity := p.parity() && in.Origin != historical
+	if parity && p.Config.GRASP08Enabled && ev.Kind == nostr.KindRepositoryAnnouncement {
+		member := p.PrivateMember
+		if member == nil {
+			member = func(pk nostr.PubKey) bool { return slices.Contains(p.Config.GRASPPrivateMembers, pk.Hex()) }
+		}
+		if !member(ev.PubKey) {
+			return d, rejected("restricted: announcement author is not a member")
+		}
+	}
 	mailbox := parity && p.Config.GRASP02Enabled && p.Config.GRASP03Enabled
 	if mailbox && IsMailboxIdentity(ev.Kind) {
 		_, _, service := p.Config.CIActorKeys()
 		if service != (nostr.PubKey{}) && ev.PubKey == service {
 			return d, nil
 		}
-	}
-	if parity && p.Config.GRASP08Enabled && !slices.Contains(p.Config.GRASPPrivateMembers, ev.PubKey.Hex()) {
-		return d, rejected("restricted: event author is not a member")
 	}
 	switch ev.Kind {
 	case nostr.KindRepositoryAnnouncement:

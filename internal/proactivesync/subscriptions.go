@@ -540,12 +540,19 @@ func (p *subscriptionPlanner) connect(ctx context.Context, endpoint string, clas
 	if relay.RateLimited(err) {
 		return nil, caps, err
 	}
-	if slices.Contains(caps.Profiles, "GRASP-08") {
+	private, privateMode := p.client.(interface {
+		ConnectPrivatePeer(context.Context, string, relay.Capabilities, error, bool) (*relay.Session, error)
+	})
+	if !privateMode && slices.Contains(caps.Profiles, "GRASP-08") {
 		return nil, caps, &relay.Refusal{Reason: "restricted: peer is private"}
 	}
 	// NIP-11 can be absent; the transport still validates the dial and uses REQ.
 	if err := pace(ctx); err != nil {
 		return nil, caps, err
+	}
+	if privateMode {
+		session, err := private.ConnectPrivatePeer(ctx, endpoint, caps, err, class == discoveryRoute)
+		return session, caps, err
 	}
 	session, err := p.client.Connect(ctx, endpoint)
 	return session, caps, err

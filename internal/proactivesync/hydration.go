@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net/http"
 	"os"
 	"path/filepath"
 	"slices"
@@ -58,6 +59,9 @@ func NewHydrator(sync *Service, admission *repoadmission.Service, ledger *store.
 	now := time.Now
 	return &Hydrator{sync: sync, admission: admission, ledger: ledger, now: now, interval: NormalizeSyncInterval(interval), wake: make(chan struct{}, 1), receiveSlots: make(chan struct{}, 4), git: gitObjects{client: safefetch.GitHTTPClient(), log: sync.logger, budget: gitBudget{now: now}}}
 }
+
+// SetGitHTTPClient installs the boot-selected transport before workers start.
+func (h *Hydrator) SetGitHTTPClient(client *http.Client) { h.git.client = client }
 
 func (h *Hydrator) SetAnnouncementProvisioner(fn func(context.Context, *nostr.Event, string) error) {
 	h.provision = fn

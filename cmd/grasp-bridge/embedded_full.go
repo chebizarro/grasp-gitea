@@ -5,6 +5,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"iter"
 	"log/slog"
@@ -21,6 +22,7 @@ import (
 	"fiatjaf.com/nostr/nip19"
 
 	"github.com/sharegap/grasp-gitea/internal/config"
+	"github.com/sharegap/grasp-gitea/internal/graspprivate"
 	"github.com/sharegap/grasp-gitea/internal/nostrauthz"
 	"github.com/sharegap/grasp-gitea/internal/nostrverify"
 	"github.com/sharegap/grasp-gitea/internal/policy"
@@ -184,6 +186,27 @@ func relayStateOwnerHints(ev *nostr.Event, repoID string) map[string]struct{} {
 
 func startEmbeddedRelay(ctx context.Context, cfg config.Config, policies *policy.Store, logger *slog.Logger, provision *provisioner.Service, profiles ...*profileRegistry) (string, http.Handler, func(context.Context) error, *repoadmission.Service, error) {
 	r := khatru.NewRelay()
+	var private *graspprivate.Gate
+	var stopPrivate func()
+	started := false
+	defer func() {
+		if !started && stopPrivate != nil {
+			stopPrivate()
+		}
+	}()
+	if cfg.GRASP08Enabled {
+		if len(profiles) == 0 || profiles[0] == nil {
+			return "", nil, nil, nil, errors.New("missing private ingress registry")
+		}
+		privateCtx, cancel := context.WithCancel(ctx)
+		stopPrivate = cancel
+		gate, err := newPrivateRelayGate(privateCtx, cfg, r)
+		if err != nil {
+			return "", nil, nil, nil, err
+		}
+		private = gate
+		profiles[0].private = gate
+	}
 	db := &lmdb.LMDBBackend{Path: cfg.EmbeddedRelayDB}
 	if err := db.Init(); err != nil {
 		return "", nil, nil, nil, fmt.Errorf("init embedded relay db: %w", err)
@@ -239,6 +262,9 @@ func startEmbeddedRelay(ctx context.Context, cfg config.Config, policies *policy
 			return len(allow) == 0 || hexAllowed || npubAllowed
 		},
 	}
+	if private != nil {
+		rules.PrivateMember = private.Members.Contains
+	}
 	admission = repoadmission.New(repoStore, db, rules.Evaluate, func(c nostrauthz.RepositoryCoordinate, fn func() error) error {
 		owner, err := nostr.PubKeyFromHex(c.OwnerPubkey)
 		if err != nil {
@@ -265,6 +291,9 @@ func startEmbeddedRelay(ctx context.Context, cfg config.Config, policies *policy
 		return "", nil, nil, nil, fmt.Errorf("index retained relay events: %w", err)
 	}
 	localURL := fmt.Sprintf("ws://localhost:%d", cfg.EmbeddedRelayPort)
+	if private != nil {
+		localURL = privateLocalRelay
+	}
 	drain := wireEmbeddedAdmission(ctx, r, admission, localURL, cfg.GRASPCIEnabled)
 	admission.SetBroadcast(func(ev nostr.Event) { r.BroadcastEvent(ev) })
 	if cfg.GRASP02Enabled {
@@ -305,14 +334,19 @@ func startEmbeddedRelay(ctx context.Context, cfg config.Config, policies *policy
 	relayRootHandler := drain.wrap(graspNIP11Handler(r, cfg, policies, profiles...))
 	addr := fmt.Sprintf(":%d", cfg.EmbeddedRelayPort)
 	httpServer := &http.Server{Addr: addr, Handler: relayRootHandler}
-	go func() {
-		logger.Info("embedded relay listening", "addr", addr, "db", cfg.EmbeddedRelayDB)
-		if err := httpServer.ListenAndServe(); err != nil && err != http.ErrServerClosed {
-			logger.Error("embedded relay failed", "error", err)
-		}
-	}()
+	if private == nil {
+		go func() {
+			logger.Info("embedded relay listening", "addr", addr, "db", cfg.EmbeddedRelayDB)
+			if err := httpServer.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+				logger.Error("embedded relay failed", "error", err)
+			}
+		}()
+	}
 
 	shutdown := func(shutdownCtx context.Context) error {
+		if stopPrivate != nil {
+			stopPrivate()
+		}
 		stop()
 		drain.stop()
 		httpErr := httpServer.Shutdown(shutdownCtx)
@@ -331,6 +365,7 @@ func startEmbeddedRelay(ctx context.Context, cfg config.Config, policies *policy
 		return httpErr
 	}
 
+	started = true
 	return localURL, relayRootHandler, shutdown, admission, nil
 }
 
@@ -435,6 +470,14 @@ func graspNIP11Handler(relayHandler *khatru.Relay, cfg config.Config, policies *
 			writeGRASPNIP11(w, relayHandler, cfg, policies, profiles...)
 			return
 		}
+		if cfg.GRASP08Enabled {
+			if private := privateGate(profiles); private != nil && strings.EqualFold(r.Header.Get("Upgrade"), "websocket") {
+				private.ServeHTTP(w, r)
+			} else {
+				http.NotFound(w, r)
+			}
+			return
+		}
 		relayHandler.ServeHTTP(w, r)
 	})
 }
@@ -444,6 +487,11 @@ func writeGRASPNIP11(w http.ResponseWriter, relayHandler *khatru.Relay, cfg conf
 	w.Header().Set("Access-Control-Allow-Origin", "*")
 
 	info := *relayHandler.Info
+	private := privateGate(profiles)
+	if cfg.GRASP08Enabled && private != nil {
+		info.SupportedNIPs = append([]any(nil), info.SupportedNIPs...)
+		info.AddSupportedNIP("98")
+	}
 	if relayHandler.DeleteEvent != nil {
 		info.AddSupportedNIP("9")
 	}
@@ -466,7 +514,11 @@ func writeGRASPNIP11(w http.ResponseWriter, relayHandler *khatru.Relay, cfg conf
 	}
 	supported := supportedProfiles(cfg.GRASP02Enabled, profiles)
 	supported = appendMailboxProfile(cfg.GRASP03Enabled, supported, profiles)
-	doc["supported_grasps"] = appendArchiveProfile(cfg.GRASP05Enabled, supported, profiles)
+	supported = appendArchiveProfile(cfg.GRASP05Enabled, supported, profiles)
+	if cfg.GRASP08Enabled && private != nil {
+		supported = append(supported, "GRASP-08")
+	}
+	doc["supported_grasps"] = supported
 	doc["repo_acceptance_criteria"] = "Repository announcements must list this service in clone and relays tags; collaboration events must reference a hosted repository or accepted issue, patch, or pull request."
 	if cfg.GRASP05Enabled {
 		doc["repo_acceptance_criteria"] = "Repository announcements normally list this service in clone and relays tags; verified maintainer and archive exceptions may apply. Collaboration events must reference a hosted repository or an accepted thread."

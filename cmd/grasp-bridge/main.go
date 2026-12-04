@@ -25,6 +25,7 @@ import (
 	"github.com/sharegap/grasp-gitea/internal/gitea"
 	"github.com/sharegap/grasp-gitea/internal/giteaproxy"
 	"github.com/sharegap/grasp-gitea/internal/graspci"
+	"github.com/sharegap/grasp-gitea/internal/graspprivate"
 	"github.com/sharegap/grasp-gitea/internal/hiveci"
 	"github.com/sharegap/grasp-gitea/internal/hooks"
 	"github.com/sharegap/grasp-gitea/internal/loom"
@@ -213,6 +214,12 @@ func reconcileHooksOnPolicyChange(ctx context.Context, policies *policy.Store, s
 }
 
 func newServerSigner(ctx context.Context, cfg config.Config, st store.AuthStore, relayURLs []string, logger *slog.Logger) (publisher.ServerSigner, error) {
+	if cfg.GRASP08Enabled {
+		if cfg.BridgeNsec == "" {
+			return nil, nil
+		}
+		return publisher.NewLocalServerSigner(cfg.BridgeNsec)
+	}
 	if cfg.SignetBunkerURL != "" {
 		if cfg.Production() && len(cfg.SignerMasterKey) != 32 {
 			return nil, errors.New("SIGNER_MASTER_KEY is required for production durable signing")
@@ -275,14 +282,12 @@ func guardPostgresTakeover(ctx context.Context, sqliteStore, postgresStore authS
 	return errors.New("refusing empty Postgres auth-store takeover: SQLite contains identities, tokens, or signer grants; migrate the SQLite auth state before setting POSTGRES_DSN, or set POSTGRES_ALLOW_EMPTY_TAKEOVER=true to intentionally start fresh")
 }
 
-// W0 has no private ingress boundary. Never start legacy public listeners
-// when the operator explicitly asked for a private service.
 func validateParityBoot(cfg *config.Config) error {
 	if err := cfg.ValidateParityStartup(); err != nil {
 		return err
 	}
 	if cfg.GRASP08Enabled {
-		return errors.New("GRASP08_ENABLED cannot start: the private relay and Git boundary is not installed")
+		return validatePrivateBoot(cfg)
 	}
 	return nil
 }
@@ -321,22 +326,23 @@ func handleAcceptedHiveCI(ctx context.Context, ledger *store.SQLiteStore, runner
 
 func main() {
 	logger := slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelInfo}))
-	telemetryProvider, telemetryErr := telemetry.Init(context.Background())
-	if telemetryErr != nil {
-		logger.Warn("OpenTelemetry disabled after initialization failure", "error", telemetryErr)
-	}
-	defer func() {
-		if telemetryProvider != nil {
-			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-			defer cancel()
-			telemetryProvider.Shutdown(ctx)
-		}
-	}()
-
 	cfg, err := config.Load()
 	if err != nil {
 		logger.Error("invalid configuration", "error", err)
 		os.Exit(1)
+	}
+	if !cfg.GRASP08Enabled {
+		telemetryProvider, telemetryErr := telemetry.Init(context.Background())
+		if telemetryErr != nil {
+			logger.Warn("OpenTelemetry disabled after initialization failure", "error", telemetryErr)
+		}
+		defer func() {
+			if telemetryProvider != nil {
+				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				defer cancel()
+				telemetryProvider.Shutdown(ctx)
+			}
+		}()
 	}
 	policies, err := policy.Open(cfg.PolicyPath, cfg)
 	if err != nil {
@@ -349,13 +355,17 @@ func main() {
 		os.Exit(1)
 	}
 	var parityRelayClient *relay.Client
+	var serviceSign relay.AuthSigner
+	var servicePublicKey nostr.PubKey
 	if cfg.GRASP02Enabled {
 		serviceKey, err := cfg.OpenServiceSigner()
 		if err != nil {
 			logger.Error("cannot start parity relay session signer", "error", err)
 			os.Exit(1)
 		}
-		parityRelayClient = relay.NewClient(func(ev *nostr.Event) error { return ev.Sign(serviceKey) })
+		serviceSign = func(ev *nostr.Event) error { return ev.Sign(serviceKey) }
+		servicePublicKey = serviceKey.Public()
+		parityRelayClient = relay.NewClient(serviceSign)
 	}
 	seedImport, seededFromEnv := policies.SeedImport()
 	if seededFromEnv {
@@ -398,8 +408,14 @@ func main() {
 	}
 
 	giteaClient := gitea.NewClient(cfg.GiteaURL, cfg.GiteaAdminToken).WithAdminUser(cfg.GiteaAdminUser)
-	hookInstaller := hooks.NewInstaller(cfg.GiteaRepositoriesDir, cfg.HookBinaryPath, cfg.HookRelayURL)
-	hookInstaller.SetPolicyStore(policies)
+	hookRelayURL := cfg.HookRelayURL
+	if cfg.GRASP08Enabled {
+		hookRelayURL = "http://" + cfg.Listen
+	}
+	hookInstaller := hooks.NewInstaller(cfg.GiteaRepositoriesDir, cfg.HookBinaryPath, hookRelayURL)
+	if !cfg.GRASP08Enabled {
+		hookInstaller.SetPolicyStore(policies)
+	}
 	bindArchiveAccess(cfg, policies, st)
 	hookInstaller.SetArchiveAccess(cfg.GRASP05Enabled)
 	nip05Resolver := nip05resolve.NewResolver(5 * time.Minute)
@@ -427,6 +443,12 @@ func main() {
 		logger.Warn("archive access unavailable for incomplete mappings", "error", err)
 	}
 
+	if cfg.GRASP08Enabled {
+		if err := preparePrivateHooks(st, hookInstaller); err != nil {
+			logger.Error("private hook setup failed", "error", err)
+			os.Exit(1)
+		}
+	}
 	if err := provisionerSvc.ConfigureArchiveBudget(context.Background()); err != nil {
 		logger.Error("archive capacity ledger unavailable", "error", err)
 		os.Exit(1)
@@ -480,7 +502,7 @@ func main() {
 	}
 
 	var signerSvc *signer.Service
-	if cfg.SignerEnabled() {
+	if cfg.SignerEnabled() && !cfg.GRASP08Enabled {
 		signerSvc, err = signer.NewService(sharedStore, cfg.SignerMasterKey, signer.WithTrustedMultiplexedBunkerURI(cfg.SignetBunkerURL))
 		if err != nil {
 			logger.Error("failed to create signer service", "error", err)
@@ -500,6 +522,9 @@ func main() {
 			os.Exit(1)
 		}
 		hydrator = newParityHydrator(cfg, proactiveSyncSvc, admission, st, provisionerSvc, profiles)
+		if cfg.GRASP08Enabled {
+			hydrator.SetGitHTTPClient(privateGitClient(profiles.private.Members, serviceSign))
+		}
 		if cfg.GRASP05Enabled {
 			go notifyArchivePolicyChanges(ctx, policies, admission, st, logger)
 		}
@@ -552,6 +577,9 @@ func main() {
 		publisherSvc.SetStateHeadExclusions(st.ReflectedHeads)
 	}
 	publisherSvc.SetAdditionalRelayURLs(embeddedRelayURL)
+	if cfg.GRASP08Enabled {
+		installPrivatePublisher(admission, publisherSvc, embeddedRelayURL)
+	}
 	configManager := configfabric.New(policies, publisherSvc, logger)
 	if seedImport != nil && !seedImport.StatusPublished {
 		if statusErr := configManager.PublishEnvSeedStatus(ctx, seedImport); statusErr != nil {
@@ -611,10 +639,12 @@ func main() {
 		}
 		logger.Warn("preferred Loom dispatch unavailable; both mode will use local Hive-CI")
 	}
-	go loomDispatcher.Run(ctx)
+	if !cfg.GRASP08Enabled {
+		go loomDispatcher.Run(ctx)
+	}
 
 	hiveRunner := hiveci.New(hiveci.Config{
-		Enabled:       cfg.HiveCIEnabled,
+		Enabled:       cfg.HiveCIEnabled && !cfg.GRASP08Enabled, // no verified private act executor yet
 		ActPath:       cfg.HiveCIActPath,
 		TriggerRepos:  cfg.CITriggerRepos,
 		RunTimeout:    cfg.HiveCIRunTimeout,
@@ -631,7 +661,7 @@ func main() {
 	}
 	go hiveRunner.RunTerminalRetries(ctx)
 	loomSvc := loom.New(loom.Config{
-		Enabled: cfg.LoomEnabled, ContextPrefix: cfg.LoomStatusContextPrefix,
+		Enabled: cfg.LoomEnabled && !cfg.GRASP08Enabled, ContextPrefix: cfg.LoomStatusContextPrefix,
 		FutureSkew: cfg.LoomFutureSkew, ResultGrace: cfg.LoomResultGrace,
 		LogFetcher: loom.NewBlossomFetcher(cfg.LoomLogMaxBytes), Wallet: loomWallet,
 	}, st, statusSink, logger)
@@ -660,6 +690,9 @@ func main() {
 	}
 
 	apiServer := api.New(cfg, provisionerSvc, publisherSvc, st, logger)
+	if cfg.GRASP08Enabled {
+		apiServer.SetPrivateBoundary(profiles.private.Members, cfg.GRASPPrivatePublicOrigin, profiles.private.Endpoint, cfg.EdgeSharedSecret, cfg.AdminAPIToken, servicePublicKey, graspprivate.HookReads(admission))
+	}
 	if hydrator != nil {
 		apiServer.SetPendingGit(hydrator.ServePendingGit)
 	}
@@ -834,7 +867,7 @@ func main() {
 	}
 
 	// Wire webhook handler for NIP-34 events (PRs, issues, patches, labels)
-	if (publisherSvc.Enabled() || (signerSvc != nil && signerSvc.Enabled())) && cfg.GiteaWebhookSecret != "" {
+	if (publisherSvc.Enabled() || (signerSvc != nil && signerSvc.Enabled()) || (cfg.GRASP08Enabled && hydrator != nil)) && cfg.GiteaWebhookSecret != "" {
 		webhookHandler := webhook.New(publisherSvc, st, cfg.GiteaWebhookSecret, logger)
 		webhookHandler.SetGraspPublicURL(cfg.GraspPublicURL)
 		webhookHandler.SetRepositoriesDir(cfg.GiteaRepositoriesDir)
@@ -886,8 +919,21 @@ func main() {
 	var admissionDone sync.WaitGroup
 	if admission != nil {
 		if parityRelayClient != nil {
+			var transport proactivesync.PeerTransport = parityRelayClient
+			if cfg.GRASP08Enabled {
+				gate := profiles.private
+				unsigned := relay.NewClient(nil)
+				transport = graspprivate.PeerTransport{Client: parityRelayClient, Discovery: unsigned, Members: gate.Members}
+				admissionDone.Go(func() {
+					if err := gate.Members.RunReferences(ctx, admission, gate.Endpoint); err != nil && ctx.Err() == nil {
+						logger.Error("private membership unavailable")
+						cancel()
+					}
+				})
+				admissionDone.Go(func() { gate.Members.RunProbes(ctx, unsigned.Probe) })
+			}
 			admissionDone.Go(func() {
-				if err := runBridgeRelaySubscriptions(ctx, cfg, proactiveSyncSvc, parityRelayClient, admission, st, policies.Changes, profiles, embeddedRelayURL, cfg.GraspRelayURL); err != nil && ctx.Err() == nil {
+				if err := runBridgeRelaySubscriptions(ctx, cfg, proactiveSyncSvc, transport, admission, st, policies.Changes, profiles, embeddedRelayURL, cfg.GraspRelayURL); err != nil && ctx.Err() == nil {
 					logger.Error("parity relay planner failed", "error", err)
 					cancel()
 				}
@@ -927,6 +973,9 @@ func main() {
 				client = relay.NewClient(nil)
 			}
 			dialer, err := openCIOutboxDialer(cfg, embeddedRelayURL, client)
+			if err == nil && cfg.GRASP08Enabled {
+				dialer, err = privateCIDialer(dialer, profiles.private, servicePublicKey)
+			}
 			if err != nil {
 				logger.Error("failed to initialize CI relay transport", "error", err)
 				os.Exit(1)
@@ -950,7 +999,7 @@ func main() {
 			admissionDone.Go(func() {
 				runCIControlSubscriptions(ctx, logger, admission, dialer, ciIntake, policies, embeddedRelayURL)
 			})
-			if inbox != nil {
+			if inbox != nil && !cfg.GRASP08Enabled {
 				for _, endpoint := range inbox.Relays {
 					admissionDone.Go(func() {
 						if err := inbox.Listen(ctx, client, endpoint, ciIntake.PublicKey); err != nil && ctx.Err() == nil {
@@ -1108,7 +1157,12 @@ func main() {
 	} else {
 		subscriberDone = runLiveRelaySubscriber(ctx, policies, embeddedRelayURL, handler, logger)
 	}
-	configSubscriberDone := runLiveConfigSubscriber(ctx, policies, embeddedRelayURL, configManager, logger)
+	var configSubscriberDone <-chan struct{}
+	if cfg.GRASP08Enabled {
+		configSubscriberDone = subscriberDone
+	} else {
+		configSubscriberDone = runLiveConfigSubscriber(ctx, policies, embeddedRelayURL, configManager, logger)
+	}
 
 	// Loom rides a dedicated subscriber: the embedded repository relay rejects
 	// these canonical kinds, so an empty LOOM_RELAY_URLS falls back only to the

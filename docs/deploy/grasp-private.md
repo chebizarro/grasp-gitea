@@ -1,0 +1,16 @@
+# Deploying GRASP-08
+
+Use a fresh, dedicated private trust domain. Membership gives read access to **every** repository on the service; tenants are not private from one another. Do not turn a public service private in place or restore a public data directory. Nothing can retract past public publication.
+
+Build with `-tags full` and enable `EMBEDDED_RELAY`, `GRASP02_ENABLED`, `GRASP08_ENABLED`, and `GITEA_FULL_PROXY_ENABLED`. Leave `GRASP06_ENABLED` off. Set:
+
+- `GRASP_PRIVATE_MEMBERS`: explicit initial npubs or hex pubkeys.
+- `GRASP_PRIVATE_PUBLIC_ORIGIN`: canonical `https://` origin of the public edge. `GRASP_RELAY_URL`, if provided, must identify the WebSocket root at the same origin.
+- `GRASP_SERVICE_SIGNER_FILE`: dedicated owner-only nsec file. Its pubkey is published by NIP-11 and root NIP-05 and signs both outbound AUTH and Git credentials. List a peer in an accepted announcement to discover its advertised owner. A held announcement does not grant access; seed at least one already-servable announcement or use explicit keys during bootstrap.
+- `LISTEN=127.0.0.1:8090`, `GITEA_URL=http://127.0.0.1:3000`, and an unguessable `GRASP_EDGE_SHARED_SECRET` and `ADMIN_API_TOKEN`. Set `BRIDGE_PUBLIC_URL` and Gitea `ROOT_URL` to the operator UI origin.
+
+Use the [private nginx template](../../deploy/nginx/grasp-private.conf.example) **instead of** the public/native Gitea vhost. The private relay does not open the standalone embedded port. The public edge forwards only to the filtered bridge; it overwrites the public marker and removes the operator header. The separate operator vhost verifies a client certificate before inserting the operator header. Keep the header value in a root-owned include. Admin endpoints retain their own bearer checks. Webhooks use the local bridge URL and the configured webhook secret. Pre-receive uses the local bridge URL and the existing `GRASP_HOOK_ADMIN_TOKEN_FILE` mounted in Gitea; for the archive push-access check set `GRASP_HOOK_ADMIN_URL` to the same loopback bridge URL. The token file contents must match `ADMIN_API_TOKEN`.
+
+Co-locate the edge, bridge and backend on one host/network namespace. Bind Gitea **only** to loopback (`HTTP_ADDR = 127.0.0.1`); set `DISABLE_SSH = true` and disable external `gitea serv` / Git SSH access. Do not publish backend, database, internal HTTP, or metrics ports through another vhost, container port map, tunnel or load balancer. Boot refuses non-loopback endpoints, a missing operator credential, and a backend port that accepts a connection on a non-loopback interface. It cannot infer external ingress rules: verify from a separate host that native Git, Gitea UI/API, admin, webhooks, observability and SSH are unreachable outside operator ingress.
+
+Guarded NIP-11 probes and approved HTTPS Git/WS connections are required for peer sync. Only identity discovery may use public index relays. A private instance does not send results to public CI destinations; the delivery worker rechecks private peer approval before dialing. External Blossom retention, remote bridge signing, Nix and remote Loom are unavailable in this mode. Legacy local act dispatch is disabled until the executor and result routing satisfy private deployment requirements. Keep stdout and backend logs within the operator trust domain; public access logs and bridge telemetry export are disabled.

@@ -76,6 +76,7 @@ func NewClient(sign AuthSigner) *Client {
 }
 
 type Capabilities struct {
+	PubKey     string   `json:"pubkey"`
 	NIPs       []int    `json:"supported_nips"`
 	Profiles   []string `json:"supported_grasps"`
 	Limitation struct {

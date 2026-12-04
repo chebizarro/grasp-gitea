@@ -142,7 +142,14 @@ func (s *Server) isRelayRootRequest(r *http.Request) bool {
 // handler resolves (npub, repo-id) through the mapping store and hands the
 // request to the shared streaming proxy, which decides credentials.
 func (s *Server) gitHTTPNpubProxy(w http.ResponseWriter, r *http.Request, npub, repoID, gitSubpath string) {
+	if s.private != nil {
+		w = &privateGitResponse{ResponseWriter: w}
+	}
 	setGitHTTPCORS(w.Header())
+	var allowed bool
+	if r, allowed = s.checkPrivateGit(w, r, npub, repoID, gitSubpath); !allowed {
+		return
+	}
 	isLFS := giteaproxy.IsLFSSubpath(gitSubpath)
 	if isLFS {
 		// LFS clients preflight PUT/DELETE carrying an Authorization header;
