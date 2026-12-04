@@ -67,11 +67,19 @@ func (s *CIClaims) RenewLocal(ctx context.Context, runID string) (bool, error) {
  WHERE run_id=$1 AND lease_owner=$2 AND fence=1 AND backend='legacy-local' AND state='active' AND lease_until>DB_NOW`), runID, s.owner, CIClaimLease.Milliseconds()))
 }
 
-// FinishLocal makes terminal evidence durable and available for projection.
+func (s *CIClaims) HasLocalClaim(ctx context.Context, runID string) (bool, error) {
+	var exists bool
+	err := s.db.QueryRowContext(ctx, s.query(`SELECT EXISTS (
+ SELECT 1 FROM ci_runs WHERE run_id=$1 AND backend='legacy-local')`), runID).Scan(&exists)
+	return exists, err
+}
+
+// FinishLocal retains terminal evidence and gives the executor the first
+// chance to project it. Recovery can take over after that lease expires.
 func (s *CIClaims) FinishLocal(ctx context.Context, runID, conclusion, doc string) (bool, error) {
 	return ciChanged(s.db.ExecContext(ctx, s.query(`UPDATE ci_runs SET state='finalizing', revision=revision+1,
- conclusion=$3,binding_doc=$4,concluded_at=DB_NOW,lease_until=DB_NOW
- WHERE run_id=$1 AND lease_owner=$2 AND fence=1 AND backend='legacy-local' AND lease_until>DB_NOW AND state='active'`), runID, s.owner, conclusion, doc))
+ conclusion=$3,binding_doc=$4,concluded_at=DB_NOW,lease_until=DB_NOW+$5
+ WHERE run_id=$1 AND lease_owner=$2 AND fence=1 AND backend='legacy-local' AND lease_until>DB_NOW AND state='active'`), runID, s.owner, conclusion, doc, CIClaimLease.Milliseconds()))
 }
 
 // RecoverLocal claims finished or expired local attempts for status projection.

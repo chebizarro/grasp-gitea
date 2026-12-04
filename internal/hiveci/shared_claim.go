@@ -75,33 +75,58 @@ func (r *Runner) runSharedLocal(ctx context.Context, mapping store.Mapping, ev *
 			}
 		}
 	}()
-	success, reason := r.runWorkflow(runCtx, mapping, trigger, commit, workflow, renew)
+	pending, pendingErr := r.claimCommitStatus(runCtx, ref, "hive-ci: workflow queued")
+	var reason string
+	switch {
+	case pendingErr != nil:
+		pendingErr = fmt.Errorf("persist pending shared HiveCI status: %w", pendingErr)
+		status.State, reason = store.LoomStatusError, "unable to persist pending status; act was not started"
+	case !pending:
+		// An existing legacy status is not permission to run again.
+		pendingErr = errors.New("pending HiveCI status was already claimed")
+		status.State, reason = store.LoomStatusError, "pending status already claimed; act was not started"
+	default:
+		var success bool
+		success, reason = r.runWorkflow(runCtx, mapping, trigger, commit, workflow, renew)
+		status.State = store.LoomStatusFailure
+		if success {
+			status.State = store.LoomStatusSuccess
+		}
+	}
 	cancel()
 	<-done
-	status.State = store.LoomStatusFailure
-	if success {
-		status.State = store.LoomStatusSuccess
-	}
 	status.Source, status.Description, status.ProtocolEventID = store.LoomSourceLocal, "hive-ci: "+reason, ref.WorkflowRunID+":terminal"
 	r.mu.Lock()
 	r.terminalRetries[ref.WorkflowRunID] = status
 	r.mu.Unlock()
 	finishCtx, stop := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 	defer stop()
-	if err := r.retainSharedTerminal(finishCtx, status); err != nil {
-		return err
+	owned, err := r.retainSharedTerminal(finishCtx, status)
+	if err != nil {
+		return errors.Join(pendingErr, err)
 	}
 	r.mu.Lock()
 	delete(r.terminalRetries, ref.WorkflowRunID)
 	r.mu.Unlock()
-	return r.projectSharedLocal(finishCtx)
+	if !owned {
+		return pendingErr
+	}
+	return errors.Join(pendingErr, r.projectSharedStatus(finishCtx, status, 1))
 }
 
-func (r *Runner) retainSharedTerminal(ctx context.Context, status loom.Status) error {
-	// A false CAS means this result has already been retained or its lease
-	// expired. Neither permits overwriting the ledger or re-executing.
-	_, err := r.sharedClaims.FinishLocal(ctx, status.Ref.WorkflowRunID, status.State, encodeSharedStatus(status))
-	return err
+func (r *Runner) retainSharedTerminal(ctx context.Context, status loom.Status) (bool, error) {
+	conclusion := status.State
+	if conclusion == store.LoomStatusError {
+		conclusion = "startup_failure"
+	}
+	return r.sharedClaims.FinishLocal(ctx, status.Ref.WorkflowRunID, conclusion, encodeSharedStatus(status))
+}
+
+func (r *Runner) projectSharedStatus(ctx context.Context, status loom.Status, fence int64) error {
+	if err := r.statusSink.Set(ctx, status); err != nil {
+		return err
+	}
+	return r.sharedClaims.AckLocal(ctx, status.Ref.WorkflowRunID, fence)
 }
 
 func (r *Runner) projectSharedLocal(ctx context.Context) error {
@@ -117,11 +142,7 @@ func (r *Runner) projectSharedLocal(ctx context.Context) error {
 				failures = errors.Join(failures, fmt.Errorf("invalid shared HiveCI status document for %s", p.RunID))
 				continue
 			}
-			if err := r.statusSink.Set(ctx, doc.Status); err != nil {
-				failures = errors.Join(failures, err)
-				continue
-			}
-			failures = errors.Join(failures, r.sharedClaims.AckLocal(ctx, p.RunID, p.Fence))
+			failures = errors.Join(failures, r.projectSharedStatus(ctx, doc.Status, p.Fence))
 		}
 		if failures != nil || len(projections) == 0 {
 			return failures

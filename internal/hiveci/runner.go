@@ -644,6 +644,15 @@ func (r *Runner) RecoverInterruptedLocalRuns(ctx context.Context) error {
 		return fmt.Errorf("list interrupted local HiveCI runs: %w", err)
 	}
 	for _, job := range jobs {
+		if r.sharedClaims != nil {
+			shared, err := r.sharedClaims.HasLocalClaim(ctx, job.WorkflowRunID)
+			if err != nil {
+				return fmt.Errorf("check shared HiveCI claim for pending status: %w", err)
+			}
+			if shared {
+				continue // The shared lease and evidence govern recovery.
+			}
+		}
 		statusContext := job.StatusContext
 		if statusContext == "" {
 			statusContext = loom.Context(r.statusPrefix, job.WorkflowPath)
@@ -726,7 +735,11 @@ func (r *Runner) retryTerminalStatuses(ctx context.Context) {
 		attemptCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 		var err error
 		if r.sharedClaims != nil {
-			err = r.retainSharedTerminal(attemptCtx, status)
+			var owned bool
+			owned, err = r.retainSharedTerminal(attemptCtx, status)
+			if err == nil && owned {
+				err = r.projectSharedStatus(attemptCtx, status, 1)
+			}
 		} else {
 			err = r.statusSink.Set(attemptCtx, status)
 		}

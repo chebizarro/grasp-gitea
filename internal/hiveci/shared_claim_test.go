@@ -3,6 +3,7 @@ package hiveci
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -94,8 +95,14 @@ func TestCISharedClaimAndRecovery(t *testing.T) {
 				}
 			}
 			assertActCount(t, count, 1)
-			if len(s1.statuses)+len(s2.statuses) != 1 {
-				t.Fatalf("expected one terminal status: %v, %v", s1.statuses, s2.statuses)
+			winner, loser := s1.statuses, s2.statuses
+			if len(winner) == 0 {
+				winner, loser = loser, winner
+			}
+			if len(loser) != 0 || len(winner) != 2 ||
+				winner[0].State != store.LoomStatusPending || winner[1].State != store.LoomStatusSuccess ||
+				winner[0].Ref.WorkflowRunID != winner[1].Ref.WorkflowRunID {
+				t.Fatalf("expected pending then success only from winner: %v, %v", s1.statuses, s2.statuses)
 			}
 
 			ev = signedHiveEvent(t, priv, relay.KindRepositoryState, tags, "replacement fixture")
@@ -105,6 +112,14 @@ func TestCISharedClaimAndRecovery(t *testing.T) {
 			won, err := first.Claim(ctx, store.CIClaim{RunID: ref.WorkflowRunID, Key: store.LegacyCIKey(coordinate, ev.ID.Hex(), repo.commit, workflow, "push"), Coordinate: coordinate, TriggerID: ev.ID.Hex(), Commit: repo.commit, Workflow: workflow, Backend: "legacy-local", Document: encodeSharedStatus(recovery)})
 			if !won || err != nil {
 				t.Fatalf("seed owned run: %v, %v", won, err)
+			}
+			// The winner can have a local pending status; the shared lease,
+			// not the legacy pending list, decides whether it is interrupted.
+			r2.SetStatusSink(loom.NewDurableStatusSink(st, nil, time.Hour, 20, nil), "hive-ci")
+			pending, err := r2.claimCommitStatus(ctx, ref, "hive-ci: workflow queued")
+			r2.SetStatusSink(s2, "hive-ci")
+			if !pending || err != nil {
+				t.Fatalf("seed pending status: %v, %v", pending, err)
 			}
 			s2.statuses = nil
 			if err := r2.RecoverInterruptedLocalRuns(ctx); err != nil {
@@ -129,6 +144,64 @@ func TestCISharedClaimAndRecovery(t *testing.T) {
 				t.Fatal(err)
 			}
 			assertActCount(t, count, 1)
+		})
+	}
+}
+
+type failingPendingSink struct {
+	recordingStatusSink
+	calls int
+	err   error
+}
+
+func (s *failingPendingSink) Claim(context.Context, loom.Status) (bool, error) {
+	s.calls++
+	return false, s.err
+}
+
+func TestSharedPendingFailureReportsTerminalWithoutLaunching(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		err  error
+	}{
+		{"write failure", errors.New("pending store unavailable")},
+		{"existing status", nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			st, mapping, priv := newHiveTestStore(t)
+			repo := setupHiveRepo(t, mapping, ".gitea/workflows/ci.yml")
+			act, count := countingAct(t)
+			ev := signedHiveEvent(t, priv, relay.KindRepositoryState, nostr.Tags{
+				{"d", mapping.RepoID}, {"p", mapping.Pubkey}, {"refs/heads/main", repo.commit},
+			}, "")
+			r := New(Config{Enabled: true, ActPath: act, TriggerRepos: []string{"*"}}, st, repo.repositoriesDir, nil)
+			failed := &failingPendingSink{err: tc.err}
+			r.SetStatusSink(failed, "hive-ci")
+			r.SetSharedClaims(st.CIClaims())
+			if err := r.HandleEvent(ctx, ev); err == nil || (tc.err != nil && !errors.Is(err, tc.err)) {
+				t.Fatalf("expected pending failure, got %v", err)
+			}
+			if failed.calls != 1 || len(failed.statuses) != 1 || failed.statuses[0].State != store.LoomStatusError ||
+				!strings.Contains(failed.statuses[0].Description, "act was not started") {
+				t.Fatalf("pending calls=%d, terminal statuses=%+v", failed.calls, failed.statuses)
+			}
+			replacement := New(Config{Enabled: true, ActPath: act, TriggerRepos: []string{"*"}}, st, repo.repositoriesDir, nil)
+			observed := &recordingStatusSink{}
+			replacement.SetStatusSink(observed, "hive-ci")
+			replacement.SetSharedClaims(st.CIClaims())
+			if err := replacement.RecoverInterruptedLocalRuns(ctx); err != nil {
+				t.Fatal(err)
+			}
+			if err := replacement.HandleEvent(ctx, ev); err != nil {
+				t.Fatal(err)
+			}
+			if len(observed.statuses) != 0 {
+				t.Fatalf("replacement wrote statuses: %+v", observed.statuses)
+			}
+			if _, err := os.Stat(count); !os.IsNotExist(err) {
+				t.Fatalf("act ran or count check failed: %v", err)
+			}
 		})
 	}
 }
