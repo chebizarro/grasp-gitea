@@ -1,0 +1,151 @@
+// Copyright 2026 Sharegap contributors. All rights reserved.
+// Use of this source code is governed by a BSD-style license.
+
+package store
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"time"
+)
+
+// ParityCILedger scopes all mutations to one coordinator. Legacy rows use the
+// empty coordinator key and are not visible to this ledger.
+type ParityCILedger struct {
+	claims      *CIClaims
+	coordinator string
+}
+
+func (s *SQLiteStore) ParityCILedger(coordinator string) (*ParityCILedger, error) {
+	return newParityCILedger(s.CIClaims(), coordinator)
+}
+func (s *PostgresStore) ParityCILedger(coordinator string) (*ParityCILedger, error) {
+	return newParityCILedger(s.CIClaims(), coordinator)
+}
+func newParityCILedger(claims *CIClaims, coordinator string) (*ParityCILedger, error) {
+	if coordinator == "" {
+		return nil, errors.New("parity ledger requires a coordinator identity")
+	}
+	return &ParityCILedger{claims: claims, coordinator: coordinator}, nil
+}
+
+type ParityCIRun struct {
+	RunID, ClaimKey, Coordinate, TriggerID, Commit, WorkflowPath, WorkflowSHA256 string
+	Family, Backend, Binding, Plan                                               string
+}
+
+type ParityCILease struct {
+	RunID           string
+	Revision, Fence int64
+}
+
+type ParityCIPublish struct {
+	EventID, Destination string
+	Payload              []byte
+}
+
+// Queue deduplicates logical admission and commits any initial publications
+// alongside the run. All payloads must be built before entering the store.
+func (s *ParityCILedger) Queue(ctx context.Context, run ParityCIRun, publish []ParityCIPublish) (bool, error) {
+	c := s.claims
+	tx, err := c.db.BeginTx(ctx, nil)
+	if err != nil {
+		return false, err
+	}
+	defer tx.Rollback()
+	inserted, err := ciChanged(tx.ExecContext(ctx, c.query(`INSERT INTO ci_runs
+	 (run_id,claim_key,coordinator_pubkey,coordinate,trigger_id,"commit",workflow_path,workflow_sha256,family,backend,state,binding_doc,plan_doc,queued_at)
+	 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,'queued',$11,$12,DB_NOW) ON CONFLICT DO NOTHING`),
+		run.RunID, run.ClaimKey, s.coordinator, run.Coordinate, run.TriggerID, run.Commit, run.WorkflowPath, run.WorkflowSHA256, run.Family, run.Backend, run.Binding, run.Plan))
+	if err != nil || !inserted {
+		return false, err
+	}
+	if err := s.insertPublications(ctx, tx, publish); err != nil {
+		return false, err
+	}
+	if err := tx.Commit(); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+// Claim grants launch permission exactly once, via queued -> active. A lease
+// recovery never returns an active row to queued.
+func (s *ParityCILedger) Claim(ctx context.Context, runID string, revision int64, duration time.Duration) (ParityCILease, bool, error) {
+	return s.lease(ctx, runID, revision, duration, false)
+}
+
+// Recover obtains observation ownership only. If the effect was active when
+// its executor disappeared, the durable state is interrupted, not retryable.
+func (s *ParityCILedger) Recover(ctx context.Context, runID string, revision int64, duration time.Duration) (ParityCILease, bool, error) {
+	return s.lease(ctx, runID, revision, duration, true)
+}
+
+func (s *ParityCILedger) lease(ctx context.Context, runID string, revision int64, duration time.Duration, recovery bool) (ParityCILease, bool, error) {
+	lease := ParityCILease{RunID: runID}
+	if duration.Milliseconds() <= 0 {
+		return lease, false, errors.New("positive CI lease duration required")
+	}
+	state := `state='active',started_at=DB_NOW`
+	eligible := `state='queued' AND lease_owner IS NULL`
+	if recovery {
+		state = `state=CASE WHEN state='active' THEN 'interrupted' ELSE state END`
+		eligible = `((state IN ('active','cancelling','interrupted','finalizing') AND lease_until<=DB_NOW)
+		OR (state='cancelling' AND started_at IS NULL AND lease_owner IS NULL))`
+	}
+	c := s.claims
+	err := c.db.QueryRowContext(ctx, c.query(`UPDATE ci_runs SET `+state+`,revision=revision+1,fence=fence+1,lease_owner=$1,lease_until=DB_NOW+$2
+	 WHERE run_id=$3 AND revision=$4 AND coordinator_pubkey=$5 AND `+eligible+` RETURNING revision,fence`), c.owner, duration.Milliseconds(), runID, revision, s.coordinator).Scan(&lease.Revision, &lease.Fence)
+	if errors.Is(err, sql.ErrNoRows) {
+		return lease, false, nil
+	}
+	return lease, err == nil, err
+}
+
+func (s *ParityCILedger) Renew(ctx context.Context, lease ParityCILease, duration time.Duration) (bool, error) {
+	if duration.Milliseconds() <= 0 {
+		return false, errors.New("positive CI lease duration required")
+	}
+	c := s.claims
+	return ciChanged(c.db.ExecContext(ctx, c.query(`UPDATE ci_runs SET lease_until=DB_NOW+$1 WHERE run_id=$2 AND revision=$3 AND fence=$4 AND coordinator_pubkey=$5 AND lease_owner=$6 AND lease_until>DB_NOW`), duration.Milliseconds(), lease.RunID, lease.Revision, lease.Fence, s.coordinator, c.owner))
+}
+
+// Conclude atomically freezes terminal state and queues exact signed bytes.
+// Cancel acceptance supersedes any old active token by advancing revision.
+func (s *ParityCILedger) Conclude(ctx context.Context, lease ParityCILease, conclusion string, publish []ParityCIPublish) (bool, error) {
+	c := s.claims
+	tx, err := c.db.BeginTx(ctx, nil)
+	if err != nil {
+		return false, err
+	}
+	defer tx.Rollback()
+	changed, err := ciChanged(tx.ExecContext(ctx, c.query(`UPDATE ci_runs SET state='concluded',revision=revision+1,concluded_at=DB_NOW,conclusion=$1,lease_owner=NULL,lease_until=NULL
+	 WHERE run_id=$2 AND revision=$3 AND fence=$4 AND coordinator_pubkey=$5 AND lease_owner=$6 AND lease_until>DB_NOW
+	 AND state IN ('active','cancelling','interrupted','finalizing') AND (state!='cancelling' OR $7='cancelled')`),
+		conclusion, lease.RunID, lease.Revision, lease.Fence, s.coordinator, c.owner, conclusion))
+	if err != nil || !changed {
+		return false, err
+	}
+	if err := s.insertPublications(ctx, tx, publish); err != nil {
+		return false, err
+	}
+	if err := tx.Commit(); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+func (s *ParityCILedger) insertPublications(ctx context.Context, tx *sql.Tx, publications []ParityCIPublish) error {
+	for _, p := range publications {
+		if p.EventID == "" || p.Destination == "" || len(p.Payload) == 0 {
+			return errors.New("incomplete CI publication")
+		}
+		_, err := tx.ExecContext(ctx, s.claims.query(`INSERT INTO ci_outbox (event_id,destination,payload,next_attempt_at) VALUES ($1,$2,$3,DB_NOW)`), p.EventID, p.Destination, p.Payload)
+		if err != nil {
+			return fmt.Errorf("queue CI publication: %w", err)
+		}
+	}
+	return nil
+}

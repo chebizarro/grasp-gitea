@@ -52,6 +52,48 @@ func writeTestFrame(ctx context.Context, ws *websocket.Conn, args ...any) error 
 	return ws.Write(ctx, websocket.MessageText, raw)
 }
 
+func TestSessionPublishSignedJSONRetriesExactBytes(t *testing.T) {
+	ev := testEvent(t, nostr.Generate(), 200, 1)
+	canonical, err := json.Marshal(ev)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Noncanonical, valid JSON ensures a parse/marshal roundtrip won't pass.
+	raw := append([]byte("{\n  "), canonical[1:]...)
+	wantFrame := `["EVENT",` + string(raw) + `]`
+	var deliveries atomic.Int32
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		ws, err := websocket.Accept(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer ws.CloseNow()
+		for attempt := 0; attempt < 2; attempt++ {
+			_, msg, err := ws.Read(r.Context())
+			if err != nil {
+				return
+			}
+			if string(msg) != wantFrame {
+				t.Error("publication reserialized the signed JSON")
+			}
+			deliveries.Add(1)
+			if err := writeTestFrame(r.Context(), ws, "OK", ev.ID.Hex(), attempt == 1, ""); err != nil {
+				return
+			}
+		}
+	})
+	ctx, s, _, _ := testConnect(t, handler, nil)
+	if f, err := s.PublishSignedJSON(ctx, raw); err == nil || f.OK {
+		t.Fatalf("negative relay OK accepted: %+v, %v", f, err)
+	}
+	if f, err := s.PublishSignedJSON(ctx, raw); err != nil || !f.OK {
+		t.Fatalf("positive relay OK not accepted: %+v, %v", f, err)
+	}
+	if deliveries.Load() != 2 {
+		t.Fatalf("got %d relay deliveries, want two", deliveries.Load())
+	}
+}
+
 func TestSessionAuthAndPublishOK(t *testing.T) {
 	key := nostr.Generate()
 	ev := testEvent(t, key, 200, 1)
