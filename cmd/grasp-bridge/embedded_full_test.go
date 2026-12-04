@@ -5,7 +5,9 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"iter"
 	"net/http/httptest"
+	"path/filepath"
 	"testing"
 
 	"fiatjaf.com/nostr"
@@ -14,15 +16,20 @@ import (
 
 	"github.com/sharegap/grasp-gitea/internal/config"
 	"github.com/sharegap/grasp-gitea/internal/relay"
+	"github.com/sharegap/grasp-gitea/internal/repoadmission"
+	"github.com/sharegap/grasp-gitea/internal/store"
 )
 
 const embeddedRelayTestSecretKey = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
 
-type fakeHostedRepoChecker map[string]struct{}
-
-func (f fakeHostedRepoChecker) MappingExists(_ context.Context, npub string, repoID string) (bool, error) {
-	_, ok := f[npub+"\x00"+repoID]
-	return ok, nil
+func embeddedPolicyStore(t *testing.T) *store.SQLiteStore {
+	t.Helper()
+	s, err := store.Open(filepath.Join(t.TempDir(), "policy.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
+	return s
 }
 
 func TestEmbeddedRelayPolicyAcceptsCollaborationKindsReferencingHostedRepo(t *testing.T) {
@@ -35,7 +42,11 @@ func TestEmbeddedRelayPolicyAcceptsCollaborationKindsReferencingHostedRepo(t *te
 		t.Fatalf("owner pubkey: %v", err)
 	}
 	npub := nip19.EncodeNpub(pk)
-	policy := makeEmbeddedRelayRejectPolicy(fakeHostedRepoChecker{npub + "\x00" + "repo1": {}}, nil)
+	s := embeddedPolicyStore(t)
+	if err := s.UpsertMapping(context.Background(), store.Mapping{Npub: npub, Pubkey: pubkey, RepoID: "repo1"}); err != nil {
+		t.Fatal(err)
+	}
+	policy := repoadmission.Rules{Ledger: s}
 
 	kinds := []nostr.Kind{
 		relay.KindPatch,
@@ -54,9 +65,8 @@ func TestEmbeddedRelayPolicyAcceptsCollaborationKindsReferencingHostedRepo(t *te
 				Kind: kind,
 				Tags: nostr.Tags{{"a", "30617:" + pubkey + ":repo1"}},
 			}
-			reject, msg := policy(context.Background(), ev)
-			if reject {
-				t.Fatalf("expected kind %d referencing hosted repo to be accepted, rejected with %q", kind, msg)
+			if _, err := policy.Evaluate(context.Background(), repoadmission.Input{Event: *ev}); err != nil {
+				t.Fatalf("expected kind %d referencing hosted repo to be accepted: %v", kind, err)
 			}
 		})
 	}
@@ -68,34 +78,73 @@ func TestEmbeddedRelayPolicyRejectsIssueWithoutHostedRepoReference(t *testing.T)
 		t.Fatalf("derive pubkey: %v", err)
 	}
 
-	policy := makeEmbeddedRelayRejectPolicy(fakeHostedRepoChecker{}, nil)
+	policy := repoadmission.Rules{Ledger: embeddedPolicyStore(t)}
 	ev := &nostr.Event{
 		Kind: relay.KindIssue,
 		Tags: nostr.Tags{{"a", "30617:" + pubkey + ":unknown"}},
 	}
-	reject, msg := policy(context.Background(), ev)
-	if !reject {
+	if _, err := policy.Evaluate(context.Background(), repoadmission.Input{Event: *ev}); err == nil {
 		t.Fatal("expected issue without hosted repo reference to be rejected")
-	}
-	if msg == "" {
-		t.Fatal("expected rejection message")
 	}
 }
 
 func TestEmbeddedRelayPolicyAcceptsStatusReferencingStoredPatch(t *testing.T) {
-	policy := makeEmbeddedRelayRejectPolicy(nil, func(_ context.Context, eventID string) (*nostr.Event, error) {
-		if eventID == "patch-event" {
-			return &nostr.Event{Kind: relay.KindPatch}, nil
+	patch := nostr.Event{ID: nostr.ID{1}, Kind: relay.KindPatch}
+	policy := repoadmission.Rules{Query: func(_ context.Context, f nostr.Filter, _ int) iter.Seq[nostr.Event] {
+		return func(yield func(nostr.Event) bool) {
+			if f.Matches(patch) {
+				yield(patch)
+			}
 		}
-		return nil, nil
-	})
-	ev := &nostr.Event{
-		Kind: relay.KindStatusApplied,
-		Tags: nostr.Tags{{"e", "patch-event"}},
+	}}
+	ev := nostr.Event{Kind: relay.KindStatusApplied, Tags: nostr.Tags{{"e", patch.ID.Hex()}}}
+	if _, err := policy.Evaluate(context.Background(), repoadmission.Input{Event: ev}); err != nil {
+		t.Fatalf("expected status referencing stored patch to be accepted: %v", err)
 	}
-	reject, msg := policy(context.Background(), ev)
-	if reject {
-		t.Fatalf("expected status referencing stored patch to be accepted, rejected with %q", msg)
+}
+
+func TestEmbeddedStateResolvesCanonicalTenantNotSigner(t *testing.T) {
+	ctx := context.Background()
+	st := embeddedPolicyStore(t)
+	ownerA, ownerB := nostr.SecretKey{31: 1}, nostr.SecretKey{31: 2}
+	pkA, pkB := ownerA.Public(), ownerB.Public()
+	for _, item := range []struct {
+		pk       nostr.PubKey
+		physical string
+	}{{pkA, "org-a"}, {pkB, "org-b"}} {
+		if err := st.UpsertMapping(ctx, store.Mapping{Npub: nip19.EncodeNpub(item.pk), Pubkey: item.pk.Hex(), RepoID: "same", Owner: item.physical, RepoName: "same"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	annA := nostr.Event{Kind: nostr.KindRepositoryAnnouncement, CreatedAt: 1, Tags: nostr.Tags{{"d", "same"}, {"maintainers", pkB.Hex()}}}
+	annB := nostr.Event{Kind: nostr.KindRepositoryAnnouncement, CreatedAt: 1, Tags: nostr.Tags{{"d", "same"}}}
+	if err := annA.Sign(ownerA); err != nil {
+		t.Fatal(err)
+	}
+	if err := annB.Sign(ownerB); err != nil {
+		t.Fatal(err)
+	}
+	resolve := makeStateEventResolver(st, func(_ context.Context, id string) ([]nostr.Event, error) {
+		if id != "same" {
+			t.Fatal(id)
+		}
+		return []nostr.Event{annA, annB}, nil
+	}, "", true)
+	state := nostr.Event{Kind: nostr.KindRepositoryState, CreatedAt: 2, Tags: nostr.Tags{{"d", "same"}}}
+	if err := state.Sign(ownerB); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := resolve(ctx, &state); err == nil {
+		t.Fatal("unhinted state ambiguously authorized for two tenants")
+	}
+	state.Tags = append(state.Tags, nostr.Tag{"a", "30617:" + pkA.Hex() + ":same"})
+	if err := state.Sign(ownerB); err != nil {
+		t.Fatal(err)
+	}
+	rules := repoadmission.Rules{Ledger: st, ResolveState: resolve}
+	d, err := rules.Evaluate(ctx, repoadmission.Input{Event: state})
+	if err != nil || d.Coordinate.OwnerPubkey != pkA.Hex() || d.Coordinate.RepoID != "same" || d.RepoPath != filepath.Join("org-a", "same.git") {
+		t.Fatalf("resolved signer rather than hinted owner: %+v %v", d, err)
 	}
 }
 

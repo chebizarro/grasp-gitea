@@ -1,0 +1,297 @@
+package repoadmission
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"iter"
+	"path/filepath"
+	"slices"
+	"strconv"
+	"strings"
+
+	"fiatjaf.com/nostr"
+	"fiatjaf.com/nostr/nip19"
+	"github.com/sharegap/grasp-gitea/internal/config"
+	"github.com/sharegap/grasp-gitea/internal/nostrauthz"
+	"github.com/sharegap/grasp-gitea/internal/nostrstate"
+	"github.com/sharegap/grasp-gitea/internal/relay"
+	"github.com/sharegap/grasp-gitea/internal/store"
+)
+
+type Rules struct {
+	Config          config.ParityConfig
+	RepositoriesDir string
+	Ledger          *store.SQLiteStore
+	Listed          func(nostr.Event) bool
+	Allowed         func(nostrauthz.RepositoryCoordinate) bool
+	ResolveState    func(context.Context, *nostr.Event) (store.Mapping, error)
+	Query           func(context.Context, nostr.Filter, int) iter.Seq[nostr.Event]
+	CoordinateOf    func(context.Context, nostr.Event) (string, bool, error)
+}
+
+func IsCollaboration(kind int) bool {
+	switch kind {
+	case relay.KindPatch, relay.KindPROpen, relay.KindPRUpdate, relay.KindIssue, relay.KindStatusOpen, relay.KindStatusApplied, relay.KindStatusClosed, relay.KindStatusDraft, relay.KindNIP22Comment:
+		return true
+	}
+	return false
+}
+func isAnchor(kind nostr.Kind) bool {
+	switch int(kind) {
+	case relay.KindPatch, relay.KindPROpen, relay.KindPRUpdate, relay.KindIssue:
+		return true
+	}
+	return false
+}
+func coordinate(owner nostr.PubKey, d string) nostrauthz.RepositoryCoordinate {
+	return nostrauthz.RepositoryCoordinate{OwnerPubkey: owner.Hex(), RepoID: d}
+}
+func (p Rules) parity() bool { return p.Config.GRASP02Enabled || p.Config.GRASPCIEnabled }
+func matchesCoordinate(entries []string, c nostrauthz.RepositoryCoordinate) bool {
+	pk, err := nostr.PubKeyFromHex(c.OwnerPubkey)
+	if err != nil {
+		return false
+	}
+	npub := nip19.EncodeNpub(pk)
+	return slices.Contains(entries, npub) || slices.Contains(entries, npub+"/"+c.RepoID) || slices.Contains(entries, c.RepoID)
+}
+func (p Rules) restrict(c nostrauthz.RepositoryCoordinate) error {
+	if key(c) == "" || !p.parity() {
+		return nil
+	}
+	if matchesCoordinate(p.Config.GRASPRepoBlacklist, c) {
+		return rejected("blocked: repository is blacklisted")
+	}
+	if len(p.Config.GRASPRepoWhitelist) > 0 && !matchesCoordinate(p.Config.GRASPRepoWhitelist, c) {
+		return rejected("blocked: repository is not whitelisted")
+	}
+	if p.Allowed != nil && !p.Allowed(c) {
+		return rejected("blocked: repository owner is not allowlisted")
+	}
+	return nil
+}
+func (p Rules) mapping(ctx context.Context, c nostrauthz.RepositoryCoordinate) (store.Mapping, error) {
+	pk, err := nostr.PubKeyFromHex(c.OwnerPubkey)
+	if err != nil {
+		return store.Mapping{}, err
+	}
+	return p.Ledger.GetMapping(ctx, nip19.EncodeNpub(pk), c.RepoID)
+}
+func (p Rules) path(m store.Mapping) string {
+	if m.Owner == "" {
+		return ""
+	}
+	name := m.RepoName
+	if name == "" {
+		name = m.RepoID
+	}
+	if name == "" {
+		return ""
+	}
+	return filepath.Join(p.RepositoriesDir, m.Owner, name+".git")
+}
+
+func (p Rules) Evaluate(ctx context.Context, in Input) (d Decision, err error) {
+	ev := in.Event
+	parity := p.parity() && in.Origin != historical
+	if parity && p.Config.GRASP08Enabled && !slices.Contains(p.Config.GRASPPrivateMembers, ev.PubKey.Hex()) {
+		return d, rejected("restricted: event author is not a member")
+	}
+	switch ev.Kind {
+	case nostr.KindRepositoryAnnouncement:
+		if id := strings.TrimSpace(ev.Tags.GetD()); id != "" {
+			d.Coordinate = coordinate(ev.PubKey, id)
+		}
+		if parity {
+			if err := p.restrict(d.Coordinate); err != nil {
+				return d, err
+			}
+			if p.Listed == nil || !p.Listed(ev) {
+				return d, rejected("blocked: announcement does not list this service")
+			}
+		}
+		d.Disposition = "listed"
+		return d, nil
+	case nostr.KindRepositoryState:
+		if in.Origin != historical {
+			if _, _, err := nostrstate.ParseSignedRefs(ev); err != nil {
+				return d, rejected("invalid: " + err.Error())
+			}
+		}
+		if p.ResolveState == nil {
+			return d, errors.New("repository state authority resolver unavailable")
+		}
+		if strings.TrimSpace(ev.Tags.GetD()) == "" {
+			return d, rejected("invalid: repository state event missing d tag")
+		}
+		m, err := p.ResolveState(ctx, &ev)
+		if err != nil {
+			if errors.Is(err, nostrauthz.ErrUnauthorized) || errors.Is(err, nostrauthz.ErrAmbiguousRepository) || errors.Is(err, nostrauthz.ErrAuthorityUnavailable) {
+				return d, rejected("blocked: repository state signer is not authorized for a hosted repository")
+			}
+			return d, err
+		}
+		d.Coordinate = nostrauthz.RepositoryCoordinate{OwnerPubkey: m.Pubkey, RepoID: m.RepoID}
+		if parity {
+			if err := p.restrict(d.Coordinate); err != nil {
+				return d, err
+			}
+		}
+		if m.Migrating {
+			return d, errors.New("repository placement is changing")
+		}
+		d.RepoPath = p.path(m)
+		if d.RepoPath == "" {
+			return d, errors.New("repository placement is incomplete")
+		}
+		return d, nil
+	}
+	collaboration := IsCollaboration(int(ev.Kind))
+	if !collaboration && !parity {
+		return d, rejected("blocked: only GRASP repository and collaboration events are accepted")
+	}
+	if !collaboration && ev.Kind == relay.KindUserGraspList {
+		return d, nil
+	}
+	if parity {
+		// A dedicated identity policy will arrive in W4; W1 must not enable it.
+		if ev.Kind == 0 || ev.Kind == 10002 {
+			return d, rejected("blocked: identity kind requires dedicated policy")
+		}
+	}
+	direct := false
+	for _, tag := range ev.Tags {
+		if len(tag) < 2 {
+			continue
+		}
+		name, value := tag[0], tag[1]
+		if name == "a" || (parity && (name == "A" || name == "q")) {
+			if c, err := nostrauthz.ParseRepositoryCoordinate(value); err == nil {
+				if parity {
+					if err := p.restrict(c); err != nil {
+						return d, err
+					}
+				}
+				if m, e := p.mapping(ctx, c); e == nil {
+					_, visible, e := p.Ledger.RepositoryVisibility(ctx, c.String())
+					if e != nil {
+						return d, e
+					}
+					if visible {
+						if !direct {
+							d.Coordinate = c
+							direct = true
+							if (ev.Kind == relay.KindPROpen || ev.Kind == relay.KindPRUpdate) && !m.Migrating {
+								d.RepoPath = p.path(m)
+							}
+						}
+						if (ev.Kind == relay.KindPROpen || ev.Kind == relay.KindPRUpdate) && m.Migrating {
+							return d, errors.New("repository placement is changing")
+						}
+					}
+				} else if !errors.Is(e, sql.ErrNoRows) {
+					return d, e
+				}
+			}
+			if parity && !collaboration {
+				if k, pk, identifier, ok := parseAddress(value); ok {
+					for parent := range p.Query(ctx, nostr.Filter{Kinds: []nostr.Kind{k}, Authors: []nostr.PubKey{pk}, Tags: nostr.TagMap{"d": []string{identifier}}}, 1) {
+						if parent.Kind == k && parent.PubKey == pk && parent.Tags.GetD() == identifier {
+							if err := p.parent(ctx, &d, parent, parity, direct); err != nil {
+								return d, err
+							}
+						}
+					}
+				}
+			}
+		}
+		if name == "e" || name == "E" || (parity && name == "q") {
+			if id, err := nostr.IDFromHex(value); err == nil {
+				for parent := range p.Query(ctx, nostr.Filter{IDs: []nostr.ID{id}}, 1) {
+					if parent.ID == id && (!collaboration || isAnchor(parent.Kind)) {
+						if err := p.parent(ctx, &d, parent, parity, direct); err != nil {
+							return d, err
+						}
+					}
+				}
+			}
+		}
+	}
+	if parity && !collaboration && !direct && len(d.Parents) == 0 {
+		// Inbound references are exact as well: tag names are not folded.
+		for _, name := range []string{"e", "E", "q", "a", "A"} {
+			targets := []string{}
+			if name == "e" || name == "E" || name == "q" {
+				targets = append(targets, ev.ID.Hex())
+			}
+			if ev.Kind.IsAddressable() && (name == "a" || name == "A" || name == "q") {
+				addr, _ := replacement(ev)
+				targets = append(targets, addr)
+			}
+			if len(targets) == 0 {
+				continue
+			}
+			for parent := range p.Query(ctx, nostr.Filter{Tags: nostr.TagMap{name: targets}}, 1) {
+				if err := p.parent(ctx, &d, parent, parity, false); err != nil {
+					return d, err
+				}
+			}
+		}
+	}
+	if direct || len(d.Parents) > 0 {
+		return d, nil
+	}
+	if parity && !collaboration && slices.Contains(p.Config.AdmissionOwnerKeys(), ev.PubKey) {
+		return d, nil
+	}
+	return d, rejected("blocked: event must reference a hosted repository or accepted event")
+}
+
+func (p Rules) parent(ctx context.Context, d *Decision, parent nostr.Event, parity, direct bool) error {
+	if p.CoordinateOf != nil {
+		raw, visible, err := p.CoordinateOf(ctx, parent)
+		if err != nil {
+			return err
+		}
+		if !visible {
+			return nil
+		}
+		if raw != "" {
+			c, err := nostrauthz.ParseRepositoryCoordinate(raw)
+			if err != nil {
+				return err
+			}
+			if parity {
+				if err := p.restrict(c); err != nil {
+					return err
+				}
+			}
+			if !direct && key(d.Coordinate) == "" {
+				d.Coordinate = c
+			}
+		}
+	}
+	d.Parents = append(d.Parents, parent.ID.Hex())
+	return nil
+}
+
+func parseAddress(raw string) (kind nostr.Kind, pk nostr.PubKey, d string, ok bool) {
+	parts := strings.SplitN(raw, ":", 3)
+	if len(parts) != 3 {
+		return
+	}
+	k, err := strconv.ParseUint(parts[0], 10, 16)
+	if err != nil {
+		return
+	}
+	kind = nostr.Kind(k)
+	if !kind.IsAddressable() {
+		return
+	}
+	pk, err = nostr.PubKeyFromHex(parts[1])
+	if err != nil {
+		return
+	}
+	return kind, pk, parts[2], true
+}

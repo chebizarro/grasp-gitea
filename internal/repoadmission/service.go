@@ -1,0 +1,505 @@
+// Package repoadmission owns the embedded relay's admission commit boundary.
+package repoadmission
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"iter"
+	"os/exec"
+	"strings"
+	"sync"
+	"time"
+
+	"fiatjaf.com/nostr"
+	"fiatjaf.com/nostr/eventstore"
+	"fiatjaf.com/nostr/nip70"
+	"github.com/sharegap/grasp-gitea/internal/nostrauthz"
+	"github.com/sharegap/grasp-gitea/internal/nostrverify"
+	"github.com/sharegap/grasp-gitea/internal/purgatory"
+	"github.com/sharegap/grasp-gitea/internal/store"
+)
+
+type Origin string
+
+const (
+	Client     Origin = "client"
+	Sync       Origin = "sync"
+	Promotion  Origin = "promotion"
+	historical Origin = "backfill"
+)
+
+type Input struct {
+	Event             nostr.Event
+	Origin            Origin
+	TransportIdentity nostr.PubKey
+	SourceRelay       string
+	ReceivedAt        time.Time
+}
+type Decision struct {
+	Coordinate          nostrauthz.RepositoryCoordinate
+	Disposition         string
+	PlacementGeneration int64
+	RepoPath            string
+	Parents             []string
+	Requirements        []string
+	Held                bool
+	input               Input
+}
+
+type Backend interface {
+	QueryEvents(nostr.Filter, int) iter.Seq[nostr.Event]
+	CountEvents(nostr.Filter) (uint32, error)
+	SaveEvent(nostr.Event) error
+	ReplaceEvent(nostr.Event) ([]nostr.Event, error)
+	DeleteEvent(nostr.ID) error
+}
+type Policy func(context.Context, Input) (Decision, error)
+type PlacementGate func(nostrauthz.RepositoryCoordinate, func() error) error
+
+type Service struct {
+	ledger     *store.SQLiteStore
+	backend    Backend
+	policy     Policy
+	placement  PlacementGate
+	objectType func(context.Context, string, string) string
+	now        func() time.Time
+	// LMDB has one designated writer. Wire replacements may span more than
+	// one admitted repository coordinate, so the journal also serializes them.
+	writer     sync.Mutex
+	blocked    bool
+	feedMu     sync.Mutex
+	changed    chan struct{}
+	checkpoint func(string) error
+	broadcast  func(nostr.Event)
+}
+
+type Option func(*Service)
+
+func WithClock(now func() time.Time) Option { return func(s *Service) { s.now = now } }
+
+func New(ledger *store.SQLiteStore, backend Backend, policy Policy, placement PlacementGate, opts ...Option) *Service {
+	s := &Service{ledger: ledger, backend: backend, policy: policy, placement: placement, objectType: localObjectType, now: time.Now, changed: make(chan struct{})}
+	for _, opt := range opts {
+		opt(s)
+	}
+	return s
+}
+
+var ErrRejected = errors.New("admission rejected")
+
+type rejected string
+
+func (e rejected) Error() string { return string(e) }
+func (e rejected) Unwrap() error { return ErrRejected }
+
+func localObjectType(ctx context.Context, path, oid string) string {
+	out, err := exec.CommandContext(ctx, "git", "--git-dir", path, "cat-file", "-t", "--", oid).Output()
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(string(out))
+}
+
+func key(c nostrauthz.RepositoryCoordinate) string {
+	if c.OwnerPubkey == "" || c.RepoID == "" {
+		return ""
+	}
+	return c.String()
+}
+
+func (s *Service) Evaluate(ctx context.Context, in Input) (Decision, error) {
+	if in.Origin == "" {
+		in.Origin = Client
+	}
+	if in.ReceivedAt.IsZero() {
+		in.ReceivedAt = s.now()
+	}
+	// Clone tags by way of the canonical wire decoder so callers cannot alter
+	// signed input between evaluation and commitment.
+	raw, err := json.Marshal(in.Event)
+	if err != nil {
+		return Decision{}, err
+	}
+	const maxSize = 512 * 1024
+	if len(raw) > maxSize {
+		return Decision{}, rejected("invalid: event too large")
+	}
+	var ev nostr.Event
+	if err := json.Unmarshal(raw, &ev); err != nil {
+		return Decision{}, err
+	}
+	in.Event = ev
+	return s.evaluate(ctx, in)
+}
+func (s *Service) evaluate(ctx context.Context, in Input) (Decision, error) {
+	if err := nostrverify.ValidateEventIDAndSignature(&in.Event); err != nil {
+		return Decision{}, err
+	}
+	if in.Event.Kind == 5 || in.Event.Kind == 62 || in.Event.Kind.IsEphemeral() {
+		return Decision{}, rejected("blocked: event kind requires a dedicated policy")
+	}
+	if expired(in.Event, s.now()) {
+		return Decision{}, rejected("invalid: event has expired")
+	}
+	d, err := s.policy(ctx, in)
+	if err != nil {
+		return Decision{}, err
+	}
+	d.input = in
+	if coord := key(d.Coordinate); coord != "" {
+		gen, visible, err := s.ledger.RepositoryVisibility(ctx, coord)
+		if err != nil {
+			return Decision{}, err
+		}
+		if !visible {
+			return Decision{}, rejected("blocked: repository is not visible")
+		}
+		d.PlacementGeneration = gen
+	}
+	if d.RepoPath != "" {
+		d.Requirements = purgatory.RequiredSHAs(&in.Event)
+		branches := map[string]bool{}
+		for _, tag := range in.Event.Tags {
+			if len(tag) > 1 && strings.HasPrefix(tag[0], "refs/heads/") {
+				branches[tag[1]] = true
+			}
+		}
+		pr := in.Event.Kind == nostr.KindGitPullRequest || in.Event.Kind == nostr.KindGitPullRequestUpdate
+		for _, oid := range d.Requirements {
+			kind := s.objectType(ctx, d.RepoPath, oid)
+			if kind == "" {
+				d.Held = true
+				continue
+			}
+			if (branches[oid] || pr) && kind != "commit" {
+				return Decision{}, rejected("invalid: branch or PR tip does not name a commit")
+			}
+		}
+	}
+	return d, nil
+}
+
+// SetBroadcast installs the post-finalization delivery callback before listeners start.
+func (s *Service) SetBroadcast(fn func(nostr.Event)) { s.broadcast = fn }
+
+func (s *Service) IngestSync(ctx context.Context, ev nostr.Event, source string) error {
+	if nip70.IsProtected(ev) || nip70.HasEmbeddedProtected(ev) {
+		return rejected("blocked: protected event may not be relayed by sync")
+	}
+	accepted, err := s.Submit(ctx, Input{Event: ev, Origin: Sync, SourceRelay: source})
+	if accepted && s.broadcast != nil {
+		s.broadcast(ev)
+	}
+	return err
+}
+
+func (s *Service) Submit(ctx context.Context, in Input) (bool, error) {
+	if err := nostrverify.ValidateEventIDAndSignature(&in.Event); err != nil {
+		return false, err
+	}
+	// Active duplicates never re-run the policy or enter the feed twice.
+	a, err := s.ledger.Admission(ctx, in.Event.ID.Hex())
+	if err == nil && a.Phase != "held" && a.Phase != "intent" {
+		return false, nil
+	}
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return false, err
+	}
+	if err == nil && a.Phase == "intent" {
+		s.writer.Lock()
+		defer s.writer.Unlock()
+		return s.finishDurable(ctx, a)
+	}
+	s.writer.Lock()
+	var recoveryErr error
+	if s.blocked {
+		recoveryErr = s.recoverPending(ctx)
+	}
+	s.writer.Unlock()
+	if recoveryErr != nil {
+		return false, recoveryErr
+	}
+	d, err := s.Evaluate(ctx, in)
+	if err != nil {
+		return false, err
+	}
+	return s.Commit(ctx, d)
+}
+
+func (s *Service) Commit(ctx context.Context, decision Decision) (accepted bool, err error) {
+	commit := func() error {
+		s.writer.Lock()
+		defer s.writer.Unlock()
+		a, lookupErr := s.ledger.Admission(ctx, decision.input.Event.ID.Hex())
+		if lookupErr == nil && a.Phase != "held" {
+			if a.Phase == "intent" {
+				accepted, err = s.finishDurable(ctx, a)
+				return err
+			}
+			return nil
+		}
+		if lookupErr != nil && !errors.Is(lookupErr, sql.ErrNoRows) {
+			return lookupErr
+		}
+		if s.blocked {
+			if err := s.recoverPending(ctx); err != nil {
+				return err
+			}
+		}
+		d, err := s.evaluate(ctx, decision.input)
+		if err != nil {
+			return err
+		}
+		if key(d.Coordinate) != key(decision.Coordinate) {
+			return errors.New("repository authority changed during admission")
+		}
+		if lookupErr == nil && key(d.Coordinate) != a.Coordinate {
+			return errors.New("held repository authority changed")
+		}
+		accepted, err = s.commit(ctx, d)
+		return err
+	}
+	if s.placement != nil && key(decision.Coordinate) != "" {
+		err = s.placement(decision.Coordinate, commit)
+	} else {
+		err = commit()
+	}
+	return
+}
+
+func replacement(ev nostr.Event) (string, nostr.Filter) {
+	if ev.Kind.IsRegular() {
+		return "", nostr.Filter{}
+	}
+	d := ev.Tags.GetD()
+	f := nostr.Filter{Kinds: []nostr.Kind{ev.Kind}, Authors: []nostr.PubKey{ev.PubKey}}
+	if ev.Kind.IsAddressable() {
+		f.Tags = nostr.TagMap{"d": []string{d}}
+	} else {
+		d = ""
+	}
+	return fmt.Sprintf("%d:%s:%s", ev.Kind, ev.PubKey.Hex(), d), f
+}
+
+func (s *Service) commit(ctx context.Context, d Decision) (bool, error) {
+	ev := d.input.Event
+	raw, err := json.Marshal(ev)
+	if err != nil {
+		return false, err
+	}
+	parents := d.Parents
+	if parents == nil {
+		parents = []string{}
+	}
+	parentJSON, err := json.Marshal(parents)
+	if err != nil {
+		return false, err
+	}
+	repl, f := replacement(ev)
+	a := store.AdmissionRecord{ID: ev.ID.Hex(), Coordinate: key(d.Coordinate), Kind: int(ev.Kind), Created: int64(ev.CreatedAt), Raw: raw, Phase: "intent", Disposition: d.Disposition, Generation: d.PlacementGeneration, Received: d.input.ReceivedAt.UnixMilli(), Origin: string(d.input.Origin), Source: d.input.SourceRelay, Parents: string(parentJSON), Replacement: repl}
+	if d.Held {
+		a.Phase = "held"
+		held := &store.PurgatoryEvent{Pubkey: ev.PubKey.Hex(), DTag: ev.Tags.GetD(), RepoPath: d.RepoPath, RequiredSHAs: d.Requirements, AcceptedAt: d.input.ReceivedAt}
+		return false, s.ledger.WriteAdmission(ctx, a, held, nil)
+	}
+	var suppress []string
+	if repl != "" {
+		for previous := range s.backend.QueryEvents(f, 10) {
+			if previous.ID == ev.ID {
+				continue
+			}
+			if !expired(previous, s.now()) && !nostr.IsOlder(previous, ev) {
+				return false, nil
+			}
+			suppress = append(suppress, previous.ID.Hex())
+		}
+	}
+	if err := s.at("before-intent"); err != nil {
+		return false, err
+	}
+	if err := s.ledger.WriteAdmission(ctx, a, nil, suppress); err != nil {
+		return false, err
+	}
+	s.signalFeed() // suppression is already authoritative
+	s.blocked = true
+	if err := s.at("intent"); err != nil {
+		return false, err
+	}
+	return s.finishDurable(ctx, a)
+}
+
+func (s *Service) at(phase string) error {
+	if s.checkpoint != nil {
+		return s.checkpoint(phase)
+	}
+	return nil
+}
+
+// Once intent is committed, finish even if the originating request leaves.
+// The same writer can recover it before handling unrelated live traffic.
+func (s *Service) finishDurable(ctx context.Context, a store.AdmissionRecord) (bool, error) {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	defer cancel()
+	return s.recoverOne(ctx, a)
+}
+
+func (s *Service) recoverOne(ctx context.Context, a store.AdmissionRecord) (bool, error) {
+	// Re-read while owning the writer: another caller may have finalized.
+	a, err := s.ledger.Admission(ctx, a.ID)
+	if err != nil || a.Phase != "intent" {
+		return false, err
+	}
+	var ev nostr.Event
+	if err := json.Unmarshal(a.Raw, &ev); err != nil {
+		return false, err
+	}
+	if ev.ID.Hex() != a.ID {
+		return false, errors.New("admission journal ID mismatch")
+	}
+	if err := nostrverify.ValidateEventIDAndSignature(&ev); err != nil {
+		return false, err
+	}
+	if !s.hasRaw(ev.ID) {
+		if ev.Kind.IsRegular() {
+			err = s.backend.SaveEvent(ev)
+		} else {
+			// Expired incumbents were suppressed with the intent. Retire their
+			// raw bytes before NIP-01 replacement ordering is evaluated by LMDB.
+			_, filter := replacement(ev)
+			var retired []nostr.ID
+			for previous := range s.backend.QueryEvents(filter, 10) {
+				if expired(previous, s.now()) {
+					retired = append(retired, previous.ID)
+				}
+			}
+			for _, id := range retired {
+				if err := s.backend.DeleteEvent(id); err != nil {
+					return false, err
+				}
+			}
+			if len(retired) > 0 {
+				if err := s.at("expiry-retired"); err != nil {
+					return false, err
+				}
+			}
+			_, err = s.backend.ReplaceEvent(ev)
+		}
+		if err != nil && !errors.Is(err, eventstore.ErrDupEvent) {
+			return false, err
+		}
+	}
+	if err := s.at("lmdb"); err != nil {
+		return false, err
+	}
+	if !s.hasRaw(ev.ID) {
+		// LMDB's iterator cannot distinguish a read failure from an absent
+		// record. Retain the intent so neither case can finalize visibility.
+		return false, errors.New("cannot verify admission bytes in LMDB")
+	}
+	if err := s.ledger.FinishAdmission(ctx, a, a.Origin == string(historical)); err != nil {
+		return false, err
+	}
+	s.blocked = false
+	s.signalFeed()
+	if err := s.at("finalize"); err != nil {
+		return false, err
+	}
+	return a.Origin != string(historical), nil
+}
+
+func (s *Service) hasRaw(id nostr.ID) bool {
+	for ev := range s.backend.QueryEvents(nostr.Filter{IDs: []nostr.ID{id}, Limit: 1}, 1) {
+		if ev.ID == id {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *Service) Recover(ctx context.Context) error {
+	s.writer.Lock()
+	defer s.writer.Unlock()
+	return s.recoverPending(ctx)
+}
+
+func (s *Service) recoverPending(ctx context.Context) error {
+	intents, err := s.ledger.AdmissionIntents(ctx)
+	if err != nil {
+		return err
+	}
+	for _, a := range intents {
+		if _, err := s.finishDurable(ctx, a); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// ImportStored validates legacy LMDB bytes before indexing them. It never
+// manufactures feed work from retained history.
+func (s *Service) ImportStored(ctx context.Context, classify Policy) error {
+	s.writer.Lock()
+	defer s.writer.Unlock()
+	n, err := s.backend.CountEvents(nostr.Filter{})
+	if err != nil {
+		return err
+	}
+	if n == 0 {
+		return nil
+	}
+	for ev := range s.backend.QueryEvents(nostr.Filter{}, int(n)) {
+		if _, err := s.ledger.Admission(ctx, ev.ID.Hex()); err == nil {
+			continue
+		} else if !errors.Is(err, sql.ErrNoRows) {
+			return err
+		}
+		if nostrverify.ValidateEventIDAndSignature(&ev) != nil || expired(ev, s.now()) {
+			continue
+		}
+		in := Input{Event: ev, Origin: historical, ReceivedAt: s.now()}
+		d, err := classify(ctx, in)
+		if err != nil {
+			continue
+		}
+		d.input = in
+		// The exact bytes already exist in LMDB; no replacement is necessary.
+		if _, err := s.commit(ctx, d); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (s *Service) Promote(ctx context.Context, broadcast func(nostr.Event)) error {
+	held, err := s.ledger.ListPurgatoryEvents(ctx)
+	if err != nil {
+		return err
+	}
+	var failures error
+	for _, h := range held {
+		if s.now().Sub(h.AcceptedAt) >= purgatory.DefaultTTL {
+			s.writer.Lock()
+			err := s.ledger.ExpireAdmissionHold(ctx, h.EventID)
+			s.writer.Unlock()
+			failures = errors.Join(failures, err)
+			continue
+		}
+		var ev nostr.Event
+		if err := json.Unmarshal([]byte(h.EventJSON), &ev); err != nil || ev.ID.Hex() != h.EventID {
+			failures = errors.Join(failures, fmt.Errorf("invalid purgatory record %s", h.EventID))
+			continue
+		}
+		accepted, err := s.Submit(ctx, Input{Event: ev, Origin: Promotion, ReceivedAt: h.AcceptedAt})
+		if err != nil {
+			failures = errors.Join(failures, err)
+			continue
+		}
+		if accepted {
+			broadcast(ev)
+		}
+	}
+	return failures
+}

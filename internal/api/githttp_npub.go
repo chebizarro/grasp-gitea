@@ -13,6 +13,7 @@ import (
 	"strings"
 
 	"github.com/sharegap/grasp-gitea/internal/giteaproxy"
+	"github.com/sharegap/grasp-gitea/internal/nostrauthz"
 )
 
 const (
@@ -109,6 +110,18 @@ func (s *Server) gitHTTPNpubProxy(w http.ResponseWriter, r *http.Request, npub, 
 	}
 
 	mapping, err := s.store.GetMapping(r.Context(), npub, repoID)
+	if err == nil {
+		coordinate := nostrauthz.RepositoryCoordinate{OwnerPubkey: mapping.Pubkey, RepoID: mapping.RepoID}
+		_, visible, visibilityErr := s.store.RepositoryVisibility(r.Context(), coordinate.String())
+		if visibilityErr != nil {
+			http.Error(w, "repository visibility unavailable", http.StatusServiceUnavailable)
+			return
+		}
+		if !visible {
+			http.NotFound(w, r)
+			return
+		}
+	}
 	if err == nil && mapping.Migrating && mappedRequestWrites(r, gitSubpath) {
 		if s.logger != nil {
 			s.logger.Info("refusing write while repository migration is in progress", "npub", npub, "repo_id", repoID)

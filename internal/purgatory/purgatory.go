@@ -103,7 +103,7 @@ func RequiredSHAs(ev *nostr.Event) []string {
 		seen := map[string]struct{}{}
 		var shas []string
 		add := func(sha string) {
-			if sha == "" || strings.Repeat("0", 40) == sha {
+			if strings.Trim(sha, "0") == "" {
 				return
 			}
 			if _, ok := seen[sha]; ok {
@@ -256,5 +256,5 @@ func gitObjectExists(ctx context.Context, repoPath string, sha string) bool {
 	if repoPath == "" || sha == "" {
 		return false
 	}
-	return exec.CommandContext(ctx, "git", "--git-dir", repoPath, "cat-file", "-e", sha).Run() == nil
+	return exec.CommandContext(ctx, "git", "--git-dir", repoPath, "cat-file", "-e", "--", sha).Run() == nil
 }

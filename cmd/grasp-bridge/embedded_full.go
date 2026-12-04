@@ -6,10 +6,10 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"iter"
 	"log/slog"
 	"net/http"
 	"net/url"
-	"path/filepath"
 	"strings"
 	"time"
 
@@ -23,17 +23,11 @@ import (
 	"github.com/sharegap/grasp-gitea/internal/nostrauthz"
 	"github.com/sharegap/grasp-gitea/internal/nostrverify"
 	"github.com/sharegap/grasp-gitea/internal/policy"
+	"github.com/sharegap/grasp-gitea/internal/provisioner"
 	"github.com/sharegap/grasp-gitea/internal/publisher"
-	"github.com/sharegap/grasp-gitea/internal/purgatory"
-	"github.com/sharegap/grasp-gitea/internal/relay"
+	"github.com/sharegap/grasp-gitea/internal/repoadmission"
 	"github.com/sharegap/grasp-gitea/internal/store"
 )
-
-type hostedRepoChecker interface {
-	MappingExists(ctx context.Context, npub string, repoID string) (bool, error)
-}
-
-type storedEventLookup func(ctx context.Context, eventID string) (*nostr.Event, error)
 
 type mappingLister interface {
 	ListMappings(ctx context.Context) ([]store.Mapping, error)
@@ -42,7 +36,7 @@ type mappingLister interface {
 type announcementLookup func(ctx context.Context, repoID string) ([]nostr.Event, error)
 type stateEventResolver func(ctx context.Context, ev *nostr.Event) (store.Mapping, error)
 
-func makeStateEventResolver(mappings mappingLister, lookup announcementLookup, trustedBridgePubkey string) stateEventResolver {
+func makeStateEventResolver(mappings mappingLister, lookup announcementLookup, trustedBridgePubkey string, acceptedOnly bool) stateEventResolver {
 	return func(ctx context.Context, ev *nostr.Event) (store.Mapping, error) {
 		if ev == nil || ev.Kind != nostr.KindRepositoryState {
 			return store.Mapping{}, fmt.Errorf("repository state event is required")
@@ -69,6 +63,27 @@ func makeStateEventResolver(mappings mappingLister, lookup announcementLookup, t
 		signer := ev.PubKey.Hex()
 		trustedBridge := trustedBridgePubkey != "" && signer == trustedBridgePubkey
 
+		var events []nostr.Event
+		if lookup != nil {
+			var err error
+			events, err = lookup(ctx, repoID)
+			if err != nil {
+				return store.Mapping{}, err
+			}
+		}
+		if !acceptedOnly {
+			// Legacy GRASP-01 also authorizes from signed provisioner cache.
+			for _, m := range allMappings {
+				if m.RepoID != repoID || m.AnnouncementEventJSON == "" {
+					continue
+				}
+				var cached nostr.Event
+				if json.Unmarshal([]byte(m.AnnouncementEventJSON), &cached) == nil && cached.PubKey.Hex() == m.Pubkey && cached.Tags.GetD() == repoID {
+					events = append(events, cached)
+				}
+			}
+		}
+		resolver := nostrauthz.NewResolver(events)
 		var authorized []store.Mapping
 		var resolvedAuthority bool
 		for _, mapping := range allMappings {
@@ -82,22 +97,7 @@ func makeStateEventResolver(mappings mappingLister, lookup announcementLookup, t
 			mapping.Pubkey = ownerPK.Hex()
 			coord := nostrauthz.RepositoryCoordinate{OwnerPubkey: mapping.Pubkey, RepoID: mapping.RepoID}.String()
 
-			events := make([]nostr.Event, 0)
-			if lookup != nil {
-				lookedUp, lookupErr := lookup(ctx, mapping.RepoID)
-				if lookupErr != nil {
-					continue
-				}
-				events = append(events, lookedUp...)
-			}
-			if strings.TrimSpace(mapping.AnnouncementEventJSON) != "" {
-				var cached nostr.Event
-				if json.Unmarshal([]byte(mapping.AnnouncementEventJSON), &cached) == nil {
-					events = append(events, cached)
-				}
-			}
-
-			authority, err := nostrauthz.NewResolver(events).Resolve(coord)
+			authority, err := resolver.Resolve(coord)
 			if err != nil {
 				continue
 			}
@@ -181,118 +181,106 @@ func relayStateOwnerHints(ev *nostr.Event, repoID string) map[string]struct{} {
 	return hints
 }
 
-func startEmbeddedRelay(ctx context.Context, cfg config.Config, policies *policy.Store, logger *slog.Logger) (string, http.Handler, func(context.Context) error, error) {
+func startEmbeddedRelay(ctx context.Context, cfg config.Config, policies *policy.Store, logger *slog.Logger, provision *provisioner.Service) (string, http.Handler, func(context.Context) error, *repoadmission.Service, error) {
 	r := khatru.NewRelay()
 	db := &lmdb.LMDBBackend{Path: cfg.EmbeddedRelayDB}
 	if err := db.Init(); err != nil {
-		return "", nil, nil, fmt.Errorf("init embedded relay db: %w", err)
+		return "", nil, nil, nil, fmt.Errorf("init embedded relay db: %w", err)
 	}
 
 	repoStore, err := store.Open(cfg.DBPath)
 	if err != nil {
 		db.Close()
-		return "", nil, nil, fmt.Errorf("open embedded relay mapping store: %w", err)
+		return "", nil, nil, nil, fmt.Errorf("open embedded relay mapping store: %w", err)
 	}
 
-	r.UseEventstore(db, 500)
-
-	lookupStoredEvent := func(ctx context.Context, eventID string) (*nostr.Event, error) {
-		id, err := nostr.IDFromHex(eventID)
-		if err != nil {
-			return nil, err
-		}
-		for ev := range db.QueryEvents(nostr.Filter{IDs: []nostr.ID{id}, Limit: 1}, 1) {
-			e := ev
-			return &e, nil
-		}
-		return nil, nil
+	var admission *repoadmission.Service
+	query := func(ctx context.Context, f nostr.Filter, limit int) iter.Seq[nostr.Event] {
+		return admission.Query(ctx, f, limit)
 	}
-
-	announcementLookup := func(_ context.Context, repoID string) ([]nostr.Event, error) {
-		filter := nostr.Filter{
-			Kinds: []nostr.Kind{nostr.KindRepositoryAnnouncement},
-			Tags:  nostr.TagMap{"d": []string{repoID}},
-			Limit: 500,
+	announcements := func(read func(context.Context, nostr.Filter, int) iter.Seq[nostr.Event]) announcementLookup {
+		return func(ctx context.Context, repoID string) ([]nostr.Event, error) {
+			filter := nostr.Filter{
+				Kinds: []nostr.Kind{nostr.KindRepositoryAnnouncement},
+				Tags:  nostr.TagMap{"d": []string{repoID}},
+				Limit: 500,
+			}
+			events := make([]nostr.Event, 0)
+			for ev := range read(ctx, filter, 500) {
+				events = append(events, ev)
+			}
+			return events, nil
 		}
-		events := make([]nostr.Event, 0)
-		for ev := range db.QueryEvents(filter, 500) {
-			events = append(events, ev)
-		}
-		return events, nil
 	}
 	trustedBridgePubkey, bridgeKeyErr := configuredBridgePubkey(cfg)
 	if bridgeKeyErr != nil {
 		logger.Warn("embedded relay cannot derive configured bridge pubkey", "error", bridgeKeyErr)
 	}
-	resolveStateEvent := makeStateEventResolver(repoStore, announcementLookup, trustedBridgePubkey)
-
-	policy := makeEmbeddedRelayRejectPolicy(repoStore, lookupStoredEvent, resolveStateEvent)
-	r.OnEvent = func(ctx context.Context, event nostr.Event) (bool, string) {
-		return policy(ctx, &event)
-	}
-
-	// GRASP-01 durable purgatory: accepted repo events whose git objects have
-	// not arrived are acknowledged and durably retained, but kept out of the
-	// eventstore (and therefore out of normal queries) until released.
-	storeEvent, replaceEvent := r.StoreEvent, r.ReplaceEvent
-	releaseEvent := func(ctx context.Context, ev nostr.Event) error {
-		var err error
-		if ev.Kind.IsRegular() {
-			err = storeEvent(ctx, ev)
-		} else {
-			err = replaceEvent(ctx, ev)
-		}
-		if err == eventstore.ErrDupEvent {
-			return nil
-		}
-		return err
-	}
-	purgatorySvc := purgatory.New(repoStore, releaseEvent, logger)
-	repoPathForEvent := makeRepoPathResolver(cfg, repoStore, resolveStateEvent)
-	holdIfAwaitingGitData := func(ctx context.Context, ev nostr.Event) (bool, error) {
-		repoPath := ""
-		if ev.Kind == nostr.KindRepositoryState {
-			// Admission already authorized this event, but storage happens in a
-			// separate callback. Fail storage closed if authority changes or the
-			// owner mapping cannot be resolved a second time; never bypass
-			// purgatory by treating a resolution failure as "no repository".
-			mapping, err := resolveStateEvent(ctx, &ev)
+	resolve := makeStateEventResolver(repoStore, announcements(query), trustedBridgePubkey, cfg.GRASP02Enabled || cfg.GRASPCIEnabled)
+	rules := repoadmission.Rules{Config: cfg.ParityConfig, RepositoriesDir: cfg.GiteaRepositoriesDir, Ledger: repoStore,
+		Listed: provision.IsListedAnnouncement, ResolveState: resolve, Query: query,
+		CoordinateOf: func(ctx context.Context, ev nostr.Event) (string, bool, error) { return admission.Visible(ctx, ev) },
+		Allowed: func(c nostrauthz.RepositoryCoordinate) bool {
+			allow := cfg.PubkeyAllowlist
+			if snapshot := policies.Current(); snapshot != nil {
+				allow = snapshot.PubkeyAllowlist
+			}
+			pk, err := nostr.PubKeyFromHex(c.OwnerPubkey)
 			if err != nil {
-				return false, fmt.Errorf("re-resolve repository state for purgatory: %w", err)
+				return false
 			}
-			repoName := mapping.RepoName
-			if repoName == "" {
-				repoName = mapping.RepoID
-			}
-			if mapping.Owner == "" || repoName == "" {
-				return false, fmt.Errorf("resolved repository path is incomplete")
-			}
-			repoPath = filepath.Join(cfg.GiteaRepositoriesDir, mapping.Owner, repoName+".git")
-		} else {
-			repoPath = repoPathForEvent(ctx, &ev)
-		}
-		if repoPath == "" {
-			return false, nil
-		}
-		return purgatorySvc.Hold(ctx, &ev, repoPath)
+			_, hexAllowed := allow[c.OwnerPubkey]
+			_, npubAllowed := allow[nip19.EncodeNpub(pk)]
+			return len(allow) == 0 || hexAllowed || npubAllowed
+		},
 	}
-	r.StoreEvent = func(ctx context.Context, ev nostr.Event) error {
-		if held, err := holdIfAwaitingGitData(ctx, ev); err != nil {
+	admission = repoadmission.New(repoStore, db, rules.Evaluate, func(c nostrauthz.RepositoryCoordinate, fn func() error) error {
+		owner, err := nostr.PubKeyFromHex(c.OwnerPubkey)
+		if err != nil {
 			return err
-		} else if held {
-			return eventstore.ErrDupEvent // OK-acked, not stored, not broadcast
 		}
-		return storeEvent(ctx, ev)
+		return provision.WithRepositoryPlacement(owner, c.RepoID, fn)
+	})
+	legacy := rules
+	legacy.Query = func(_ context.Context, f nostr.Filter, limit int) iter.Seq[nostr.Event] {
+		return db.QueryEvents(f, limit)
 	}
-	r.ReplaceEvent = func(ctx context.Context, ev nostr.Event) error {
-		if held, err := holdIfAwaitingGitData(ctx, ev); err != nil {
-			return err
-		} else if held {
-			return eventstore.ErrDupEvent
+	legacy.ResolveState = makeStateEventResolver(repoStore, announcements(legacy.Query), trustedBridgePubkey, false)
+	legacy.CoordinateOf = nil
+	if err := admission.Recover(ctx); err != nil {
+		db.Close()
+		repoStore.Close()
+		return "", nil, nil, nil, fmt.Errorf("recover admission: %w", err)
+	}
+	if err := admission.ImportStored(ctx, legacy.Evaluate); err != nil {
+		db.Close()
+		repoStore.Close()
+		return "", nil, nil, nil, fmt.Errorf("index retained relay events: %w", err)
+	}
+	localURL := fmt.Sprintf("ws://localhost:%d", cfg.EmbeddedRelayPort)
+	wireEmbeddedAdmission(ctx, r, admission, localURL)
+	admission.SetBroadcast(func(ev nostr.Event) { r.BroadcastEvent(ev) })
+	// Preserve the legacy NIP-11 document without exposing a deletion path.
+	if !cfg.GRASP02Enabled && !cfg.GRASPCIEnabled {
+		r.Info.AddSupportedNIP("9")
+	}
+	workerCtx, stop := context.WithCancel(ctx)
+	workerDone := make(chan struct{})
+	go func() {
+		defer close(workerDone)
+		ticker := time.NewTicker(30 * time.Second)
+		defer ticker.Stop()
+		for {
+			if err := admission.Promote(workerCtx, func(ev nostr.Event) { r.BroadcastEvent(ev) }); err != nil && workerCtx.Err() == nil {
+				logger.Warn("purgatory sweep failed", "error", err)
+			}
+			select {
+			case <-workerCtx.Done():
+				return
+			case <-ticker.C:
+			}
 		}
-		return replaceEvent(ctx, ev)
-	}
-	go purgatorySvc.Run(ctx, 30*time.Second)
+	}()
 
 	relayRootHandler := graspNIP11Handler(r, cfg, policies)
 	addr := fmt.Sprintf(":%d", cfg.EmbeddedRelayPort)
@@ -306,6 +294,12 @@ func startEmbeddedRelay(ctx context.Context, cfg config.Config, policies *policy
 
 	shutdown := func(shutdownCtx context.Context) error {
 		httpErr := httpServer.Shutdown(shutdownCtx)
+		stop()
+		select {
+		case <-workerDone:
+		case <-shutdownCtx.Done():
+			return shutdownCtx.Err()
+		}
 		db.Close()
 		if err := repoStore.Close(); err != nil && httpErr == nil {
 			return err
@@ -313,162 +307,56 @@ func startEmbeddedRelay(ctx context.Context, cfg config.Config, policies *policy
 		return httpErr
 	}
 
-	localURL := fmt.Sprintf("ws://localhost:%d", cfg.EmbeddedRelayPort)
-	return localURL, relayRootHandler, shutdown, nil
+	return localURL, relayRootHandler, shutdown, admission, nil
 }
 
-func makeEmbeddedRelayRejectPolicy(repoChecker hostedRepoChecker, lookup storedEventLookup, stateResolvers ...stateEventResolver) func(context.Context, *nostr.Event) (bool, string) {
-	var resolveState stateEventResolver
-	if len(stateResolvers) > 0 {
-		resolveState = stateResolvers[0]
+func wireEmbeddedAdmission(lifetime context.Context, r *khatru.Relay, admission *repoadmission.Service, localURL string) {
+	r.QueryStored = func(ctx context.Context, f nostr.Filter) iter.Seq[nostr.Event] {
+		if lifetime.Err() != nil {
+			return func(func(nostr.Event) bool) {}
+		}
+		limit := 500
+		if khatru.IsNegentropySession(ctx) {
+			limit *= 20
+		}
+		return admission.Query(ctx, f, limit)
 	}
-	return func(ctx context.Context, event *nostr.Event) (reject bool, msg string) {
-		if event == nil {
-			return true, "nil event"
+	r.Count = func(ctx context.Context, f nostr.Filter) (uint32, error) {
+		if err := lifetime.Err(); err != nil {
+			return 0, err
 		}
-		if event.Kind == relay.KindRepositoryAnnouncement {
-			return false, ""
-		}
-		if event.Kind == relay.KindRepositoryState {
-			if resolveState == nil {
-				return true, "repository state authority resolver unavailable"
-			}
-			if _, err := resolveState(ctx, event); err != nil {
-				return true, "repository state signer is not authorized for a hosted repository"
-			}
-			return false, ""
-		}
-		if !isEmbeddedRelayCollaborationKind(int(event.Kind)) {
-			return true, "only GRASP repository and collaboration events are accepted"
-		}
-		if referencesHostedRepo(ctx, event, repoChecker) {
-			return false, ""
-		}
-		if referencesStoredCollaboration(ctx, event, lookup) {
-			return false, ""
-		}
-		return true, "collaboration events must reference a hosted repository or accepted issue/patch/PR"
+		return admission.Count(ctx, f)
 	}
-}
-
-func isEmbeddedRelayCollaborationKind(kind int) bool {
-	switch kind {
-	case relay.KindPatch,
-		relay.KindPROpen,
-		relay.KindPRUpdate,
-		relay.KindIssue,
-		relay.KindStatusOpen,
-		relay.KindStatusApplied,
-		relay.KindStatusClosed,
-		relay.KindStatusDraft,
-		relay.KindNIP22Comment:
-		return true
-	default:
-		return false
+	// Ephemeral events never reach the durable write callback. Their policy
+	// and live-only routing belong to W10.
+	r.OnEvent = func(_ context.Context, ev nostr.Event) (bool, string) {
+		return ev.Kind.IsEphemeral(), "event kind requires a dedicated policy"
 	}
-}
-
-func isStoredCollaborationAnchorKind(kind int) bool {
-	switch kind {
-	case relay.KindPatch, relay.KindPROpen, relay.KindPRUpdate, relay.KindIssue:
-		return true
-	default:
-		return false
-	}
-}
-
-func referencesHostedRepo(ctx context.Context, event *nostr.Event, repoChecker hostedRepoChecker) bool {
-	if repoChecker == nil {
-		return false
-	}
-	for _, tag := range event.Tags {
-		if len(tag) < 2 || tag[0] != "a" {
-			continue
+	write := func(ctx context.Context, ev nostr.Event) error {
+		if err := lifetime.Err(); err != nil {
+			return err
 		}
-		parts := strings.SplitN(tag[1], ":", 3)
-		if len(parts) != 3 || parts[0] != fmt.Sprint(relay.KindRepositoryAnnouncement) || parts[1] == "" || parts[2] == "" {
-			continue
-		}
-		pk, err := nostr.PubKeyFromHex(parts[1])
+		pk, _ := khatru.GetAuthed(ctx)
+		ctx, cancel := context.WithCancel(ctx)
+		defer cancel()
+		stop := context.AfterFunc(lifetime, cancel)
+		defer stop()
+		accepted, err := admission.Submit(ctx, repoadmission.Input{Event: ev, Origin: repoadmission.Client, TransportIdentity: pk, SourceRelay: localURL})
 		if err != nil {
-			continue
+			return err
 		}
-		npub := nip19.EncodeNpub(pk)
-		exists, err := repoChecker.MappingExists(ctx, npub, parts[2])
-		if err == nil && exists {
+		if !accepted {
+			return eventstore.ErrDupEvent
+		}
+		return nil
+	}
+	r.StoreEvent, r.ReplaceEvent = write, write
+	r.PreventBroadcast = func(ws *khatru.WebSocket, _ nostr.Filter, ev nostr.Event) bool {
+		if lifetime.Err() != nil {
 			return true
 		}
-	}
-	return false
-}
-
-func referencesStoredCollaboration(ctx context.Context, event *nostr.Event, lookup storedEventLookup) bool {
-	if lookup == nil {
-		return false
-	}
-	for _, tag := range event.Tags {
-		if len(tag) < 2 || (tag[0] != "e" && tag[0] != "E") || tag[1] == "" {
-			continue
-		}
-		stored, err := lookup(ctx, tag[1])
-		if err == nil && stored != nil && isStoredCollaborationAnchorKind(int(stored.Kind)) {
-			return true
-		}
-	}
-	return false
-}
-
-// makeRepoPathResolver maps a repo-scoped event to its validated owner
-// repository path. State signers may be owners, recursive maintainers, or an
-// explicitly trusted bridge; their p/a tags are hints only.
-func makeRepoPathResolver(cfg config.Config, mappings *store.SQLiteStore, stateResolvers ...stateEventResolver) func(ctx context.Context, ev *nostr.Event) string {
-	var resolveState stateEventResolver
-	if len(stateResolvers) > 0 {
-		resolveState = stateResolvers[0]
-	}
-	return func(ctx context.Context, ev *nostr.Event) string {
-		var mapping store.Mapping
-		switch int(ev.Kind) {
-		case relay.KindRepositoryState:
-			if resolveState == nil {
-				return ""
-			}
-			resolved, err := resolveState(ctx, ev)
-			if err != nil {
-				return ""
-			}
-			mapping = resolved
-		case relay.KindPROpen, relay.KindPRUpdate:
-			var ownerPubkey, repoID string
-			if a := ev.Tags.Find("a"); a != nil && len(a) >= 2 {
-				coord, err := nostrauthz.ParseRepositoryCoordinate(a[1])
-				if err == nil {
-					ownerPubkey, repoID = coord.OwnerPubkey, coord.RepoID
-				}
-			}
-			if ownerPubkey == "" || repoID == "" {
-				return ""
-			}
-			pk, err := nostr.PubKeyFromHex(ownerPubkey)
-			if err != nil {
-				return ""
-			}
-			resolved, err := mappings.GetMapping(ctx, nip19.EncodeNpub(pk), repoID)
-			if err != nil {
-				return ""
-			}
-			mapping = resolved
-		default:
-			return ""
-		}
-		repoName := mapping.RepoName
-		if repoName == "" {
-			repoName = mapping.RepoID
-		}
-		if mapping.Owner == "" || repoName == "" {
-			return ""
-		}
-		return filepath.Join(cfg.GiteaRepositoriesDir, mapping.Owner, repoName+".git")
+		_, visible, err := admission.Visible(ws.Context, ev)
+		return err != nil || !visible
 	}
 }
 

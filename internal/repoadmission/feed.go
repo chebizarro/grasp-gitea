@@ -1,0 +1,159 @@
+package repoadmission
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"log/slog"
+	"time"
+
+	"fiatjaf.com/nostr"
+	"github.com/sharegap/grasp-gitea/internal/nostrauthz"
+)
+
+// FeedItem binds signed bytes to the coordinate chosen by admission, never
+// to a physical Gitea path or to an unverified signer hint.
+type FeedItem struct {
+	Sequence            int64
+	EventID             string
+	Event               nostr.Event
+	Coordinate          nostrauthz.RepositoryCoordinate
+	PlacementGeneration int64
+	SourceRelay         string
+	Visible             bool
+}
+
+func (s *Service) signalFeed() {
+	s.feedMu.Lock()
+	close(s.changed)
+	s.changed = make(chan struct{})
+	s.feedMu.Unlock()
+}
+func (s *Service) feedWake() <-chan struct{} {
+	s.feedMu.Lock()
+	defer s.feedMu.Unlock()
+	return s.changed
+}
+
+func (s *Service) RunConsumer(ctx context.Context, name string, logger *slog.Logger, handle func(context.Context, FeedItem) error) {
+	for ctx.Err() == nil {
+		wake := s.feedWake() // register interest before checking the durable offset
+		err := s.consume(ctx, name, handle)
+		if errors.Is(err, sql.ErrNoRows) {
+			select {
+			case <-ctx.Done():
+			case <-wake:
+			}
+			continue
+		}
+		if err != nil && ctx.Err() == nil {
+			logger.Warn("accepted-feed consumer failed", "consumer", name, "error", err)
+			timer := time.NewTimer(time.Second)
+			select {
+			case <-ctx.Done():
+			case <-timer.C:
+			}
+			timer.Stop()
+		}
+	}
+}
+
+// WithCurrentState runs a local state mutation only for the latest visible,
+// still-authorized revision for this canonical coordinate. The callback must
+// not perform network I/O and receives current placement, not a persisted path.
+func (s *Service) WithCurrentState(ctx context.Context, item FeedItem, apply func(string) error) error {
+	if item.Event.Kind != nostr.KindRepositoryState || key(item.Coordinate) == "" {
+		return nil
+	}
+	check := func() error {
+		s.writer.Lock()
+		defer s.writer.Unlock()
+		coord, visible, err := s.Visible(ctx, item.Event)
+		if err != nil || !visible {
+			return err
+		}
+		if coord != key(item.Coordinate) {
+			return errors.New("admitted repository coordinate changed")
+		}
+		var newer bool
+		var candidateErr error
+		err = s.ledger.WalkRepositoryState(ctx, coord, func(raw []byte) bool {
+			var ev nostr.Event
+			if err := json.Unmarshal(raw, &ev); err != nil {
+				candidateErr = err
+				return false
+			}
+			if !nostr.IsOlder(item.Event, ev) {
+				return false
+			}
+			if expired(ev, s.now()) {
+				return true
+			}
+			candidate, err := s.policy(ctx, Input{Event: ev, Origin: Sync})
+			if err != nil && !errors.Is(err, ErrRejected) {
+				candidateErr = err
+				return false
+			}
+			newer = err == nil && key(candidate.Coordinate) == coord
+			return !newer
+		})
+		if err != nil {
+			return err
+		}
+		if candidateErr != nil {
+			return candidateErr
+		}
+		if newer {
+			return nil
+		}
+		d, err := s.evaluate(ctx, Input{Event: item.Event, Origin: Sync})
+		if errors.Is(err, ErrRejected) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if key(d.Coordinate) != coord {
+			return errors.New("state no longer authorized for admitted coordinate")
+		}
+		if d.Held {
+			return errors.New("admitted state objects no longer available")
+		}
+		return apply(d.RepoPath)
+	}
+	if s.placement != nil {
+		return s.placement(item.Coordinate, check)
+	}
+	return check()
+}
+
+func (s *Service) consume(ctx context.Context, name string, handle func(context.Context, FeedItem) error) error {
+	row, err := s.ledger.NextAdmissionFeed(ctx, name)
+	if err != nil {
+		return err
+	}
+	item := FeedItem{Sequence: row.Seq, EventID: row.EventID, PlacementGeneration: row.Generation, SourceRelay: row.Source, Visible: row.Visible}
+	if row.Coordinate != "" {
+		item.Coordinate, err = nostrauthz.ParseRepositoryCoordinate(row.Coordinate)
+		if err != nil {
+			return err
+		}
+	}
+	if row.Visible {
+		if err := json.Unmarshal(row.Raw, &item.Event); err != nil {
+			return err
+		}
+		_, visible, err := s.Visible(ctx, item.Event)
+		if err != nil {
+			return err
+		}
+		if !visible {
+			return s.ledger.AckAdmissionFeed(ctx, name, row.Seq)
+		}
+	}
+	if err := handle(ctx, item); err != nil {
+		return err
+	}
+	return s.ledger.AckAdmissionFeed(ctx, name, row.Seq)
+}

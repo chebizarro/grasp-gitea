@@ -1,0 +1,257 @@
+package store
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"time"
+)
+
+// AdmissionRecord owns durable intent and its immutable signed payload.
+type AdmissionRecord struct {
+	ID, Coordinate, Phase, Disposition, Origin, Source, Parents, Replacement string
+	Kind                                                                     int
+	Created, Received, Generation                                            int64
+	Raw                                                                      []byte
+}
+
+func migrateAdmissionColumns(ctx context.Context, tx *sql.Tx) error {
+	rows, err := tx.QueryContext(ctx, `SELECT name FROM pragma_table_info('repo_admission')`)
+	if err != nil {
+		return err
+	}
+	names := map[string]bool{}
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			rows.Close()
+			return err
+		}
+		names[name] = true
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return err
+	}
+	rows.Close()
+	for _, column := range []struct{ name, definition string }{
+		{"origin", "TEXT NOT NULL DEFAULT 'client'"}, {"source_relay", "TEXT NOT NULL DEFAULT ''"},
+		{"parent_ids", "TEXT NOT NULL DEFAULT '[]'"}, {"replacement_key", "TEXT NOT NULL DEFAULT ''"},
+	} {
+		if !names[column.name] {
+			if _, err := tx.ExecContext(ctx, `ALTER TABLE repo_admission ADD COLUMN `+column.name+` `+column.definition); err != nil {
+				return err
+			}
+		}
+	}
+	if _, err = tx.ExecContext(ctx, `CREATE INDEX IF NOT EXISTS repo_event_wire_replacement ON repo_event_index(replacement_key,visible)`); err != nil {
+		return err
+	}
+	_, err = tx.ExecContext(ctx, `CREATE TRIGGER IF NOT EXISTS repo_placement_generation AFTER UPDATE OF owner,repo_name,tenant_host,gitea_repo_id,migrating ON mappings
+ WHEN OLD.owner<>NEW.owner OR OLD.repo_name<>NEW.repo_name OR OLD.tenant_host<>NEW.tenant_host OR OLD.gitea_repo_id<>NEW.gitea_repo_id OR OLD.migrating<>NEW.migrating
+ BEGIN
+ INSERT INTO repo_lifecycle (coordinate,generation,visibility,disposition) VALUES ('30617:'||NEW.pubkey||':'||NEW.repo_id,1,'active','')
+ ON CONFLICT(coordinate) DO UPDATE SET generation=generation+1;
+ END`)
+	return err
+}
+
+const admissionFields = `event_id,coordinate,kind,created_at,raw_event,phase,disposition,generation,received_at,origin,source_relay,parent_ids,replacement_key`
+
+type admissionScanner interface{ Scan(...any) error }
+
+func scanAdmission(row admissionScanner) (a AdmissionRecord, err error) {
+	err = row.Scan(&a.ID, &a.Coordinate, &a.Kind, &a.Created, &a.Raw, &a.Phase, &a.Disposition, &a.Generation, &a.Received, &a.Origin, &a.Source, &a.Parents, &a.Replacement)
+	return
+}
+
+func (s *SQLiteStore) Admission(ctx context.Context, id string) (AdmissionRecord, error) {
+	return scanAdmission(s.db.QueryRowContext(ctx, `SELECT `+admissionFields+` FROM repo_admission WHERE event_id=?`, id))
+}
+
+func (s *SQLiteStore) AdmissionIntents(ctx context.Context) ([]AdmissionRecord, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT `+admissionFields+` FROM repo_admission WHERE phase='intent' ORDER BY received_at,event_id`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []AdmissionRecord
+	for rows.Next() {
+		a, err := scanAdmission(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, a)
+	}
+	return out, rows.Err()
+}
+
+// WriteAdmission atomically records a hold or an intent and the associated
+// visibility suppression. The caller owns the LMDB writer until finalization.
+func (s *SQLiteStore) WriteAdmission(ctx context.Context, a AdmissionRecord, hold *PurgatoryEvent, suppress []string) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	result, err := tx.ExecContext(ctx, `INSERT INTO repo_admission (`+admissionFields+`) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)
+ ON CONFLICT(event_id) DO UPDATE SET coordinate=excluded.coordinate,phase=excluded.phase,disposition=excluded.disposition,
+ generation=excluded.generation,parent_ids=excluded.parent_ids,replacement_key=excluded.replacement_key WHERE repo_admission.phase='held'`,
+		a.ID, a.Coordinate, a.Kind, a.Created, a.Raw, a.Phase, a.Disposition, a.Generation, a.Received, a.Origin, a.Source, a.Parents, a.Replacement)
+	if err != nil {
+		return err
+	}
+	if n, err := result.RowsAffected(); err != nil || n != 1 {
+		return fmt.Errorf("admission transition refused for %s: rows=%d error=%v", a.ID, n, err)
+	}
+	if hold != nil {
+		shas, err := marshalStringSlice(hold.RequiredSHAs)
+		if err != nil {
+			return err
+		}
+		_, err = tx.ExecContext(ctx, `INSERT INTO purgatory_events (event_id,pubkey,kind,d_tag,event_json,event_created_at,required_shas,repo_path,accepted_at,coordinate,origin,expires_at)
+  VALUES (?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(event_id) DO UPDATE SET coordinate=excluded.coordinate,repo_path=excluded.repo_path,expires_at=COALESCE(purgatory_events.expires_at,excluded.expires_at)`, a.ID, hold.Pubkey, a.Kind, hold.DTag, string(a.Raw), a.Created, shas, hold.RepoPath, hold.AcceptedAt, a.Coordinate, a.Origin, hold.AcceptedAt.Add(30*time.Minute).UnixMilli())
+		if err != nil {
+			return err
+		}
+	}
+	for _, id := range suppress {
+		r, err := tx.ExecContext(ctx, `UPDATE repo_event_index SET visible=FALSE WHERE event_id=? AND visible`, id)
+		if err != nil {
+			return err
+		}
+		if n, err := r.RowsAffected(); err != nil {
+			return err
+		} else if n == 0 {
+			continue
+		}
+		if _, err = tx.ExecContext(ctx, `UPDATE repo_admission SET phase='suppressed' WHERE event_id=? AND phase='active'`, id); err != nil {
+			return err
+		}
+		if _, err = tx.ExecContext(ctx, `INSERT INTO repo_feed (transition_id,coordinate,event_id,visible,recorded_at)
+  SELECT ?,coordinate,event_id,FALSE,? FROM repo_admission WHERE event_id=?`, "replace:"+a.ID+":"+id, time.Now().UnixMilli(), id); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+func (s *SQLiteStore) FinishAdmission(ctx context.Context, a AdmissionRecord, backfill bool) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	{
+		// Backfill has a real snapshot sequence but is never replayed as live work.
+		prefix := "accept:"
+		if backfill {
+			prefix = "backfill:"
+		}
+		r, err := tx.ExecContext(ctx, `INSERT INTO repo_feed (transition_id,coordinate,event_id,visible,recorded_at) VALUES (?,?,?,TRUE,?)`, prefix+a.ID, a.Coordinate, a.ID, time.Now().UnixMilli())
+		if err != nil {
+			return err
+		}
+		seq, err := r.LastInsertId()
+		if err != nil {
+			return err
+		}
+		if _, err = tx.ExecContext(ctx, `INSERT INTO repo_event_index (coordinate,event_id,replacement_key,created_at,accepted_seq,visible,source_relay,parent_ids) VALUES (?,?,?,?,?,TRUE,?,?)`, a.Coordinate, a.ID, a.Replacement, a.Created, seq, a.Source, a.Parents); err != nil {
+			return err
+		}
+		if _, err = tx.ExecContext(ctx, `UPDATE repo_admission SET phase='active',accepted_seq=? WHERE event_id=? AND phase='intent'`, seq, a.ID); err != nil {
+			return err
+		}
+	}
+	if _, err = tx.ExecContext(ctx, `DELETE FROM purgatory_events WHERE event_id=?`, a.ID); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func (s *SQLiteStore) ExpireAdmissionHold(ctx context.Context, id string) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err = tx.ExecContext(ctx, `UPDATE repo_admission SET phase='expired' WHERE event_id=? AND phase='held'`, id); err != nil {
+		return err
+	}
+	if _, err = tx.ExecContext(ctx, `DELETE FROM purgatory_events WHERE event_id=?`, id); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func (s *SQLiteStore) AdmissionVisibility(ctx context.Context, id string) (string, bool, error) {
+	var coord string
+	var visible bool
+	err := s.db.QueryRowContext(ctx, `SELECT a.coordinate,a.phase='active' AND COALESCE(i.visible,FALSE) AND COALESCE(l.visibility='active',TRUE)
+ FROM repo_admission a LEFT JOIN repo_event_index i ON i.event_id=a.event_id AND i.coordinate=a.coordinate
+ LEFT JOIN repo_lifecycle l ON l.coordinate=a.coordinate WHERE a.event_id=?`, id).Scan(&coord, &visible)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", false, nil
+	}
+	return coord, visible, err
+}
+
+func (s *SQLiteStore) RepositoryVisibility(ctx context.Context, coord string) (int64, bool, error) {
+	var gen int64
+	var visible bool
+	err := s.db.QueryRowContext(ctx, `SELECT generation,visibility='active' FROM repo_lifecycle WHERE coordinate=?`, coord).Scan(&gen, &visible)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, true, nil
+	}
+	return gen, visible, err
+}
+
+// WalkAdmissionIndex streams finalized candidates in relay history order.
+func (s *SQLiteStore) WalkAdmissionIndex(ctx context.Context, visit func([]byte) bool) error {
+	return s.walkAdmissionIndex(ctx, "", nil, visit)
+}
+
+func (s *SQLiteStore) WalkRepositoryState(ctx context.Context, coordinate string, visit func([]byte) bool) error {
+	return s.walkAdmissionIndex(ctx, " AND a.coordinate=? AND a.kind=30618", []any{coordinate}, visit)
+}
+
+func (s *SQLiteStore) walkAdmissionIndex(ctx context.Context, scope string, args []any, visit func([]byte) bool) error {
+	rows, err := s.db.QueryContext(ctx, `SELECT a.raw_event FROM repo_admission a
+ JOIN repo_event_index i ON i.event_id=a.event_id AND i.coordinate=a.coordinate
+ LEFT JOIN repo_lifecycle l ON l.coordinate=a.coordinate
+ WHERE a.phase='active' AND i.visible AND COALESCE(l.visibility='active',TRUE)
+`+scope+` ORDER BY a.created_at DESC,a.event_id`, args...)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var raw []byte
+		if err := rows.Scan(&raw); err != nil {
+			return err
+		}
+		if !visit(raw) {
+			return nil
+		}
+	}
+	return rows.Err()
+}
+
+type AdmissionFeedItem struct {
+	Seq, Generation             int64
+	Coordinate, EventID, Source string
+	Visible                     bool
+	Raw                         []byte
+}
+
+func (s *SQLiteStore) NextAdmissionFeed(ctx context.Context, consumer string) (item AdmissionFeedItem, err error) {
+	err = s.db.QueryRowContext(ctx, `SELECT f.accepted_seq,f.coordinate,f.event_id,f.visible,a.raw_event,a.generation,a.source_relay FROM repo_feed f
+ JOIN repo_admission a ON a.event_id=f.event_id WHERE f.accepted_seq>COALESCE((SELECT accepted_seq FROM repo_feed_offsets WHERE consumer=?),0) AND f.transition_id NOT LIKE 'backfill:%' ORDER BY f.accepted_seq LIMIT 1`, consumer).
+		Scan(&item.Seq, &item.Coordinate, &item.EventID, &item.Visible, &item.Raw, &item.Generation, &item.Source)
+	return
+}
+func (s *SQLiteStore) AckAdmissionFeed(ctx context.Context, consumer string, seq int64) error {
+	_, err := s.db.ExecContext(ctx, `INSERT INTO repo_feed_offsets (consumer,accepted_seq) VALUES (?,?) ON CONFLICT(consumer) DO UPDATE SET accepted_seq=MAX(accepted_seq,excluded.accepted_seq)`, consumer, seq)
+	return err
+}

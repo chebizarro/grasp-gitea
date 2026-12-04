@@ -42,5 +42,8 @@ func migrateSQLiteParity(db *sql.DB) error {
 	if err := applyParityDDL(ctx, tx, parityRepositoryDDL+parityCISchema); err != nil {
 		return err
 	}
+	if err := migrateAdmissionColumns(ctx, tx); err != nil {
+		return err
+	}
 	return tx.Commit()
 }

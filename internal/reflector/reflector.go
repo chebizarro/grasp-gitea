@@ -103,6 +103,16 @@ func (r *Reflector) SetPatchRejectionPublisher(pub PatchRejectionPublisher) {
 // for unknown or not-yet-provisioned repositories are ignored without marking
 // them processed so they can be handled after provisioning catches up.
 func (r *Reflector) HandleEvent(ctx context.Context, ev *nostr.Event, relayURL string) error {
+	return r.handle(ctx, ev, relayURL, nil)
+}
+
+// HandleAcceptedEvent binds reflection to the owner coordinate selected by
+// admission, re-reading the current physical placement before use.
+func (r *Reflector) HandleAcceptedEvent(ctx context.Context, ev *nostr.Event, relayURL string, coordinate nostrauthz.RepositoryCoordinate) error {
+	return r.handle(ctx, ev, relayURL, &coordinate)
+}
+
+func (r *Reflector) handle(ctx context.Context, ev *nostr.Event, relayURL string, coord *nostrauthz.RepositoryCoordinate) error {
 	if ev == nil || !isCollaborationKind(int(ev.Kind)) {
 		return nil
 	}
@@ -144,7 +154,20 @@ func (r *Reflector) HandleEvent(ctx context.Context, ev *nostr.Event, relayURL s
 		return fmt.Errorf("check reflected event: %w", err)
 	}
 
-	mapping, ok, err := r.mappingForEvent(ctx, ev)
+	var mapping store.Mapping
+	var ok bool
+	if coord == nil {
+		mapping, ok, err = r.mappingForEvent(ctx, ev)
+	} else if coord.OwnerPubkey != "" && coord.RepoID != "" {
+		mapping, err = r.store.GetProvisionedMappingByRepoAddr(ctx, coord.OwnerPubkey, coord.RepoID)
+		if errors.Is(err, sql.ErrNoRows) {
+			// Keep the feed item unacknowledged until hook installation and
+			// placement are ready. Provisioning has its own feed consumer.
+			return fmt.Errorf("admitted repository %s is not provisioned", coord)
+		} else if err == nil {
+			ok = true
+		}
+	}
 	if err != nil {
 		return err
 	}

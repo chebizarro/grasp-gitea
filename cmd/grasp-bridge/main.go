@@ -40,6 +40,7 @@ import (
 	"github.com/sharegap/grasp-gitea/internal/refsnostr"
 	"github.com/sharegap/grasp-gitea/internal/registrytoken"
 	"github.com/sharegap/grasp-gitea/internal/relay"
+	"github.com/sharegap/grasp-gitea/internal/repoadmission"
 	"github.com/sharegap/grasp-gitea/internal/safefetch"
 	"github.com/sharegap/grasp-gitea/internal/scim"
 	"github.com/sharegap/grasp-gitea/internal/signer"
@@ -385,7 +386,7 @@ func main() {
 	signal.Notify(reloadSignals, syscall.SIGHUP)
 	defer signal.Stop(reloadSignals)
 
-	embeddedRelayURL, relayRootHandler, shutdownEmbedded, err := startEmbeddedRelay(ctx, cfg, policies, logger)
+	embeddedRelayURL, relayRootHandler, shutdownEmbedded, admission, err := startEmbeddedRelay(ctx, cfg, policies, logger, provisionerSvc)
 	if err != nil {
 		logger.Error("failed to start embedded relay", "error", err)
 		os.Exit(1)
@@ -759,6 +760,37 @@ func main() {
 		reflectorSvc.SetPatchRejectionPublisher(publisherSvc)
 	}
 
+	var admissionDone sync.WaitGroup
+	if admission != nil {
+		consume := func(name string, fn func(context.Context, repoadmission.FeedItem) error) {
+			admissionDone.Add(1)
+			go func() { defer admissionDone.Done(); admission.RunConsumer(ctx, name, logger, fn) }()
+		}
+		consume("reflector", func(ctx context.Context, item repoadmission.FeedItem) error {
+			if !item.Visible {
+				return nil
+			}
+			return reflectorSvc.HandleAcceptedEvent(ctx, &item.Event, item.SourceRelay, item.Coordinate)
+		})
+		consume("sync-targets", func(ctx context.Context, item repoadmission.FeedItem) error {
+			if !item.Visible {
+				return nil
+			}
+			switch item.Event.Kind {
+			case relay.KindRepositoryAnnouncement:
+				if !provisionerSvc.IsListedAnnouncement(item.Event) {
+					return nil
+				}
+				return provisionerSvc.HandleAnnouncementEvent(ctx, &item.Event, item.SourceRelay)
+			case relay.KindRepositoryState:
+				return admission.WithCurrentState(ctx, item, func(path string) error {
+					return proactiveSyncSvc.ApplyAdmittedState(ctx, path, item.Event)
+				})
+			}
+			return nil
+		})
+	}
+
 	// A fixed set of striped locks serialises state-event processing (CI +
 	// proactive sync) without retaining attacker-controlled repository keys.
 	// Hash collisions only add harmless cross-repository serialization.
@@ -771,25 +803,33 @@ func main() {
 	}
 
 	handler := func(ctx context.Context, ev *nostr.Event, sourceRelay string) error {
-		err := provisionerSvc.HandleAnnouncementEvent(ctx, ev, sourceRelay)
-		if err != nil {
-			return err
-		}
-		if snapshot := policies.Current(); snapshot != nil && snapshot.EmbeddedRelay && embeddedRelayURL != "" && sourceRelay != embeddedRelayURL {
-			if ev.Kind == relay.KindRepositoryAnnouncement || ev.Kind == relay.KindRepositoryState {
-				if forwardErr := forwardEventToRelay(ctx, embeddedRelayURL, ev); forwardErr != nil {
-					logger.Warn("failed to forward event to embedded relay", "event", ev.ID, "error", forwardErr)
-				}
+		snapshot := policies.Current()
+		useAdmission := admission != nil && snapshot != nil && snapshot.EmbeddedRelay
+		// Legacy external labels were reflected but never admitted by GRASP-01.
+		// Keep that exception off the public relay and its accepted feed.
+		legacyLabel := !cfg.GRASP02Enabled && !cfg.GRASPCIEnabled && ev.Kind == relay.KindNIP32Label
+		var ingestionErr error
+		if !useAdmission {
+			if err := provisionerSvc.HandleAnnouncementEvent(ctx, ev, sourceRelay); err != nil {
+				return err
+			}
+		} else if sourceRelay != embeddedRelayURL && !legacyLabel && (ev.Kind != relay.KindUserGraspList || cfg.GRASP02Enabled || cfg.GRASPCIEnabled) {
+			if err := admission.IngestSync(ctx, *ev, sourceRelay); errors.Is(err, repoadmission.ErrRejected) {
+				logger.Debug("external event not admitted by embedded relay", "event", ev.ID, "error", err)
+			} else if err != nil {
+				ingestionErr = fmt.Errorf("embedded admission for %s: %w", ev.ID, err)
 			}
 		}
 		if ev.Kind == relay.KindUserGraspList {
 			if err := publisherSvc.HandleUserGraspListEvent(ctx, ev, sourceRelay); err != nil {
-				return err
+				return errors.Join(ingestionErr, err)
 			}
-			return nil
+			return ingestionErr
 		}
-		if reflectErr := reflectorSvc.HandleEvent(ctx, ev, sourceRelay); reflectErr != nil {
-			return reflectErr
+		if !useAdmission || (legacyLabel && sourceRelay != embeddedRelayURL) {
+			if reflectErr := reflectorSvc.HandleEvent(ctx, ev, sourceRelay); reflectErr != nil {
+				return reflectErr
+			}
 		}
 		if ev.Kind == relay.KindRepositoryState {
 			// Derive a stable repo key from the event to serialise
@@ -803,11 +843,13 @@ func main() {
 			if authErr := proactiveSyncSvc.AuthorizeStateEvent(ctx, ev); authErr != nil {
 				unlock()
 				logger.Warn("repository state event authorization failed", "event", ev.ID, "error", authErr)
-				return nil
+				return ingestionErr
 			}
 
-			if syncErr := proactiveSyncSvc.HandleStateEvent(ctx, ev); syncErr != nil {
-				logger.Warn("proactive sync failed", "event", ev.ID, "error", syncErr)
+			if !useAdmission {
+				if syncErr := proactiveSyncSvc.HandleStateEvent(ctx, ev); syncErr != nil {
+					logger.Warn("proactive sync failed", "event", ev.ID, "error", syncErr)
+				}
 			}
 
 			unlock()
@@ -817,7 +859,7 @@ func main() {
 				logger.Warn("Hive-CI runner failed", "event", ev.ID, "kind", ev.Kind, "error", hiveErr)
 			}
 		}
-		return nil
+		return ingestionErr
 	}
 
 	subscriberDone := runLiveRelaySubscriber(ctx, policies, embeddedRelayURL, handler, logger)
@@ -867,6 +909,7 @@ func main() {
 	_ = httpServer.Shutdown(shutdownCtx)
 	<-subscriberDone
 	<-configSubscriberDone
+	admissionDone.Wait()
 	if loomSubscriber != nil {
 		loomSubscriber.Wait()
 	}
