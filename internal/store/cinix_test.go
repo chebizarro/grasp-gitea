@@ -16,6 +16,60 @@ import (
 	"github.com/sharegap/grasp-gitea/internal/graspci/workflow"
 )
 
+func TestNixPRSupersessionCancelsAndRecoversParkedRevision(t *testing.T) {
+	ctx := t.Context()
+	db, err := Open(filepath.Join(t.TempDir(), "ci.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	coord, author := nostr.Generate(), nostr.Generate()
+	ledger, err := db.ParityCILedger(coord.Public().Hex())
+	if err != nil {
+		t.Fatal(err)
+	}
+	repository := "30617:" + coord.Public().Hex() + ":example"
+	root := strings.Repeat("a", 64)
+	fixture := func(seq byte, at nostr.Timestamp) ParityCIRun {
+		t.Helper()
+		event := nostr.Event{Kind: 1619, CreatedAt: at, Tags: nostr.Tags{{"E", root}, {"a", repository}, {"c", strings.Repeat(string(seq), 40)}}}
+		if err := event.Sign(author); err != nil {
+			t.Fatal(err)
+		}
+		raw, err := json.Marshal(map[string]any{"schema_version": 1, "pr_root": root, "trigger": map[string]any{"Event": event}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		id := strings.Repeat(string(seq), 64)
+		return ParityCIRun{RunID: id, ClaimKey: id, Coordinate: repository, TriggerID: event.ID.Hex(), Commit: strings.Repeat(string(seq), 40), WorkflowPath: ".grasp/nix/workflows/ci.yaml", WorkflowSHA256: strings.Repeat("a", 64), Family: "nix", Backend: "nix", Binding: string(raw), Plan: `{"schema_version":1,"supersede_pr":true}`}
+	}
+	now := nostr.Now()
+	older, newer, stale := fixture('b', now-2), fixture('c', now-1), fixture('d', now-3)
+	queue := func(r ParityCIRun, want bool) {
+		t.Helper()
+		if got, err := ledger.QueueNixWithGraph(ctx, r, nil, nil, []string{"job"}, nil); err != nil || got != want {
+			t.Fatalf("queue=%v want %v: %v", got, want, err)
+		}
+	}
+	queue(older, true)
+	lease, ok, err := ledger.Claim(ctx, older.RunID, 0, time.Minute)
+	if err != nil || !ok {
+		t.Fatalf("claim old: %v %v", ok, err)
+	}
+	if ok, err := ledger.ParkNixRun(ctx, lease, time.Now().Add(time.Minute)); err != nil || !ok {
+		t.Fatalf("park old: %v %v", ok, err)
+	}
+	queue(newer, true)
+	queue(stale, false)
+	prior, ok, err := ledger.Run(ctx, older.RunID)
+	if err != nil || !ok || prior.State != "cancelling" {
+		t.Fatalf("supersession did not mark old revision: %s %v", prior.State, err)
+	}
+	if _, ok, err := ledger.Recover(ctx, older.RunID, prior.Revision, time.Minute); err != nil || !ok {
+		t.Fatalf("parked cancellation cannot recover: %v %v", ok, err)
+	}
+}
+
 func TestNixLedgerFencedReservationAndReadyEdges(t *testing.T) {
 	ctx := t.Context()
 	db, err := Open(filepath.Join(t.TempDir(), "ci.db"))
