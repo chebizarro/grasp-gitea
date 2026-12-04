@@ -19,6 +19,7 @@ import (
 
 	"github.com/sharegap/grasp-gitea/internal/api"
 	"github.com/sharegap/grasp-gitea/internal/auth"
+	"github.com/sharegap/grasp-gitea/internal/blossomkeeper"
 	cashuwallet "github.com/sharegap/grasp-gitea/internal/cashu"
 	"github.com/sharegap/grasp-gitea/internal/config"
 	"github.com/sharegap/grasp-gitea/internal/configfabric"
@@ -953,6 +954,22 @@ func main() {
 		})
 	}
 	var admissionDone sync.WaitGroup
+	if cfg.GRASPBlossomKeeperURL != "" {
+		key, err := cfg.OpenBlossomKeeperSigner()
+		if err != nil {
+			logger.Error("could not open Blossom keeper signer", "error", err)
+			os.Exit(1)
+		}
+		client, err := blossomkeeper.NewClient(cfg.GRASPBlossomKeeperURL, key)
+		if err != nil || admission == nil {
+			logger.Error("Blossom keeper requires a guarded origin and accepted feed")
+			os.Exit(1)
+		}
+		keeper := blossomkeeper.New(st, admission, ciLedger, client, store.BlossomQuotas{
+			Member: cfg.GRASPBlossomMemberBytes, NonMember: cfg.GRASPBlossomNonmemberBytes,
+		}, logger)
+		admissionDone.Go(func() { keeper.Run(ctx, policies.Changes) })
+	}
 	if admission != nil {
 		if parityRelayClient != nil {
 			var transport proactivesync.PeerTransport = parityRelayClient
