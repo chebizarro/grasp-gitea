@@ -137,6 +137,35 @@ func validateHydrationAnnouncement(ev nostr.Event) error {
 	return nil
 }
 
+// PendingGitRead permits an empty transport view, not repository or event
+// visibility. Unlike receive-pack this needs no signed state yet.
+func (s *Service) PendingGitRead(ctx context.Context, coordinate nostrauthz.RepositoryCoordinate) (bool, error) {
+	coord := key(coordinate)
+	if coord == "" || !s.hydration || s.ledger.RepositoryBlacklisted(coord) {
+		return false, nil
+	}
+	pending, err := s.ledger.PendingInitialHydration(ctx, coord)
+	if err != nil || !pending {
+		return false, err
+	}
+	now := s.now()
+	holds, err := s.ledger.HeldAnnouncementAt(ctx, now, coord)
+	if err != nil {
+		return false, err
+	}
+	for _, hold := range holds {
+		if hold.SoftExpired || !hold.Expires.After(now) {
+			continue
+		}
+		_, err := s.checkHeldAnnouncement(ctx, hold)
+		if errors.Is(err, ErrRejected) {
+			continue
+		}
+		return err == nil, err
+	}
+	return false, nil
+}
+
 // PendingGitOffer is used only by the receive-only initial push endpoint.
 // It does not relax normal read visibility and never trusts a stored path.
 func (s *Service) PendingGitOffer(ctx context.Context, coordinate nostrauthz.RepositoryCoordinate) (nostr.Event, nostr.Event, bool, error) {

@@ -21,6 +21,7 @@ import (
 
 type Rules struct {
 	PrivateMember   func(nostr.PubKey) bool
+	Contributor     *ContributorPolicy
 	Config          config.ParityConfig
 	RepositoriesDir string
 	Ledger          *store.SQLiteStore
@@ -228,6 +229,26 @@ func (p Rules) Evaluate(ctx context.Context, in Input) (d Decision, err error) {
 		}
 		return d, p.admitMailboxIdentity(ctx, in)
 	}
+	if parity && p.Config.GRASP06Enabled && p.Contributor != nil {
+		c, claimed, err := p.Contributor.Match(ev)
+		if claimed {
+			if err != nil {
+				return d, rejected("invalid: " + err.Error())
+			}
+			for _, tag := range ev.Tags {
+				if len(tag) < 2 || (tag[0] != "a" && tag[0] != "A" && tag[0] != "q") {
+					continue
+				}
+				if candidate, err := nostrauthz.ParseRepositoryCoordinate(tag[1]); err == nil {
+					if err := p.restrict(candidate); err != nil {
+						return d, err
+					}
+				}
+			}
+			d.Coordinate, d.contributor = c, p.Contributor
+			return d, nil
+		}
+	}
 	direct := false
 	missingReference := false
 	for _, tag := range ev.Tags {
@@ -382,6 +403,23 @@ func (p Rules) parent(ctx context.Context, d *Decision, parent nostr.Event, pari
 			if parity {
 				if err := p.restrict(c); err != nil {
 					return err
+				}
+			}
+			if parity && (parent.Kind == nostr.KindGitPullRequest || parent.Kind == nostr.KindGitPullRequestUpdate) {
+				contributor, err := p.Ledger.IsContributorAdmission(ctx, parent.ID.Hex())
+				if err != nil {
+					return err
+				}
+				if contributor {
+					if !p.visibleAnnouncement(ctx, c) {
+						return nil
+					}
+					if _, err := p.Ledger.GetProvisionedMappingByRepoAddr(ctx, c.OwnerPubkey, c.RepoID); err != nil {
+						if errors.Is(err, sql.ErrNoRows) {
+							return nil
+						}
+						return err
+					}
 				}
 			}
 			if !direct && key(d.Coordinate) == "" {

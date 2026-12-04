@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"net/url"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -282,6 +283,14 @@ func startEmbeddedRelay(ctx context.Context, cfg config.Config, policies *policy
 			})
 		}
 	}
+	if cfg.GRASP06Enabled {
+		if len(profiles) == 0 || profiles[0] == nil || profiles[0].submissions == nil {
+			db.Close()
+			repoStore.Close()
+			return "", nil, nil, nil, fmt.Errorf("GRASP-06 submission service not wired")
+		}
+		rules.Contributor = profiles[0].contributorPolicy()
+	}
 	admission = repoadmission.New(repoStore, db, rules.Evaluate, func(c nostrauthz.RepositoryCoordinate, fn func() error) error {
 		owner, err := nostr.PubKeyFromHex(c.OwnerPubkey)
 		if err != nil {
@@ -308,6 +317,14 @@ func startEmbeddedRelay(ctx context.Context, cfg config.Config, policies *policy
 			db.Close()
 			repoStore.Close()
 			return "", nil, nil, nil, fmt.Errorf("index retained relay events: %w", err)
+		}
+	}
+	if cfg.GRASP06Enabled {
+		profiles[0].submissions.BindAdmission(admission)
+		if err := profiles[0].submissions.Recover(ctx); err != nil {
+			db.Close()
+			repoStore.Close()
+			return "", nil, nil, nil, fmt.Errorf("recover GRASP-06: %w", err)
 		}
 	}
 	localURL := fmt.Sprintf("ws://localhost:%d", cfg.EmbeddedRelayPort)
@@ -538,10 +555,14 @@ func writeGRASPNIP11(w http.ResponseWriter, relayHandler *khatru.Relay, cfg conf
 	if cfg.GRASP08Enabled && private != nil {
 		supported = append(supported, "GRASP-08")
 	}
+	supported = appendContributorProfile(cfg.GRASP06Enabled, supported, profiles)
 	doc["supported_grasps"] = supported
 	doc["repo_acceptance_criteria"] = "Repository announcements must list this service in clone and relays tags; collaboration events must reference a hosted repository or accepted issue, patch, or pull request."
 	if cfg.GRASP05Enabled {
 		doc["repo_acceptance_criteria"] = "Repository announcements normally list this service in clone and relays tags; verified maintainer and archive exceptions may apply. Collaboration events must reference a hosted repository or an accepted thread."
+	}
+	if slices.Contains(supported, "GRASP-06") {
+		doc["repo_acceptance_criteria"] = doc["repo_acceptance_criteria"].(string) + " GRASP-06 contributor PRs may target unhosted repositories; admission requires matching Git data at the signed /prs/ endpoint."
 	}
 	allowlistEnabled := cfg.AllowlistEnabled()
 	if snapshot := policies.Current(); snapshot != nil {

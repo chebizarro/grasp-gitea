@@ -496,6 +496,10 @@ func main() {
 	defer signal.Stop(reloadSignals)
 
 	profiles := &profileRegistry{}
+	if err := initContributor(cfg, st, logger, profiles); err != nil {
+		logger.Error("GRASP-06 submission storage unavailable", "error", err)
+		os.Exit(1)
+	}
 	embeddedRelayURL, relayRootHandler, shutdownEmbedded, admission, err := startEmbeddedRelay(ctx, cfg, policies, logger, provisionerSvc, profiles)
 	if err != nil {
 		logger.Error("failed to start embedded relay", "error", err)
@@ -718,8 +722,12 @@ func main() {
 	if cfg.GRASP08Enabled {
 		apiServer.SetPrivateBoundary(profiles.private.Members, cfg.GRASPPrivatePublicOrigin, profiles.private.Endpoint, cfg.EdgeSharedSecret, cfg.AdminAPIToken, servicePublicKey, graspprivate.HookReads(admission))
 	}
+	if profiles.submissions != nil {
+		apiServer.SetContributorGit(http.HandlerFunc(profiles.serveContributor))
+	}
 	if hydrator != nil {
 		apiServer.SetPendingGit(hydrator.ServePendingGit)
+		apiServer.SetPendingGitLanding(hydrator.PendingLanding)
 	}
 	apiServer.SetPolicyStore(policies)
 	apiServer.SetAffiliationStore(sharedStore)
@@ -1059,15 +1067,24 @@ func main() {
 				return handleAcceptedGraspList(ctx, item, publisherSvc.HandleUserGraspListEvent)
 			})
 		}
-		consume("hive-ci", func(ctx context.Context, item repoadmission.FeedItem) error {
+		if profiles.submissions != nil {
+			admissionDone.Add(1)
+			go func() {
+				defer admissionDone.Done()
+				profiles.submissions.Run(ctx, admission.PromoteContributor)
+			}()
+			consume("grasp06-mirror", contributorMirror(profiles.submissions, cfg, provisionerSvc, admission))
+			profiles.contributor.Store(true)
+		}
+		consume("hive-ci", admission.HostedContributorConsumer(func(ctx context.Context, item repoadmission.FeedItem) error {
 			return handleAcceptedHiveCI(ctx, st, hiveRunner, item)
-		})
-		consume("reflector", func(ctx context.Context, item repoadmission.FeedItem) error {
+		}))
+		consume("reflector", admission.HostedContributorConsumer(func(ctx context.Context, item repoadmission.FeedItem) error {
 			if !item.Visible {
 				return nil
 			}
 			return reflectorSvc.HandleAcceptedEvent(ctx, &item.Event, item.SourceRelay, item.Coordinate)
-		})
+		}))
 		if hydrator != nil {
 			consume("git-hydration", hydrator.Accept)
 		}

@@ -14,15 +14,15 @@ import (
 
 func TestPendingStagingBudgetAndSourceIsolation(t *testing.T) {
 	q := stagingQuota{}
-	release, ok := q.claimSource("127.0.0.1:1234")
+	release, ok := q.receivers.Claim("127.0.0.1:1234")
 	if !ok {
 		t.Fatal("first source refused")
 	}
 	defer release()
-	if _, ok := q.claimSource("127.0.0.1:5678"); ok {
+	if _, ok := q.receivers.Claim("127.0.0.1:5678"); ok {
 		t.Fatal("source changed ports and acquired twice")
 	}
-	other, ok := q.claimSource("127.0.0.2:1234")
+	other, ok := q.receivers.Claim("127.0.0.2:1234")
 	if !ok {
 		t.Fatal("another source was denied")
 	}

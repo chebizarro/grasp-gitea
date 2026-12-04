@@ -4,17 +4,20 @@ import (
 	"slices"
 	"sync/atomic"
 
+	"github.com/sharegap/grasp-gitea/internal/grasp06"
 	"github.com/sharegap/grasp-gitea/internal/graspprivate"
 )
 
 // profileRegistry is boot wiring plus runtime worker readiness, not an
 // operator-supplied list of capability claims.
 type profileRegistry struct {
-	relay   atomic.Uint32
-	git     atomic.Bool
-	mailbox atomic.Bool
-	archive atomic.Bool
-	private *graspprivate.Gate // assigned before any private listener is served
+	relay       atomic.Uint32
+	git         atomic.Bool
+	mailbox     atomic.Bool
+	archive     atomic.Bool
+	private     *graspprivate.Gate // assigned before any private listener is served
+	submissions *grasp06.Service
+	contributor atomic.Bool
 }
 
 func (p *profileRegistry) relayReady(live, retained bool) {
@@ -38,6 +41,17 @@ func appendMailboxProfile(enabled bool, profiles []string, registry []*profileRe
 func appendArchiveProfile(enabled bool, profiles []string, registry []*profileRegistry) []string {
 	if enabled && slices.Contains(profiles, "GRASP-02") && len(registry) > 0 && registry[0] != nil && registry[0].archive.Load() {
 		return append(profiles, "GRASP-05")
+	}
+	return profiles
+}
+
+func (p *profileRegistry) contributorReady() bool {
+	return p.contributor.Load() && p.relay.Load() == 3 && p.git.Load()
+}
+
+func appendContributorProfile(enabled bool, profiles []string, registry []*profileRegistry) []string {
+	if enabled && slices.Contains(profiles, "GRASP-02") && len(registry) > 0 && registry[0] != nil && registry[0].contributorReady() {
+		return append(profiles, "GRASP-06")
 	}
 	return profiles
 }

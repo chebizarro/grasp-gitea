@@ -93,6 +93,7 @@ func (s *SQLiteStore) FinishHydration(ctx context.Context, w HydrationWork, next
 // never treats a held row as visible or infers authority from a saved path.
 func (s *SQLiteStore) HydrationRecords(ctx context.Context, coordinate string) ([]AdmissionRecord, error) {
 	rows, err := s.db.QueryContext(ctx, `SELECT `+admissionFields+` FROM repo_admission AS a WHERE coordinate=? AND kind IN (30617,30618,1618,1619)
+ AND NOT EXISTS (SELECT 1 FROM grasp06_admissions p WHERE p.event_id=a.event_id)
  AND (phase='held' OR (phase='active' AND EXISTS (SELECT 1 FROM repo_event_index i WHERE i.event_id=a.event_id AND i.coordinate=a.coordinate AND i.visible))) ORDER BY created_at DESC,event_id`, coordinate)
 	if err != nil {
 		return nil, err
@@ -118,14 +119,24 @@ type HeldAnnouncement struct {
 // HeldAnnouncements reads only durable holds, selecting the winning pending
 // revision per coordinate and excluding a newer visible revision.
 func (s *SQLiteStore) HeldAnnouncements(ctx context.Context, now time.Time) ([]HeldAnnouncement, error) {
-	return s.heldAnnouncements(ctx, now, "", "")
+	return s.heldAnnouncements(ctx, now, "", "", "")
 }
 
 func (s *SQLiteStore) HeldAnnouncementCandidates(ctx context.Context, now time.Time, id, identifier string) ([]HeldAnnouncement, error) {
-	return s.heldAnnouncements(ctx, now, id, identifier)
+	return s.heldAnnouncements(ctx, now, id, identifier, "")
 }
 
-func (s *SQLiteStore) heldAnnouncements(ctx context.Context, now time.Time, id, identifier string) ([]HeldAnnouncement, error) {
+func (s *SQLiteStore) HeldAnnouncementAt(ctx context.Context, now time.Time, coordinate string) ([]HeldAnnouncement, error) {
+	return s.heldAnnouncements(ctx, now, "", "", coordinate)
+}
+
+func (s *SQLiteStore) heldAnnouncements(ctx context.Context, now time.Time, id, identifier, coordinate string) ([]HeldAnnouncement, error) {
+	args := []any{id, id, identifier, identifier, now.UnixMilli()}
+	byCoordinate := ""
+	if coordinate != "" {
+		byCoordinate = " AND a.coordinate=?"
+		args = append(args, coordinate)
+	}
 	rows, err := s.db.QueryContext(ctx, `SELECT a.event_id,a.coordinate,a.kind,a.created_at,a.raw_event,a.phase,a.disposition,a.generation,a.received_at,a.origin,a.source_relay,a.parent_ids,a.replacement_key,COALESCE(p.expires_at,a.received_at+1800000),p.soft_expired FROM repo_admission a
 	JOIN purgatory_events p ON p.event_id=a.event_id
 	WHERE a.kind=30617 AND a.phase='held' AND a.coordinate<>''
@@ -133,7 +144,7 @@ func (s *SQLiteStore) heldAnnouncements(ctx context.Context, now time.Time, id, 
 	AND COALESCE(p.expires_at,a.received_at+1800000)+CASE WHEN p.soft_expired THEN 0 ELSE 86400000 END>?
 	AND NOT EXISTS (SELECT 1 FROM repo_admission newer WHERE newer.coordinate=a.coordinate AND newer.kind=30617 AND newer.phase IN ('intent','held','active','suppressed','expired')
 	AND (newer.created_at>a.created_at OR newer.created_at=a.created_at AND newer.event_id<a.event_id))
-	ORDER BY a.event_id`, id, id, identifier, identifier, now.UnixMilli())
+	`+byCoordinate+` ORDER BY a.event_id`, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -205,6 +216,14 @@ func (s *SQLiteStore) ReapHydrationExpirations(ctx context.Context, now time.Tim
 	return tx.Commit()
 }
 
+// PendingInitialHydration distinguishes first bootstrap from an existing view
+// explicitly suppressed while a replacement proves archive content.
+func (s *SQLiteStore) PendingInitialHydration(ctx context.Context, coordinate string) (bool, error) {
+	var pending bool
+	err := s.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM repo_lifecycle WHERE coordinate=? AND visibility='pending' AND active_announcement_id IS NULL)`, coordinate).Scan(&pending)
+	return pending, err
+}
+
 func (s *SQLiteStore) PendingHydration(ctx context.Context, coordinate string) (bool, error) {
 	var pending bool
 	err := s.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM repo_lifecycle WHERE coordinate=? AND visibility='pending')`, coordinate).Scan(&pending)
@@ -228,7 +247,9 @@ func (s *SQLiteStore) AnnouncementTombstoned(ctx context.Context, a AdmissionRec
 func (s *SQLiteStore) SeedHydrationHolds(ctx context.Context) error {
 	_, err := s.db.ExecContext(ctx, `INSERT INTO git_hydration(coordinate,generation,next_attempt_at,demand_revision)
  SELECT coordinate,MAX(generation),MIN(received_at+CASE origin WHEN 'sync' THEN 500 ELSE 180000 END),1
- FROM repo_admission WHERE phase='held' AND coordinate<>'' GROUP BY coordinate ON CONFLICT(coordinate) DO NOTHING`)
+ FROM repo_admission a WHERE phase='held' AND coordinate<>''
+ AND NOT EXISTS (SELECT 1 FROM grasp06_admissions p WHERE p.event_id=a.event_id)
+ GROUP BY coordinate ON CONFLICT(coordinate) DO NOTHING`)
 	return err
 }
 

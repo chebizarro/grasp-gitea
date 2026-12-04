@@ -42,9 +42,8 @@ func (h *Hydrator) stageContent(ctx context.Context, stage string) string {
 	return oid
 }
 
-// ServePendingGit allows a first receive-pack only. No upload-pack, refs,
-// objects, LFS, web view or native Gitea route serves this scratch database.
-// Even the receive advertisement comes from an empty repository.
+// ServePendingGit gives current holds an empty read view and a separately
+// authorized first push. Neither advertisement opens the staging repository.
 func (h *Hydrator) ServePendingGit(w http.ResponseWriter, r *http.Request, npub, repo, subpath string) bool {
 	subpath = strings.TrimPrefix(subpath, "/")
 	if !strings.HasPrefix(npub, "npub1") {
@@ -52,7 +51,9 @@ func (h *Hydrator) ServePendingGit(w http.ResponseWriter, r *http.Request, npub,
 	}
 	get := r.Method == http.MethodGet && subpath == "info/refs" && r.URL.RawQuery == "service=git-receive-pack"
 	post := r.Method == http.MethodPost && subpath == "git-receive-pack" && r.URL.RawQuery == ""
-	if !get && !post {
+	read := r.Method == http.MethodGet && subpath == "info/refs" && r.URL.RawQuery == "service=git-upload-pack"
+	readRPC := r.Method == http.MethodPost && subpath == "git-upload-pack" && r.URL.RawQuery == ""
+	if !get && !post && !read && !readRPC {
 		return false
 	}
 	kind, decoded, err := nip19.Decode(npub)
@@ -74,6 +75,9 @@ func (h *Hydrator) ServePendingGit(w http.ResponseWriter, r *http.Request, npub,
 	coordinate := nostrauthz.RepositoryCoordinate{OwnerPubkey: owner, RepoID: repo}
 	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Minute)
 	defer cancel()
+	if read || readRPC {
+		return h.servePendingUpload(ctx, w, r, coordinate, readRPC)
+	}
 	ann, state, ok, err := h.admission.PendingGitOffer(ctx, coordinate)
 	if err != nil {
 		http.Error(w, "pending Git admission unavailable", http.StatusServiceUnavailable)
@@ -82,7 +86,7 @@ func (h *Hydrator) ServePendingGit(w http.ResponseWriter, r *http.Request, npub,
 	if !ok {
 		return false
 	}
-	releaseSource, ok := h.stagingQuota.claimSource(r.RemoteAddr)
+	releaseSource, ok := h.stagingQuota.receivers.Claim(r.RemoteAddr)
 	if !ok {
 		http.Error(w, "pending Git source busy", http.StatusTooManyRequests)
 		return true
@@ -143,9 +147,8 @@ func (h *Hydrator) ServePendingGit(w http.ResponseWriter, r *http.Request, npub,
 		return true
 	}
 	defer releaseQuota()
-	controller := http.NewResponseController(w)
-	defer func() { _ = controller.SetReadDeadline(time.Time{}) }()
-	reader := &pendingBodyReader{ctx: ctx, source: r.Body, controller: controller}
+	reader, clearDeadline := GitBodyReader(ctx, w, r.Body)
+	defer clearDeadline()
 	body, err := os.CreateTemp("", "grasp-pending-receive-")
 	if err != nil {
 		http.Error(w, "Git receive unavailable", 503)

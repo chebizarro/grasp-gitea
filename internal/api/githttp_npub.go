@@ -181,6 +181,18 @@ func (s *Server) gitHTTPNpubProxy(w http.ResponseWriter, r *http.Request, npub, 
 		return
 	}
 
+	if gitSubpath == "" && r.Method == http.MethodGet && s.pendingGitLanding != nil {
+		pending, err := s.pendingGitLanding(r.Context(), npub, repoID)
+		if err != nil {
+			http.Error(w, "pending Git admission unavailable", http.StatusServiceUnavailable)
+			return
+		}
+		if pending {
+			w.Header().Set("Cache-Control", "no-store")
+			s.serveRepoLandingPage(w, r, npub, repoID, true)
+			return
+		}
+	}
 	mapping, err := s.store.GetMapping(r.Context(), npub, repoID)
 	if err == nil {
 		coordinate := nostrauthz.RepositoryCoordinate{OwnerPubkey: mapping.Pubkey, RepoID: mapping.RepoID}

@@ -35,6 +35,8 @@ const (
 type Server struct {
 	private                 *privateBoundary
 	privateRequired         bool
+	contributorGit          http.Handler
+	pendingGitLanding       func(context.Context, string, string) (bool, error)
 	pendingGit              func(http.ResponseWriter, *http.Request, string, string, string) bool
 	provisioner             *provisioner.Service
 	publisher               *publisher.Service
@@ -116,7 +118,15 @@ func (s *Server) SetGiteaProxy(p *giteaproxy.Proxy) {
 	}
 }
 
-// SetPendingGit wires the write-only initial-push staging path in GRASP-02.
+// SetContributorGit installs the advertised GRASP-06 smart-HTTP service.
+func (s *Server) SetContributorGit(handler http.Handler) { s.contributorGit = handler }
+
+// SetPendingGitLanding installs the optional pending empty-repo landing predicate.
+func (s *Server) SetPendingGitLanding(fn func(context.Context, string, string) (bool, error)) {
+	s.pendingGitLanding = fn
+}
+
+// SetPendingGit wires the bounded pending transport in GRASP-02.
 func (s *Server) SetPendingGit(fn func(http.ResponseWriter, *http.Request, string, string, string) bool) {
 	s.pendingGit = fn
 }
@@ -200,7 +210,19 @@ func (s *Server) Handler() http.Handler {
 	if s.privateRequired {
 		return http.HandlerFunc(http.NotFound)
 	}
-	return mux
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// Reserve /prs before normal mux path cleaning and the generic Gitea
+		// proxy. Encoded separators must not become an alternate Git route.
+		if r.URL.Path == "/prs" || strings.HasPrefix(r.URL.Path, "/prs/") {
+			if s.contributorGit != nil {
+				s.contributorGit.ServeHTTP(w, r)
+			} else {
+				http.NotFound(w, r)
+			}
+			return
+		}
+		mux.ServeHTTP(w, r)
+	})
 }
 
 func (s *Server) policyDocument(w http.ResponseWriter, r *http.Request) {

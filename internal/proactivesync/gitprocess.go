@@ -7,6 +7,7 @@ import (
 	"io"
 	"log/slog"
 	"os/exec"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"syscall"
@@ -48,12 +49,46 @@ func hydrationGit(ctx context.Context, log *slog.Logger, cwd string, limit int, 
 }
 
 func runHydrationGit(ctx context.Context, log *slog.Logger, cwd string, input io.Reader, limit int, args ...string) ([]byte, error) {
+	return runBoundedGit(ctx, log, cwd, input, nil, limit, "http", "", args...)
+}
+
+// RunLocalGit runs trusted local plumbing without network transports. If dst
+// is set, the caller owns response deadlines and the byte stream is not captured.
+func RunLocalGit(ctx context.Context, log *slog.Logger, cwd string, input io.Reader, dst io.Writer, limit int, args ...string) ([]byte, error) {
+	return runBoundedGit(ctx, log, cwd, input, dst, limit, "file", "", args...)
+}
+
+// RunLimitedLocalGit applies RLIMIT_FSIZE to Git and every child. A caller must
+// also budget the number of files this fixed Git operation can create.
+func RunLimitedLocalGit(ctx context.Context, log *slog.Logger, cwd string, input io.Reader, limit int, maxFile int64, args ...string) ([]byte, error) {
+	if maxFile < 1024 {
+		return nil, errors.New("Git file budget exhausted")
+	}
+	return runGitProcess(ctx, log, cwd, input, nil, limit, "file", "", maxFile, args...)
+}
+
+func runBoundedGit(ctx context.Context, log *slog.Logger, cwd string, input io.Reader, dst io.Writer, limit int, transports, protocol string, args ...string) ([]byte, error) {
+	return runGitProcess(ctx, log, cwd, input, dst, limit, transports, protocol, 0, args...)
+}
+
+func runGitProcess(ctx context.Context, log *slog.Logger, cwd string, input io.Reader, dst io.Writer, limit int, transports, protocol string, maxFile int64, args ...string) ([]byte, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	cmd := exec.Command("git", append([]string{"-c", "http.followRedirects=false", "-c", "http.proxy=", "-c", "credential.helper=", "-c", "gc.auto=0", "-c", "maintenance.auto=false", "-c", "fetch.unpackLimit=1", "-c", "fetch.fsckObjects=true"}, args...)...)
+	argv := append([]string{"-c", "http.followRedirects=false", "-c", "http.proxy=", "-c", "credential.helper=", "-c", "gc.auto=0", "-c", "maintenance.auto=false", "-c", "fetch.unpackLimit=1", "-c", "fetch.fsckObjects=true"}, args...)
+	var cmd *exec.Cmd
+	if maxFile > 0 {
+		// /bin/sh uses either 512- or 1024-byte units on supported hosts.
+		// Divide by the larger unit so neither shell exceeds the budget.
+		cmd = exec.Command("/bin/sh", append([]string{"-c", `ulimit -f "$1" || exit 125; shift; exec git "$@"`, "git-file-limit", strconv.FormatInt(maxFile/1024, 10)}, argv...)...)
+	} else {
+		cmd = exec.Command("git", argv...)
+	}
 	cmd.Dir = cwd
-	cmd.Env = []string{"PATH=/usr/bin:/bin", "LC_ALL=C", "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null", "GIT_TERMINAL_PROMPT=0", "GIT_ALLOW_PROTOCOL=http", "GIT_NO_REPLACE_OBJECTS=1"}
+	cmd.Env = []string{"PATH=/usr/bin:/bin", "LC_ALL=C", "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null", "GIT_TERMINAL_PROMPT=0", "GIT_ALLOW_PROTOCOL=" + transports, "GIT_NO_REPLACE_OBJECTS=1"}
+	if protocol == "version=2" {
+		cmd.Env = append(cmd.Env, "GIT_PROTOCOL=version=2")
+	}
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	activity := make(chan struct{}, 1)
 	var size atomic.Int64
@@ -61,6 +96,9 @@ func runHydrationGit(ctx context.Context, log *slog.Logger, cwd string, input io
 	failure := gitCapture{cap: gitErrorLimit, activity: activity, size: &size}
 	cmd.Stdin = input
 	cmd.Stdout = &output
+	if dst != nil {
+		cmd.Stdout = io.MultiWriter(dst, &gitCapture{activity: activity, size: &size})
+	}
 	cmd.Stderr = &failure
 	if err := cmd.Start(); err != nil {
 		return nil, err

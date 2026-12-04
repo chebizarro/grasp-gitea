@@ -37,27 +37,29 @@ type archiveAccounting interface {
 }
 
 type Hydrator struct {
-	archive      archiveAccounting
-	sync         *Service
-	admission    *repoadmission.Service
-	ledger       *store.SQLiteStore
-	git          gitObjects
-	now          func() time.Time
-	interval     time.Duration
-	wake         chan struct{}
-	mu           sync.Mutex
-	databases    []os.FileInfo
-	stageLocks   [256]sync.Mutex
-	stagingQuota stagingQuota
-	receiveSlots chan struct{}
-	provision    func(context.Context, *nostr.Event, string) error
-	ready        func(bool)
-	timer        gitTimer
+	archive            archiveAccounting
+	sync               *Service
+	admission          *repoadmission.Service
+	ledger             *store.SQLiteStore
+	git                gitObjects
+	now                func() time.Time
+	interval           time.Duration
+	wake               chan struct{}
+	mu                 sync.Mutex
+	databases          []os.FileInfo
+	stageLocks         [256]sync.Mutex
+	stagingQuota       stagingQuota
+	receiveSlots       chan struct{}
+	pendingReadSources ReceiveSourceSlots
+	pendingReadSlots   chan struct{}
+	provision          func(context.Context, *nostr.Event, string) error
+	ready              func(bool)
+	timer              gitTimer
 }
 
 func NewHydrator(sync *Service, admission *repoadmission.Service, ledger *store.SQLiteStore, interval time.Duration) *Hydrator {
 	now := time.Now
-	return &Hydrator{sync: sync, admission: admission, ledger: ledger, now: now, interval: NormalizeSyncInterval(interval), wake: make(chan struct{}, 1), receiveSlots: make(chan struct{}, 4), git: gitObjects{client: safefetch.GitHTTPClient(), log: sync.logger, budget: gitBudget{now: now}}}
+	return &Hydrator{sync: sync, admission: admission, ledger: ledger, now: now, interval: NormalizeSyncInterval(interval), wake: make(chan struct{}, 1), receiveSlots: make(chan struct{}, 4), pendingReadSlots: make(chan struct{}, 4), git: gitObjects{client: safefetch.GitHTTPClient(), log: sync.logger, budget: gitBudget{now: now}}}
 }
 
 // SetGitHTTPClient installs the boot-selected transport before workers start.
@@ -102,7 +104,7 @@ func (h *Hydrator) ObserveLocalPush(ctx context.Context, m store.Mapping, oid st
 }
 
 func (h *Hydrator) Accept(ctx context.Context, item repoadmission.FeedItem) error {
-	if !item.Visible || item.Coordinate.OwnerPubkey == "" {
+	if !item.Visible || item.Contributor || item.Coordinate.OwnerPubkey == "" {
 		return nil
 	}
 	if h.archive != nil && item.Event.Kind == nostr.KindRepositoryAnnouncement {
