@@ -7,6 +7,7 @@ import (
 	"net/url"
 	"os/exec"
 	"slices"
+	"strconv"
 
 	"fiatjaf.com/nostr"
 	"fiatjaf.com/nostr/nip19"
@@ -59,10 +60,10 @@ func (p Rules) announcementDisposition(ctx context.Context, ev nostr.Event, c no
 	if p.Listed != nil && p.Listed(ev) {
 		return "listed", nil
 	}
+	if !p.Config.GRASP08Enabled && (p.Config.GRASP02Enabled || p.Config.GRASP05Enabled) && p.listedMaintainer(ctx, ev) {
+		return "maintainer", nil
+	}
 	if p.Config.GRASP05Enabled {
-		if p.listedMaintainer(ctx, ev) {
-			return "maintainer", nil
-		}
 		lists := p.archiveLists()
 		if p.Config.GRASPArchiveAll || matchesCoordinate(lists.Whitelist, c) || len(archiveServiceSources(ev, lists.Services)) != 0 {
 			return "archive", nil
@@ -74,8 +75,8 @@ func (p Rules) announcementDisposition(ctx context.Context, ev nostr.Event, c no
 	return "", rejected("blocked: announcement does not list this service")
 }
 
-// Only another current, visible, service-listed announcement can grant the
-// exception. An archive or a self-signed replacement cannot upgrade itself.
+// A same-identifier announcement can grant discovery, not hosting. A
+// hosted owner's de-list cannot use discovery to retain its old placement.
 func (p Rules) listedMaintainer(ctx context.Context, ev nostr.Event) bool {
 	if p.Query == nil || p.Listed == nil {
 		return false
@@ -83,21 +84,74 @@ func (p Rules) listedMaintainer(ctx context.Context, ev nostr.Event) bool {
 	if p.currentListed(ctx, ev) {
 		return false
 	}
+	if p.Ledger != nil {
+		if disposition, err := p.Ledger.ArchiveDisposition(ctx, coordinate(ev.PubKey, ev.Tags.GetD()).String()); err != nil || disposition == "archive" {
+			return false
+		}
+	}
 	f := nostr.Filter{Kinds: []nostr.Kind{nostr.KindRepositoryAnnouncement}, Tags: nostr.TagMap{"d": {ev.Tags.GetD()}}}
 	for root := range p.Query(ctx, f, 500) {
-		if root.PubKey == ev.PubKey || !f.Matches(root) || !p.Listed(root) || nostrverify.ValidateEventIDAndSignature(&root) != nil {
+		if !f.Matches(root) || (!p.Config.GRASP02Enabled && (root.PubKey == ev.PubKey || !p.Listed(root))) || nostrverify.ValidateEventIDAndSignature(&root) != nil {
 			continue
 		}
 		if p.restrict(coordinate(root.PubKey, root.Tags.GetD())) != nil {
 			continue
 		}
-		for _, tag := range root.Tags {
-			if len(tag) > 1 && tag[0] == "maintainers" && slices.Contains(tag[1:], ev.PubKey.Hex()) {
+		if !p.Listed(root) {
+			if p.Ledger == nil {
+				continue
+			}
+			_, visible, err := p.Ledger.AdmissionVisibility(ctx, root.ID.Hex())
+			if err != nil || !visible {
+				continue
+			}
+		}
+		if root.PubKey == ev.PubKey {
+			return true
+		}
+		if discoveryLists(root, ev.PubKey) {
+			return true
+		}
+	}
+	if p.Config.GRASP02Enabled && p.HeldDiscovery != nil {
+		return p.HeldDiscovery(ctx, ev, p.Listed)
+	}
+	return false
+}
+
+// Explicit role tags suppress legacy invitations. Ended and malformed role
+// histories and moderator tags do not create a discovery path.
+func discoveryLists(ev nostr.Event, author nostr.PubKey) bool {
+	hasRoles, legacy := false, false
+	for _, tag := range ev.Tags {
+		if len(tag) == 0 {
+			continue
+		}
+		switch tag[0] {
+		case "maintainers":
+			legacy = legacy || slices.Contains(tag[1:], author.Hex())
+		case "M", "m", "o":
+			hasRoles = true
+			if tag[0] == "o" || len(tag) < 2 || (len(tag) > 2 && len(tag)%2 == 0) {
+				continue
+			}
+			key, err := nostr.PubKeyFromHex(tag[1])
+			if err != nil || key != author {
+				continue
+			}
+			valid := true
+			for _, boundary := range tag[2:] {
+				if _, err := strconv.ParseUint(boundary, 10, 64); err != nil {
+					valid = false
+					break
+				}
+			}
+			if valid {
 				return true
 			}
 		}
 	}
-	return false
+	return !hasRoles && legacy
 }
 
 func (p Rules) currentListed(ctx context.Context, ev nostr.Event) bool {

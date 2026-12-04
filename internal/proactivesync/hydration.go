@@ -177,7 +177,7 @@ func (h *Hydrator) Accept(ctx context.Context, item repoadmission.FeedItem) erro
 	if !item.Visible || item.Contributor || item.Coordinate.OwnerPubkey == "" {
 		return nil
 	}
-	if h.archive != nil && item.Event.Kind == nostr.KindRepositoryAnnouncement {
+	if h.archive != nil && item.Event.Kind == nostr.KindRepositoryAnnouncement && item.Disposition != "maintainer" {
 		if err := h.archive.ReleaseListedArchive(ctx, item.Coordinate.String()); err != nil {
 			return err
 		}
@@ -380,6 +380,17 @@ func (h *Hydrator) process(ctx context.Context, job store.HydrationWork) (time.T
 			continue
 		}
 		d, err := h.admission.CurrentGitDemand(ctx, a)
+		if errors.Is(err, repoadmission.ErrInertState) {
+			if a.Phase == "held" {
+				expires := time.UnixMilli(a.Received).Add(purgatory.DefaultTTL)
+				if expires.After(now) {
+					schedule(expires)
+				} else if err := h.ledger.ExpireHydrationHold(ctx, a.ID, expires); err != nil {
+					schedule(retry())
+				}
+			}
+			continue
+		}
 		if err != nil {
 			if !errors.Is(err, repoadmission.ErrRejected) {
 				schedule(retry())

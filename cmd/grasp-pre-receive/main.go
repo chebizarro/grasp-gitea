@@ -188,7 +188,8 @@ func fetchProposedRepositoryState(ctx context.Context, pubkey string, repoID str
 		return nil, fmt.Errorf("build proposed-state request: %w", err)
 	}
 	req.Header.Set("Authorization", "Bearer "+strings.TrimSpace(string(token)))
-	response, err := http.DefaultClient.Do(req)
+	client := http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	response, err := client.Do(req)
 	if err != nil {
 		return nil, fmt.Errorf("fetch proposed state: %w", err)
 	}
@@ -197,15 +198,24 @@ func fetchProposedRepositoryState(ctx context.Context, pubkey string, repoID str
 		return nil, fmt.Errorf("fetch proposed state: status %d", response.StatusCode)
 	}
 	var payload struct {
-		Event nostr.Event `json:"event"`
+		Event      nostr.Event `json:"event"`
+		Coordinate string      `json:"coordinate"`
 	}
 	if err := json.NewDecoder(io.LimitReader(response.Body, 1<<20)).Decode(&payload); err != nil {
 		return nil, fmt.Errorf("decode proposed state: %w", err)
 	}
 	if payload.Event.Kind != nostr.KindRepositoryState ||
-		payload.Event.PubKey.Hex() != pubkey ||
+		(payload.Coordinate == "" && payload.Event.PubKey.Hex() != pubkey) ||
+		(payload.Coordinate != "" && payload.Coordinate != "30617:"+pubkey+":"+repoID) ||
 		nostrverify.ValidateEventIDAndSignature(&payload.Event) != nil {
 		return nil, fmt.Errorf("invalid proposed state event")
+	}
+	parse := nostrstate.ParseLegacySignedRefs
+	if payload.Coordinate != "" {
+		parse = nostrstate.ParseParitySignedRefs
+	}
+	if _, _, err := parse(payload.Event); err != nil {
+		return nil, fmt.Errorf("unusable proposed state: %w", err)
 	}
 	parsed := nip34.ParseRepositoryState(payload.Event)
 	if parsed.ID != repoID {

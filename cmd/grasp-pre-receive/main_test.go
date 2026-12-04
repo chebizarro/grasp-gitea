@@ -92,6 +92,40 @@ func TestFetchProposedRepositoryState(t *testing.T) {
 	}
 }
 
+func TestProposedStateHookValidatesCoordinateAndFullID(t *testing.T) {
+	owner, signer := nostr.Generate(), nostr.Generate()
+	tokenFile := t.TempDir() + "/token"
+	if err := os.WriteFile(tokenFile, []byte("secret"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("GRASP_HOOK_ADMIN_TOKEN_FILE", tokenFile)
+	for _, tc := range []struct {
+		name, coordinate, oid string
+		want                  bool
+	}{
+		{"authorized", "30617:" + owner.Public().Hex() + ":repo", strings.Repeat("a", 40), true},
+		{"wrong coordinate", "30617:" + owner.Public().Hex() + ":another", strings.Repeat("a", 40), false},
+		{"owner-only legacy", "", strings.Repeat("a", 40), false},
+		{"inert", "30617:" + owner.Public().Hex() + ":repo", "abc123", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ev := nostr.Event{Kind: nostr.KindRepositoryState, Tags: nostr.Tags{{"d", "repo"}, {"refs/heads/main", tc.oid}}}
+			if err := ev.Sign(signer); err != nil {
+				t.Fatal(err)
+			}
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				_ = json.NewEncoder(w).Encode(map[string]any{"event": ev, "coordinate": tc.coordinate})
+			}))
+			defer server.Close()
+			t.Setenv("GRASP_HOOK_ADMIN_URL", server.URL)
+			state, err := fetchProposedRepositoryState(t.Context(), owner.Public().Hex(), "repo")
+			if tc.want && (err != nil || state.Branches["main"] != tc.oid) || !tc.want && err == nil {
+				t.Fatalf("wanted authorization %v, got %v %v", tc.want, state, err)
+			}
+		})
+	}
+}
+
 func TestDecodedPubkeyHexAcceptsTypedNIP19Result(t *testing.T) {
 	key := nostr.Generate().Public()
 	got, ok := decodedPubkeyHex(key)

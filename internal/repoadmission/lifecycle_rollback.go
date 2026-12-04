@@ -410,6 +410,9 @@ func (s *Service) submitNewLifecycleState(ctx context.Context, in Input) (handle
 	if s.lifecycle == nil || !s.lifecycle.Enforcing() || in.Event.Kind != nostr.KindRepositoryState {
 		return false, nil
 	}
+	if inertState(in.Event) {
+		return false, nil
+	}
 	coords, err := s.ledger.LifecycleParkedCoordinates(ctx, in.Event.Tags.GetD(), 129)
 	if err != nil || len(coords) == 0 {
 		return false, err

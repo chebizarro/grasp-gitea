@@ -388,6 +388,17 @@ func testPendingFirstPush(t *testing.T, failProvision bool) {
 	if got := fixtureGit(t, path, "rev-parse", ref); got != prOID {
 		t.Fatalf("released PR ref at %s, want %s", got, prOID)
 	}
+	now.Add(time.Second.Milliseconds())
+	develop := hydrationEvent(t, nostr.KindRepositoryState, clock(), nostr.Tag{"d", "repo"}, nostr.Tag{"HEAD", "refs/heads/develop"}, nostr.Tag{"refs/heads/develop", oid})
+	if ok, err := admission.Submit(ctx, repoadmission.Input{Event: develop}); err != nil || !ok {
+		t.Fatalf("bare HEAD state not admitted: %v %v", ok, err)
+	}
+	if err := h.sync.ApplyGitFeed(ctx, admission, repoadmission.FeedItem{Event: develop, Coordinate: coord, Visible: true}); err != nil {
+		t.Fatal(err)
+	}
+	if got := fixtureGit(t, path, "symbolic-ref", "HEAD"); got != "refs/heads/develop" {
+		t.Fatalf("bare signed HEAD was not applied: %s", got)
+	}
 }
 
 func TestHydrationReadinessFollowsRealInstallVolume(t *testing.T) {
@@ -464,6 +475,40 @@ func TestHydrationReadinessFollowsRealInstallVolume(t *testing.T) {
 	tick()
 	tick()
 	ready(false)
+	// A mapping may outlive its physical Git view when lifecycle unserves
+	// it. Missing objects at a non-served coordinate are not a service fault.
+	coord := "30617:" + strings.Repeat("a", 64) + ":repo"
+	if err := db.WriteAdmission(ctx, store.AdmissionRecord{ID: strings.Repeat("b", 64), Kind: 30617, Coordinate: coord, Phase: "held", Disposition: "listed", Raw: []byte(`{}`), Parents: `[]`}, &store.PurgatoryEvent{Pubkey: strings.Repeat("a", 64), DTag: "repo", AcceptedAt: h.now()}, nil, h.now()); err != nil {
+		t.Fatal(err)
+	}
+	tick()
+	ready(true)
+}
+
+func TestDiscoveryDoesNotSeedHostedRelayCoverage(t *testing.T) {
+	ctx := t.Context()
+	db, err := store.Open(filepath.Join(t.TempDir(), "test.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	coord := "30617:" + strings.Repeat("a", 64) + ":repo"
+	row := store.AdmissionRecord{ID: strings.Repeat("b", 64), Kind: 30617, Coordinate: coord, Phase: "intent", Disposition: "maintainer", Raw: []byte(`{}`), Parents: `[]`}
+	if err := db.WriteAdmission(ctx, row, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.FinishAdmission(ctx, row, false); err != nil {
+		t.Fatal(err)
+	}
+	p := subscriptionPlanner{admission: repoadmission.New(db, nil, nil, nil)}
+	base := map[string]acceptedTarget{"discovery": {coordinate: coord}, "normal": {coordinate: "30617:" + strings.Repeat("c", 64) + ":repo"}}
+	mailbox := map[string]acceptedTarget{"discovery": {coordinate: coord}}
+	if err := p.excludeDiscoveryOnly(ctx, base, mailbox); err != nil {
+		t.Fatal(err)
+	}
+	if len(base) != 1 || base["normal"].coordinate == "" || len(mailbox) != 0 {
+		t.Fatalf("discovery remained in hosted coverage: %v %v", base, mailbox)
+	}
 }
 
 func TestHeldPlannerClosesAtFinalExpiry(t *testing.T) {

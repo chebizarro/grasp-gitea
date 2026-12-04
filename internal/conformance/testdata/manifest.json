@@ -42,6 +42,16 @@
   },
   "compatibility": [
     {
+      "reference": "ngit-grasp@9807a7a:src/nostr/events.rs:471-486; grasp-audit GitSetHeadOnReceive checks",
+      "decision": "In GRASP-02 accept both ref-prefixed and bare refs/heads/ HEAD values, but only when they point to a branch declared in the signed state. Legacy HEAD handling is unchanged.",
+      "cases": []
+    },
+    {
+      "reference": "ngit-grasp@9807a7a:src/nostr/policy/announcement.rs:90-147,438-485; src/nostr/builder.rs:516-538; grasp-audit accept_maintainer_discovery_announcement_without_service",
+      "decision": "For public GRASP-02, follow the reference and audit's maintainer discovery exception over the literal non-listing rejection in GRASP-01 section 1. A current accepted announcement or eligible listed hold for the same identifier must supply the incoming author's discovery path. Reject hosted de-list bypasses; discovery is relay content without Git placement, archive quota release, private membership or CI authority. Blacklists still take precedence.",
+      "cases": []
+    },
+    {
       "reference": "ngit-grasp@9807a7a:src/nostr/policy/related.rs:105-163; src/nostr/builder.rs:918-930",
       "decision": "Use exact kind, author and d on the same currently visible addressable event. Accept promoted non-repository address targets, including 39842, but not held events. Upstream groups authors by kind and matches d across the pooled results; do not reproduce that match.",
       "cases": [

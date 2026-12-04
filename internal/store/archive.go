@@ -66,6 +66,9 @@ func (s *SQLiteStore) ResumeArchiveHydration(ctx context.Context, wasBlocked fun
 // RepositoryAutomationEligible keeps archive hosting separate from authority
 // to run CI or accept repository secrets, irrespective of the Git write option.
 func (s *SQLiteStore) RepositoryAutomationEligible(ctx context.Context, coord string) (bool, error) {
+	if d, err := s.ArchiveDisposition(ctx, coord); err != nil || d == "maintainer" {
+		return false, err
+	}
 	if !s.ArchiveAccessEnabled() {
 		parked, err := s.IsCoordinateParked(ctx, coord)
 		return err == nil && !parked, err
@@ -118,7 +121,7 @@ func (s *SQLiteStore) RepositoryAccess(ctx context.Context, coord string) (gener
 	if errors.Is(err, sql.ErrNoRows) {
 		visible, err = true, nil
 	}
-	visible = visible && !s.RepositoryBlacklisted(coord)
+	visible = visible && disposition != "maintainer" && !s.RepositoryBlacklisted(coord)
 	if err == nil && visible {
 		var pending bool
 		err = s.db.QueryRowContext(ctx, `SELECT `+pendingPRRetirement, coord).Scan(&pending)
@@ -159,7 +162,7 @@ func (s *SQLiteStore) PhysicalRepositoryAccess(ctx context.Context, owner, repo 
 		if err := rows.Scan(&coord, &active, &disposition, &hooked, &intent, &prPending); err != nil {
 			return false, false, err
 		}
-		visible = visible && active && !prPending && !s.RepositoryBlacklisted(coord) && (!s.ArchiveAccessEnabled() || (hooked && !intent))
+		visible = visible && active && disposition != "maintainer" && !prPending && !s.RepositoryBlacklisted(coord) && (!s.ArchiveAccessEnabled() || (hooked && !intent))
 		writable = writable && visible && !(s.archiveReadOnly && disposition == "archive")
 	}
 	return visible, writable, rows.Err()

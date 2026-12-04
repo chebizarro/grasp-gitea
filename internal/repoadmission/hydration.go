@@ -14,6 +14,7 @@ import (
 	"fiatjaf.com/nostr"
 	"fiatjaf.com/nostr/nip40"
 	"github.com/sharegap/grasp-gitea/internal/nostrauthz"
+	"github.com/sharegap/grasp-gitea/internal/nostrstate"
 	"github.com/sharegap/grasp-gitea/internal/nostrverify"
 	"github.com/sharegap/grasp-gitea/internal/purgatory"
 	"github.com/sharegap/grasp-gitea/internal/store"
@@ -56,6 +57,45 @@ func (s *Service) HeldStateScopes(ctx context.Context) ([]HeldStateScope, error)
 		out = append(out, HeldStateScope{ev, final})
 	}
 	return out, nil
+}
+
+// HeldMaintainerDiscovery checks eligible listed holds without exposing them.
+func (s *Service) HeldMaintainerDiscovery(ctx context.Context, ev nostr.Event, listed func(nostr.Event) bool) bool {
+	roots, err := s.HeldListedAnnouncements(ctx, ev.Tags.GetD(), listed)
+	if err != nil {
+		return false
+	}
+	for _, root := range roots {
+		if root.PubKey != ev.PubKey && discoveryLists(root, ev.PubKey) {
+			return true
+		}
+	}
+	return false
+}
+
+// HeldListedAnnouncements feeds only the internal Git authority and discovery
+// paths. It must not be used for relay reads, membership, or CI.
+func (s *Service) HeldListedAnnouncements(ctx context.Context, identifier string, listed func(nostr.Event) bool) ([]nostr.Event, error) {
+	holds, err := s.ledger.HeldAnnouncementCandidates(ctx, s.now(), "", identifier)
+	if err != nil {
+		return nil, err
+	}
+	var roots []nostr.Event
+	for _, h := range holds {
+		var root nostr.Event
+		if h.SoftExpired || !h.Expires.After(s.now()) || json.Unmarshal(h.Raw, &root) != nil || root.Tags.GetD() != identifier || !listed(root) {
+			continue
+		}
+		ev, err := s.checkHeldAnnouncement(ctx, h)
+		if errors.Is(err, ErrRejected) {
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		roots = append(roots, ev)
+	}
+	return roots, nil
 }
 
 // CurrentHeldAnnouncement requires the row to be the current eligible
@@ -335,6 +375,57 @@ type GitDemand struct {
 	PendingAnnouncement string
 }
 
+// ProposedState returns a Git-capable held proposal for the exact hosted
+// coordinate. CurrentGitDemand revalidates the accepted-state resolver,
+// including signer membership and the current physical mapping.
+func (s *Service) ProposedState(ctx context.Context, c nostrauthz.RepositoryCoordinate) (*nostr.Event, error) {
+	rows, err := s.ledger.HydrationRecords(ctx, c.String())
+	if err != nil {
+		return nil, err
+	}
+	for _, row := range rows {
+		if row.Kind != int(nostr.KindRepositoryState) || row.Origin == lifecycleRevivalOrigin {
+			continue
+		}
+		d, err := s.CurrentGitDemand(ctx, row)
+		if errors.Is(err, ErrRejected) {
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		if d.Coordinate != c || d.PendingAnnouncement != "" || d.RepoPath == "" {
+			continue
+		}
+		if err := s.lifecycleGate(ctx, d.Event, false); errors.Is(err, ErrRejected) {
+			continue
+		} else if err != nil {
+			return nil, err
+		}
+		// Rows are newest first; never let an older proposal supersede a
+		// currently authorized accepted state.
+		if !d.Held {
+			return nil, sql.ErrNoRows
+		}
+		return &d.Event, nil
+	}
+	return nil, sql.ErrNoRows
+}
+
+var ErrInertState = errors.Join(ErrRejected, errors.New("state names an abbreviated object ID"))
+
+func inertState(ev nostr.Event) bool {
+	if ev.Kind != nostr.KindRepositoryState {
+		return false
+	}
+	_, _, err := nostrstate.ParseParitySignedRefs(ev)
+	if err == nil {
+		return false
+	}
+	_, _, err = nostrstate.ParseHoldableParitySignedRefs(ev)
+	return err == nil
+}
+
 // CurrentGitDemand authorizes acquisition using only authenticated journal
 // entries, rechecking the signature, policy and current coordinate. This is
 // not a publication decision or permission to install at the returned path.
@@ -352,6 +443,14 @@ func (s *Service) CurrentGitDemand(ctx context.Context, a store.AdmissionRecord)
 	}
 	if ev.ID.Hex() != a.ID {
 		return GitDemand{}, errors.New("hydration record ID mismatch")
+	}
+	if s.hydration && ev.Kind == nostr.KindRepositoryState {
+		if _, _, err := nostrstate.ParseParitySignedRefs(ev); err != nil {
+			if inertState(ev) {
+				return GitDemand{}, ErrInertState
+			}
+			return GitDemand{}, rejected("state does not name usable full object IDs")
+		}
 	}
 	held := a.Phase == "held"
 	received := time.UnixMilli(a.Received)

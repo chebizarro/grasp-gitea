@@ -732,6 +732,7 @@ func main() {
 		apiServer.SetPendingGitLanding(hydrator.PendingLanding)
 		apiServer.SetGitReceiveCompletion(hydrator.CompleteMappedReceive)
 		if !cfg.GRASP08Enabled && cfg.AdminAPIToken != "" {
+			apiServer.SetStateProposal(admission.ProposedState)
 			apiServer.SetHeldPRTip(admission.HeldPRTip)
 		}
 	}

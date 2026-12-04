@@ -23,6 +23,7 @@ import (
 	"fiatjaf.com/nostr/nip19"
 
 	"github.com/sharegap/grasp-gitea/internal/config"
+	"github.com/sharegap/grasp-gitea/internal/graspci"
 	"github.com/sharegap/grasp-gitea/internal/graspprivate"
 	"github.com/sharegap/grasp-gitea/internal/nostrauthz"
 	"github.com/sharegap/grasp-gitea/internal/nostrverify"
@@ -41,7 +42,7 @@ type mappingLister interface {
 type announcementLookup func(ctx context.Context, repoID string) ([]nostr.Event, error)
 type stateEventResolver func(ctx context.Context, ev *nostr.Event) (store.Mapping, error)
 
-func makeStateEventResolver(mappings mappingLister, lookup announcementLookup, trustedBridgePubkey string, acceptedOnly bool) stateEventResolver {
+func makeStateEventResolver(mappings mappingLister, lookup announcementLookup, trustedBridgePubkey string, acceptedOnly bool, held ...announcementLookup) stateEventResolver {
 	return func(ctx context.Context, ev *nostr.Event) (store.Mapping, error) {
 		if ev == nil || ev.Kind != nostr.KindRepositoryState {
 			return store.Mapping{}, fmt.Errorf("repository state event is required")
@@ -89,6 +90,8 @@ func makeStateEventResolver(mappings mappingLister, lookup announcementLookup, t
 			}
 		}
 		resolver := nostrauthz.NewResolver(events)
+		var heldEvents []nostr.Event
+		var loadedHeld bool
 		var authorized []store.Mapping
 		var resolvedAuthority bool
 		for _, mapping := range allMappings {
@@ -110,6 +113,28 @@ func makeStateEventResolver(mappings mappingLister, lookup announcementLookup, t
 			if authority.IsAuthorized(signer) {
 				authorized = append(authorized, mapping)
 				continue
+			}
+			// Git can discover a transitively reciprocal signer through a
+			// listed announcement in purgatory. The owner anchor must already
+			// be visible, and held edges are not inputs to CI or relay reads.
+			if len(held) != 0 {
+				if !loadedHeld {
+					heldEvents, err = held[0](ctx, repoID)
+					if err != nil {
+						return store.Mapping{}, err
+					}
+					loadedHeld = true
+				}
+				graph := slices.Clone(events)
+				for _, ev := range heldEvents {
+					if ev.PubKey != ownerPK {
+						graph = append(graph, ev)
+					}
+				}
+				if graspci.ConfirmedMaintainers(authority.Coordinate, graph)[signer] {
+					authorized = append(authorized, mapping)
+					continue
+				}
 			}
 			// Bridge trust is explicit and state-only. The signed owner hint
 			// must select this already-resolved provisioned coordinate.
@@ -250,10 +275,19 @@ func startEmbeddedRelay(ctx context.Context, cfg config.Config, policies *policy
 	if bridgeKeyErr != nil {
 		logger.Warn("embedded relay cannot derive configured bridge pubkey", "error", bridgeKeyErr)
 	}
-	resolve := makeStateEventResolver(repoStore, announcements(query), trustedBridgePubkey, cfg.GRASP02Enabled || cfg.GRASPCIEnabled)
+	var gitHeld []announcementLookup
+	if cfg.GRASP02Enabled && !cfg.GRASP08Enabled {
+		gitHeld = append(gitHeld, func(ctx context.Context, id string) ([]nostr.Event, error) {
+			return admission.HeldListedAnnouncements(ctx, id, provision.IsListedAnnouncement)
+		})
+	}
+	resolve := makeStateEventResolver(repoStore, announcements(query), trustedBridgePubkey, cfg.GRASP02Enabled || cfg.GRASPCIEnabled, gitHeld...)
 	archiveLists := bindArchiveAccess(cfg, policies, repoStore)
 	rules := repoadmission.Rules{Config: cfg.ParityConfig, RepositoriesDir: cfg.GiteaRepositoriesDir, Ledger: repoStore, ArchiveLists: archiveLists,
 		Listed: provision.IsListedAnnouncement, ResolveState: resolve, Query: query,
+		HeldDiscovery: func(ctx context.Context, ev nostr.Event, listed func(nostr.Event) bool) bool {
+			return admission.HeldMaintainerDiscovery(ctx, ev, listed)
+		},
 		WalkVisible: func(ctx context.Context, f nostr.Filter, visit func(nostr.Event) bool) error {
 			return admission.WalkVisible(ctx, f, visit)
 		},

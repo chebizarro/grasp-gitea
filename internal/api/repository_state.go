@@ -5,6 +5,7 @@ import (
 	"crypto/subtle"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"strings"
 
@@ -72,11 +73,34 @@ func (s *Server) heldPullRequestTip(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]string{"commit": tip})
 }
 
+func (s *Server) SetStateProposal(fn func(context.Context, nostrauthz.RepositoryCoordinate) (*nostr.Event, error)) {
+	s.stateProposal = fn
+}
+
 func (s *Server) proposedRepositoryState(w http.ResponseWriter, r *http.Request) {
 	pubkey := strings.TrimSpace(r.URL.Query().Get("pubkey"))
 	repoID := strings.TrimSpace(r.URL.Query().Get("repo_id"))
 	if !nostr.IsValid32ByteHex(pubkey) || repoID == "" {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "valid pubkey and repo_id are required"})
+		return
+	}
+	if s.stateProposal != nil {
+		w.Header().Set("Cache-Control", "no-store")
+		c, err := nostrauthz.ParseRepositoryCoordinate("30617:" + pubkey + ":" + repoID)
+		if err != nil {
+			http.Error(w, "invalid repository coordinate", http.StatusBadRequest)
+			return
+		}
+		ev, err := s.stateProposal(r.Context(), c)
+		if errors.Is(err, sql.ErrNoRows) {
+			http.NotFound(w, r)
+			return
+		}
+		if err != nil {
+			http.Error(w, "repository state unavailable", http.StatusServiceUnavailable)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"event": ev, "coordinate": c.String()})
 		return
 	}
 	held, err := s.store.LatestPurgatoryEvent(r.Context(), pubkey, int(nostr.KindRepositoryState), repoID)

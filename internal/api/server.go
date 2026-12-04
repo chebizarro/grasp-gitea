@@ -59,6 +59,7 @@ type Server struct {
 	rootRelayHandler        http.Handler
 	completeGitReceive      func(context.Context, store.Mapping) error
 	heldPRTip               func(context.Context, nostrauthz.RepositoryCoordinate, nostr.ID) (string, error)
+	stateProposal           func(context.Context, nostrauthz.RepositoryCoordinate) (*nostr.Event, error)
 	signerAuthorizer        SignerAuthorizer
 	policyStore             *policy.Store
 	tenantOperator          TenantOperator

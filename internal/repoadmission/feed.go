@@ -55,6 +55,13 @@ func (s *Service) BootstrapConsumer(ctx context.Context, name string, f nostr.Fi
 	return s.ledger.AckAdmissionFeed(ctx, name, seq)
 }
 
+// DiscoveryOnly reports a visible announcement that must not seed a hosted
+// repository's sync coverage.
+func (s *Service) DiscoveryOnly(ctx context.Context, coordinate string) (bool, error) {
+	disposition, err := s.ledger.ArchiveDisposition(ctx, coordinate)
+	return disposition == "maintainer", err
+}
+
 // WalkVisibleCoordinates rechecks the current visibility of each indexed event
 // without advancing a consumer's durable offset.
 func (s *Service) WalkVisibleCoordinates(ctx context.Context, f nostr.Filter, visit func(nostr.Event, string)) error {

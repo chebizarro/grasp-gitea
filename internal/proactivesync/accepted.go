@@ -25,7 +25,7 @@ func (s *Service) ApplyGitFeed(ctx context.Context, admission *repoadmission.Ser
 			if err != nil {
 				return err
 			}
-			return s.applyAdmittedState(ctx, path, item.Event, func(ref string) bool {
+			return s.applyAdmittedState(ctx, path, item.Event, nostrstate.ParseParitySignedRefs, func(ref string) bool {
 				branch, ok := strings.CutPrefix(ref, "refs/heads/")
 				return heads[ref] || (ok && nostrstate.IsReflectedBranch(branch))
 			})
@@ -59,11 +59,11 @@ func (s *Service) ApplyGitFeed(ctx context.Context, admission *repoadmission.Ser
 // placement and while holding the repository-placement gate. No relay or
 // network operation belongs here.
 func (s *Service) ApplyAdmittedState(ctx context.Context, path string, ev nostr.Event) error {
-	return s.applyAdmittedState(ctx, path, ev, func(string) bool { return false })
+	return s.applyAdmittedState(ctx, path, ev, nostrstate.ParseLegacySignedRefs, func(string) bool { return false })
 }
 
-func (s *Service) applyAdmittedState(ctx context.Context, path string, ev nostr.Event, ownedByReflector func(string) bool) error {
-	desired, head, err := nostrstate.ParseLegacySignedRefs(ev)
+func (s *Service) applyAdmittedState(ctx context.Context, path string, ev nostr.Event, parse func(nostr.Event) (map[string]string, string, error), ownedByReflector func(string) bool) error {
+	desired, head, err := parse(ev)
 	if err != nil {
 		return err
 	}

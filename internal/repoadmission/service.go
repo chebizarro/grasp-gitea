@@ -276,7 +276,7 @@ func (s *Service) evaluatePolicy(ctx context.Context, in Input) (Decision, error
 		if err != nil {
 			return Decision{}, err
 		}
-		if !visible {
+		if !visible && d.Disposition != "maintainer" {
 			if s.ledger.ArchiveAccessEnabled() && in.Event.Kind == nostr.KindRepositoryAnnouncement && d.Disposition == "listed" && !s.ledger.RepositoryBlacklisted(coord) {
 				parked, err := s.ledger.ArchiveDelisted(ctx, coord)
 				if err != nil {
@@ -349,10 +349,14 @@ func (s *Service) RouteLiveSecret(ctx context.Context, in Input) error {
 }
 
 func (s *Service) checkGit(ctx context.Context, d Decision) (Decision, error) {
-	if d.Disposition == "delisted" {
+	if d.Disposition == "delisted" || d.Disposition == "maintainer" {
 		return d, nil
 	}
 	in := d.input
+	if s.hydration && inertState(in.Event) {
+		d.Held = true
+		return d, nil
+	}
 	if d.contributor != nil {
 		ready, err := d.contributor.Ready(ctx, in.Event, d.Coordinate)
 		d.Held = !ready
@@ -641,6 +645,9 @@ func (s *Service) commit(ctx context.Context, d Decision) (bool, error) {
 		held := &store.PurgatoryEvent{Pubkey: ev.PubKey.Hex(), DTag: ev.Tags.GetD(), RepoPath: d.RepoPath, RequiredSHAs: d.Requirements, AcceptedAt: d.input.ReceivedAt}
 		if s.hydration && d.contributor == nil {
 			due := HydrationDue(d.input.Origin, d.input.ReceivedAt)
+			if inertState(ev) {
+				due = d.input.ReceivedAt.Add(purgatory.DefaultTTL)
+			}
 			if err := s.announcementTransition(a.Kind, func() error { return s.ledger.WriteAdmission(ctx, a, held, suppress, due) }); err != nil {
 				return false, err
 			}

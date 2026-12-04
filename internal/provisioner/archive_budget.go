@@ -45,7 +45,7 @@ func (s *Service) ConfigureArchiveBudget(ctx context.Context) error {
 					return fmt.Errorf("lock existing archive %s: %w", coord, err)
 				}
 			}
-		case "listed", "maintainer":
+		case "listed":
 			if err := budget.Release(coord); err != nil {
 				return err
 			}
@@ -128,7 +128,7 @@ func (s *Service) ReleaseListedArchive(ctx context.Context, coord string) error 
 		if err != nil {
 			return err
 		}
-		if d == "listed" || d == "maintainer" {
+		if d == "listed" {
 			return s.archiveBudget.Release(coord)
 		}
 		return nil
