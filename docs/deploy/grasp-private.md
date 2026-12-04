@@ -1,6 +1,6 @@
 # Deploying GRASP-08
 
-Use a fresh, dedicated private trust domain. Membership gives read access to **every** repository on the service; tenants are not private from one another. There is no in-place conversion. SQLite, the LMDB directory, and optional shared PostgreSQL state carry a trust-profile marker. Both modes reject unmarked nonempty state: it could come from a pre-marker private deployment. Both also reject a marker for the opposite mode. Start on fresh private storage; there is no migration from public to private. Existing legacy public data needs a separately verified offline enrollment before a public upgrade. Automatic enrollment only works for empty storage. Never override an existing marker or classify unknown storage as public.
+Use a fresh, dedicated private trust domain. Membership gives read access to **every** repository on the service; tenants are not private from one another. There is no in-place conversion. SQLite, the LMDB directory, and optional shared PostgreSQL state carry a trust-profile marker. Public startup automatically marks existing unmarked storage public and continues. Private startup requires empty unmarked storage or storage already marked private; it refuses public-marked or nonempty unmarked storage. Public startup refuses private-marked storage. There is no migration from public to private: start the private service on fresh storage.
 
 Build with `-tags full` and enable `EMBEDDED_RELAY`, `GRASP02_ENABLED`, `GRASP08_ENABLED`, and `GITEA_FULL_PROXY_ENABLED`. Leave `GRASP06_ENABLED` off. Set:
 

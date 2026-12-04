@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -29,21 +30,23 @@ func TestPostgresRepositoryTrustProfile(t *testing.T) {
 			}
 			s.Close()
 		})
-		if mode {
-			if _, err := s.db.Exec(`CREATE TABLE legacy_result (id INTEGER); INSERT INTO legacy_result VALUES (1)`); err != nil {
+		if !mode {
+			if _, err := s.db.Exec(`INSERT INTO auth_challenges(nonce,url,method,redirect_uri,created_at,expires_at,consumed) VALUES ('legacy','https://example.com','GET','','1','2',0)`); err != nil {
 				t.Fatal(err)
 			}
-			for _, profile := range []bool{true, false} {
-				if err := s.BindRepositoryTrustProfile(t.Context(), profile); err == nil {
-					t.Fatal("unmarked shared ledger was classified")
-				}
-			}
-			if _, err := s.db.Exec(`DROP TABLE legacy_result`); err != nil {
-				t.Fatal(err)
+			if err := s.BindRepositoryTrustProfile(t.Context(), true); err == nil || !strings.Contains(err.Error(), "fresh storage") {
+				t.Fatalf("private shared auth upgrade: %v", err)
 			}
 		}
-		if err := s.BindRepositoryTrustProfile(t.Context(), mode); err != nil {
-			t.Fatal(err)
+		assertConcurrentTrustBind(t, s.BindRepositoryTrustProfile, mode)
+		if !mode {
+			var have string
+			if err := s.db.QueryRow(`SELECT profile FROM repository_trust_profile WHERE singleton=1`).Scan(&have); err != nil || have != "public" {
+				t.Fatalf("shared marker: %q %v", have, err)
+			}
+			if err := s.db.QueryRow(`SELECT nonce FROM auth_challenges WHERE nonce='legacy'`).Scan(&have); err != nil || have != "legacy" {
+				t.Fatalf("existing auth data lost: %q %v", have, err)
+			}
 		}
 		if err := s.BindRepositoryTrustProfile(t.Context(), !mode); err == nil {
 			t.Fatal("shared ledger crossed trust modes")
@@ -86,7 +89,27 @@ func TestRepositoryTrustProfileCannotCrossModes(t *testing.T) {
 	if err := legacy.BindRepositoryTrustProfile(t.Context(), true); err == nil || !strings.Contains(err.Error(), "fresh storage") {
 		t.Fatalf("unmarked public data: %v", err)
 	}
-	if err := legacy.BindRepositoryTrustProfile(t.Context(), false); err == nil {
-		t.Fatal("public boot adopted unclassified data")
+	assertConcurrentTrustBind(t, legacy.BindRepositoryTrustProfile, false)
+	var have string
+	if err := legacy.db.QueryRow(`SELECT profile FROM repository_trust_profile WHERE singleton=1`).Scan(&have); err != nil || have != "public" {
+		t.Fatalf("legacy marker: %q %v", have, err)
+	}
+}
+
+func assertConcurrentTrustBind(t *testing.T, bind func(context.Context, bool) error, mode bool) {
+	t.Helper()
+	start := make(chan struct{})
+	errs := make(chan error, 8)
+	var wg sync.WaitGroup
+	for range cap(errs) {
+		wg.Go(func() { <-start; errs <- bind(t.Context(), mode) })
+	}
+	close(start)
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		if err != nil {
+			t.Fatal(err)
+		}
 	}
 }

@@ -8,7 +8,7 @@ import (
 )
 
 // BindRepositoryTrustProfile runs before repository recovery or ingress. A
-// nonempty pre-marker installation cannot prove either trust profile.
+// pre-marker installation is public; only private boot requires empty storage.
 func (s *SQLiteStore) BindRepositoryTrustProfile(ctx context.Context, private bool) error {
 	tx, err := s.db.BeginTx(ctx, nil) // store DSN reserves the writer immediately
 	if err != nil {
@@ -21,7 +21,8 @@ func (s *SQLiteStore) BindRepositoryTrustProfile(ctx context.Context, private bo
 // Protect the optional shared store too: the CI ledger can contain signed
 // private results even when the local relay database is not reused.
 func (s *PostgresStore) BindRepositoryTrustProfile(ctx context.Context, private bool) error {
-	tx, err := s.db.BeginTx(ctx, nil)
+	// Acquire a fresh snapshot after waiting for the competing initializer.
+	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
 	if err != nil {
 		return err
 	}
@@ -51,7 +52,7 @@ func bindRepositoryTrustProfile(ctx context.Context, tx *sql.Tx, private bool, t
 	if !errors.Is(err, sql.ErrNoRows) {
 		return err
 	}
-	{
+	if private {
 		rows, err := tx.QueryContext(ctx, tableQuery)
 		if err != nil {
 			return err
@@ -76,7 +77,7 @@ func bindRepositoryTrustProfile(ctx context.Context, tx *sql.Tx, private bool, t
 				return err
 			}
 			if exists {
-				return errors.New("unmarked repository storage contains data; start a private service on fresh storage; legacy public data requires offline verification and enrollment")
+				return errors.New("unmarked repository storage contains data; start a private service on fresh storage")
 			}
 		}
 	}
