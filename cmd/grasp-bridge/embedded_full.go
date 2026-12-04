@@ -341,10 +341,6 @@ func startEmbeddedRelay(ctx context.Context, cfg config.Config, policies *policy
 		// Do not enable native NIP-77 on this pin: raw NEG-MSG bypasses
 		// OnRequest, and the decoder allocates from unchecked wire lengths.
 	}
-	// Preserve the legacy NIP-11 document without exposing a deletion path.
-	if !cfg.GRASP02Enabled && !cfg.GRASPCIEnabled {
-		r.Info.AddSupportedNIP("9")
-	}
 	workerCtx, stop := context.WithCancel(ctx)
 	workerDone := make(chan struct{})
 	go func() {
@@ -528,9 +524,6 @@ func writeGRASPNIP11(w http.ResponseWriter, relayHandler *khatru.Relay, cfg conf
 	if cfg.GRASP08Enabled && private != nil {
 		info.SupportedNIPs = append([]any(nil), info.SupportedNIPs...)
 		info.AddSupportedNIP("98")
-	}
-	if relayHandler.DeleteEvent != nil {
-		info.AddSupportedNIP("9")
 	}
 	if relayHandler.Count != nil {
 		info.AddSupportedNIP("45")
