@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"fiatjaf.com/nostr"
@@ -46,7 +47,20 @@ func pathComponent(s string) bool {
 // repository. The caller owns the repository quiesce guard and one journal
 // operation for relative; it must persist relative before calling this method.
 // archiveBase must be bridge-owned and outside the Gitea-served tree.
+type archiveLimits struct {
+	input, total    int64
+	files, archives int
+}
+
+var archiveWriteMu sync.Mutex
+
 func WriteArchive(ctx context.Context, archiveBase, relative, repository string) error {
+	return writeArchive(ctx, archiveBase, relative, repository, archiveLimits{2 << 30, 8 << 30, 50000, 4096})
+}
+
+func writeArchive(ctx context.Context, archiveBase, relative, repository string, limits archiveLimits) error {
+	archiveWriteMu.Lock()
+	defer archiveWriteMu.Unlock()
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -54,20 +68,27 @@ func WriteArchive(ctx context.Context, archiveBase, relative, repository string)
 	if len(p) != 3 || p[0] != ".archive" || !pathComponent(p[1]) || !pathComponent(p[2]) || !strings.HasSuffix(p[2], ".tar.gz") {
 		return errors.New("invalid lifecycle archive path")
 	}
-	dest, err := os.OpenRoot(archiveBase)
+	base, err := os.OpenRoot(archiveBase)
+	if err != nil {
+		return err
+	}
+	defer base.Close()
+	archives, err := openArchiveDir(base, p[0], true)
+	if err != nil {
+		return err
+	}
+	defer archives.Close()
+	dest, err := openArchiveDir(archives, p[1], true)
 	if err != nil {
 		return err
 	}
 	defer dest.Close()
-	dir := filepath.Join(p[0], p[1])
-	if err := dest.MkdirAll(dir, 0700); err != nil {
-		return err
-	}
+	relative = p[2]
 	if fi, err := dest.Lstat(relative); err == nil {
 		if !fi.Mode().IsRegular() {
 			return errors.New("lifecycle archive is not a regular file")
 		}
-		return syncArchiveDirs(dest, dir)
+		return syncArchiveRoots(dest, archives, base)
 	} else if !errors.Is(err, fs.ErrNotExist) {
 		return err
 	}
@@ -99,7 +120,13 @@ func WriteArchive(ctx context.Context, archiveBase, relative, repository string)
 		return err
 	}
 	defer func() { _ = tmp.Close(); _ = dest.Remove(pending) }()
-	zip := gzip.NewWriter(tmp)
+	remaining, err := archiveSpace(archives, limits)
+	if err != nil {
+		return err
+	}
+	zip := gzip.NewWriter(&archiveLimitWriter{w: tmp, remaining: remaining})
+	files := 0
+	input := int64(0)
 	tarball := tar.NewWriter(zip)
 	archiveErr := fs.WalkDir(source.FS(), ".", func(path string, entry fs.DirEntry, err error) error {
 		if err != nil {
@@ -114,6 +141,13 @@ func WriteArchive(ctx context.Context, archiveBase, relative, repository string)
 		}
 		if !fi.IsDir() && !fi.Mode().IsRegular() {
 			return fmt.Errorf("unsupported Git archive entry: %s", path)
+		}
+		files++
+		if fi.Mode().IsRegular() {
+			input += fi.Size()
+		}
+		if files > limits.files || input > limits.input {
+			return errors.New("repository archive input budget exceeded")
 		}
 		hdr, err := tar.FileInfoHeader(fi, "")
 		if err != nil {
@@ -145,7 +179,7 @@ func WriteArchive(ctx context.Context, archiveBase, relative, repository string)
 	if err := dest.Rename(pending, relative); err != nil {
 		return err
 	}
-	return syncArchiveDirs(dest, dir)
+	return syncArchiveRoots(dest, archives, base)
 }
 
 // RemoveArchive expires only a journaled artifact, never a physical repository.
@@ -159,7 +193,24 @@ func RemoveArchive(archiveBase, relative string) error {
 		return err
 	}
 	defer root.Close()
-	fi, err := root.Lstat(relative)
+	a, err := openArchiveDir(root, p[0], false)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	defer a.Close()
+	dest, err := openArchiveDir(a, p[1], false)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	defer dest.Close()
+	relative = p[2]
+	fi, err := dest.Lstat(relative)
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil
 	}
@@ -169,10 +220,94 @@ func RemoveArchive(archiveBase, relative string) error {
 	if !fi.Mode().IsRegular() {
 		return errors.New("lifecycle archive is not a regular file")
 	}
-	if err := root.Remove(relative); err != nil {
+	if err := dest.Remove(relative); err != nil {
 		return err
 	}
-	return syncArchiveDirs(root, filepath.Join(p[0], p[1]))
+	return syncArchiveRoots(dest, a, root)
+}
+
+func openArchiveDir(root *os.Root, name string, create bool) (*os.Root, error) {
+	if create {
+		if err := root.Mkdir(name, 0700); err != nil && !errors.Is(err, fs.ErrExist) {
+			return nil, err
+		}
+	}
+	before, err := root.Lstat(name)
+	if err != nil {
+		return nil, err
+	}
+	if !before.IsDir() {
+		return nil, errors.New("lifecycle archive component is not a real directory")
+	}
+	child, err := root.OpenRoot(name)
+	if err != nil {
+		return nil, err
+	}
+	after, err := child.Stat(".")
+	if err != nil || !os.SameFile(before, after) {
+		child.Close()
+		return nil, errors.New("lifecycle archive directory changed while opening")
+	}
+	return child, nil
+}
+
+func syncArchiveRoots(roots ...*os.Root) error {
+	for _, r := range roots {
+		f, err := r.Open(".")
+		if err != nil {
+			return err
+		}
+		if err := errors.Join(f.Sync(), f.Close()); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func archiveSpace(root *os.Root, limits archiveLimits) (int64, error) {
+	remaining, count, entries := limits.total, 0, 0
+	err := fs.WalkDir(root.FS(), ".", func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		entries++
+		if entries > 2*limits.archives+2 {
+			return errors.New("archive directory entry budget exceeded")
+		}
+		if d.IsDir() {
+			return nil
+		}
+		if !d.Type().IsRegular() {
+			return errors.New("unexpected lifecycle archive entry")
+		}
+		f, err := d.Info()
+		if err != nil {
+			return err
+		}
+		remaining -= f.Size()
+		if strings.HasSuffix(path, ".tar.gz") {
+			count++
+		}
+		if remaining <= 0 || count >= limits.archives {
+			return errors.New("lifecycle archive storage budget exceeded")
+		}
+		return nil
+	})
+	return remaining, err
+}
+
+type archiveLimitWriter struct {
+	w         io.Writer
+	remaining int64
+}
+
+func (w *archiveLimitWriter) Write(p []byte) (int, error) {
+	if int64(len(p)) > w.remaining {
+		return 0, errors.New("lifecycle archive output budget exceeded")
+	}
+	n, err := w.w.Write(p)
+	w.remaining -= int64(n)
+	return n, err
 }
 
 func syncArchiveDirs(root *os.Root, dir string) error {

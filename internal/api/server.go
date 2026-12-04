@@ -45,6 +45,7 @@ type Server struct {
 	logger                  *slog.Logger
 	archivePlacementDir     string
 	archiveReadOnly         bool
+	guardIndirectRepo       bool
 	apiToken                string
 	mirrorCallbackToken     string
 	webhookHandler          http.Handler // Gitea webhook handler for NIP-34 events
@@ -71,6 +72,7 @@ func New(cfg config.Config, provisionerSvc *provisioner.Service, publisherSvc *p
 	}
 	s := &Server{
 		privateRequired:         cfg.GRASP08Enabled,
+		guardIndirectRepo:       cfg.GRASP08Enabled || cfg.GRASP05Enabled || cfg.GRASPLifecycleEnabled,
 		provisioner:             provisionerSvc,
 		publisher:               publisherSvc,
 		store:                   st,

@@ -14,6 +14,46 @@ import (
 	"fiatjaf.com/nostr"
 )
 
+func TestArchiveRejectsSymlinkDirectoryAndEnforcesBudgets(t *testing.T) {
+	base, repo := t.TempDir(), t.TempDir()
+	var owner nostr.PubKey
+	rel, err := ArchivePath(owner, "repo", time.Unix(100, 0))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(filepath.Join(base, "elsewhere"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("elsewhere", filepath.Join(base, ".archive")); err != nil {
+		t.Fatal(err)
+	}
+	if err := WriteArchive(t.Context(), base, rel, repo); err == nil {
+		t.Fatal("accepted symlink archive directory")
+	}
+	if err := os.Remove(filepath.Join(base, ".archive")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repo, "HEAD"), []byte("12345678"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeArchive(t.Context(), base, rel, repo, archiveLimits{4, 4096, 10, 3}); err == nil {
+		t.Fatal("accepted over-budget input")
+	}
+	if err := writeArchive(t.Context(), base, rel, repo, archiveLimits{16, 4096, 10, 1}); err != nil {
+		t.Fatal(err)
+	}
+	another, err := ArchivePath(owner, "repo", time.Unix(101, 0))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := writeArchive(t.Context(), base, another, repo, archiveLimits{16, 4096, 10, 1}); err == nil {
+		t.Fatal("accepted over-budget archive count")
+	}
+	if _, err := os.Stat(filepath.Join(base, another)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("published over-budget archive: %v", err)
+	}
+}
+
 func TestWriteArchiveRecoversInterruptedStaging(t *testing.T) {
 	base, repo := t.TempDir(), t.TempDir()
 	var owner nostr.PubKey

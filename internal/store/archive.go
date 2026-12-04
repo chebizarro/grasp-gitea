@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"strings"
 	"time"
 )
 
@@ -118,6 +119,11 @@ func (s *SQLiteStore) RepositoryAccess(ctx context.Context, coord string) (gener
 		visible, err = true, nil
 	}
 	visible = visible && !s.RepositoryBlacklisted(coord)
+	if err == nil && visible {
+		var pending bool
+		err = s.db.QueryRowContext(ctx, `SELECT `+pendingPRRetirement, coord).Scan(&pending)
+		visible = err == nil && !pending
+	}
 	writable = visible && !(s.archiveReadOnly && disposition == "archive")
 	if err == nil && visible && s.ArchiveAccessEnabled() {
 		var intent bool
@@ -128,9 +134,15 @@ func (s *SQLiteStore) RepositoryAccess(ctx context.Context, coord string) (gener
 	return generation, visible, writable, err
 }
 
+// PR object cleanup temporarily fences Git access without parking the
+// repository or changing its revival cutoff.
+const pendingPRRetirement = `EXISTS (SELECT 1 FROM repo_holding h JOIN repo_admission p ON p.event_id=h.event_id
+ JOIN repo_admission d ON h.reason='lifecycle:'||d.event_id WHERE h.coordinate=? AND p.kind IN (1618,1619) AND d.phase='intent')`
+
 func (s *SQLiteStore) PhysicalRepositoryAccess(ctx context.Context, owner, repo string, id int64) (visible, writable bool, err error) {
 	rows, err := s.db.QueryContext(ctx, `SELECT '30617:'||m.pubkey||':'||m.repo_id, COALESCE(l.visibility='active',TRUE), COALESCE(l.disposition,''), m.hook_installed,
- EXISTS(SELECT 1 FROM repo_admission a WHERE a.coordinate='30617:'||m.pubkey||':'||m.repo_id AND a.kind=30617 AND a.phase='intent') FROM mappings m
+ EXISTS(SELECT 1 FROM repo_admission a WHERE a.coordinate='30617:'||m.pubkey||':'||m.repo_id AND a.kind=30617 AND a.phase='intent'),
+ `+strings.Replace(pendingPRRetirement, "?", "'30617:'||m.pubkey||':'||m.repo_id", 1)+` FROM mappings m
  LEFT JOIN repo_lifecycle l ON l.coordinate='30617:'||m.pubkey||':'||m.repo_id
 	WHERE (? > 0 AND m.gitea_repo_id=?) OR (m.owner=? COLLATE NOCASE AND (?='' OR COALESCE(NULLIF(m.repo_name,''),m.repo_id)=? COLLATE NOCASE))`, id, id, owner, repo, repo)
 	if err != nil {
@@ -140,11 +152,11 @@ func (s *SQLiteStore) PhysicalRepositoryAccess(ctx context.Context, owner, repo 
 	visible, writable = true, true
 	for rows.Next() {
 		var coord, disposition string
-		var active, hooked, intent bool
-		if err := rows.Scan(&coord, &active, &disposition, &hooked, &intent); err != nil {
+		var active, hooked, intent, prPending bool
+		if err := rows.Scan(&coord, &active, &disposition, &hooked, &intent, &prPending); err != nil {
 			return false, false, err
 		}
-		visible = visible && active && !s.RepositoryBlacklisted(coord) && (!s.ArchiveAccessEnabled() || (hooked && !intent))
+		visible = visible && active && !prPending && !s.RepositoryBlacklisted(coord) && (!s.ArchiveAccessEnabled() || (hooked && !intent))
 		writable = writable && visible && !(s.archiveReadOnly && disposition == "archive")
 	}
 	return visible, writable, rows.Err()

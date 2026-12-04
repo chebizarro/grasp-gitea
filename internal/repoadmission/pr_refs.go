@@ -125,7 +125,7 @@ func (s *Service) ReapParityRefs(ctx context.Context, root string) error {
 						if visible {
 							continue
 						}
-						terminal = expired(ev, s.now()) || admitted.Phase == "suppressed" || admitted.Phase == "expired"
+						terminal = expired(ev, s.now()) || admitted.Phase == "suppressed" || admitted.Phase == "holding" || admitted.Phase == "expired"
 					}
 				} else if err != nil && !errors.Is(err, sql.ErrNoRows) {
 					return err

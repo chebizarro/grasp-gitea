@@ -9,6 +9,32 @@ import (
 	"time"
 )
 
+func TestLifecyclePreemptionQuotaIsTransactional(t *testing.T) {
+	ctx := t.Context()
+	st, err := Open(filepath.Join(t.TempDir(), "quota.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	if _, err := st.db.Exec(`WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<4096)
+ INSERT INTO repo_tombstones(type,author,target,request_id,cutoff,relay_scope,expires_at)
+ SELECT 'preemptive','author',printf('%064x',i),'old',0,'',200 FROM n`); err != nil {
+		t.Fatal(err)
+	}
+	a := AdmissionRecord{ID: "new", Kind: 5, Raw: []byte("signed"), Received: 50, Origin: "client", Parents: "[]"}
+	windows := LifecycleRequestWindows{ServedUntil: 100, RetainUntil: 200}
+	target := []LifecycleTarget{{Type: "preemptive", Value: "another"}}
+	if err := st.WriteLifecycleIntent(ctx, a, "author", windows, target, LifecycleEffects{}); !errors.Is(err, ErrLifecyclePreemptionBudget) {
+		t.Fatalf("aggregate quota: %v", err)
+	}
+	if _, err := st.Admission(ctx, a.ID); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("refused request left an intent: %v", err)
+	}
+	if err := st.WriteLifecycleIntent(ctx, a, "other", windows, target, LifecycleEffects{}); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestLifecycleRevivalCutoffUpgradesExistingSQLite(t *testing.T) {
 	ctx := context.Background()
 	path := filepath.Join(t.TempDir(), "legacy.db")

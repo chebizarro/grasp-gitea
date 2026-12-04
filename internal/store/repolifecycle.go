@@ -56,6 +56,7 @@ type LifecycleTarget struct {
 
 type LifecycleParking struct {
 	Coordinate, AnchorID, ArchivePath string
+	AnnouncementRollback              bool
 }
 
 // LifecycleEffects is a precomputed suppression plan. The writer must own the
@@ -70,6 +71,53 @@ type LifecycleEffects struct {
 	HoldingUntil int64
 }
 
+var ErrLifecyclePreemptionBudget = errors.New("lifecycle preemption budget exceeded")
+
+// Enforce both budgets inside the admission write transaction. The row charge
+// covers index keys; charge original signed bytes for each retained request.
+func checkLifecyclePreemptionBudget(ctx context.Context, tx *sql.Tx, a AdmissionRecord, author string, targets []LifecycleTarget) error {
+	// Retained no-op and address-only requests also consume journal space.
+	for _, limit := range []struct {
+		author      string
+		rows, bytes int64
+	}{{author, 4096, 16 << 20}, {"", 65536, 256 << 20}} {
+		var n, b int64
+		if err := tx.QueryRowContext(ctx, `SELECT count(*),COALESCE(sum(128+length(a.raw_event)),0) FROM repo_tombstones t JOIN repo_admission a ON a.event_id=t.request_id WHERE t.type='request-retain' AND (?='' OR t.author=?)`, limit.author, limit.author).Scan(&n, &b); err != nil {
+			return err
+		}
+		if n+1 > limit.rows || b+128+int64(len(a.Raw)) > limit.bytes {
+			return ErrLifecyclePreemptionBudget
+		}
+	}
+	var rows, bytes int64
+	for _, target := range targets {
+		if target.Type == "preemptive" {
+			rows++
+			bytes += int64(128 + len(author) + len(a.ID) + len(target.Value))
+		}
+	}
+	if rows == 0 {
+		return nil
+	}
+	bytes += int64(len(a.Raw))
+	for _, limit := range []struct {
+		author      string
+		rows, bytes int64
+	}{{author, 4096, 2 << 20}, {"", 65536, 64 << 20}} {
+		var n, b, raw int64
+		if err := tx.QueryRowContext(ctx, `SELECT count(*),COALESCE(sum(128+length(author)+length(target)+length(request_id)),0) FROM repo_tombstones WHERE type='preemptive' AND (?='' OR author=?)`, limit.author, limit.author).Scan(&n, &b); err != nil {
+			return err
+		}
+		if err := tx.QueryRowContext(ctx, `SELECT COALESCE(sum(length(a.raw_event)),0) FROM repo_admission a JOIN (SELECT DISTINCT request_id FROM repo_tombstones WHERE type='preemptive' AND (?='' OR author=?)) t ON a.event_id=t.request_id`, limit.author, limit.author).Scan(&raw); err != nil {
+			return err
+		}
+		if n+rows > limit.rows || b+raw+bytes > limit.bytes {
+			return ErrLifecyclePreemptionBudget
+		}
+	}
+	return nil
+}
+
 // WriteLifecycleIntent persists the signed request, gates, and visibility
 // suppression atomically. No backend I/O may occur in this transaction.
 func (s *SQLiteStore) WriteLifecycleIntent(ctx context.Context, a AdmissionRecord, author string, w LifecycleRequestWindows, targets []LifecycleTarget, effects LifecycleEffects) (err error) {
@@ -79,6 +127,9 @@ func (s *SQLiteStore) WriteLifecycleIntent(ctx context.Context, a AdmissionRecor
 		return err
 	}
 	defer tx.Rollback()
+	if err := checkLifecyclePreemptionBudget(ctx, tx, a, author, targets); err != nil {
+		return err
+	}
 	if _, err := tx.ExecContext(ctx, `INSERT INTO repo_admission (`+admissionFields+`) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 		a.ID, a.Coordinate, a.Kind, a.Created, a.Raw, "intent", a.Disposition, a.Generation, a.Received, a.Origin, a.Source, a.Parents, a.Replacement); err != nil {
 		return err
@@ -153,7 +204,7 @@ func applyLifecycleSuppression(ctx context.Context, tx *sql.Tx, request Admissio
 		if _, err := tx.ExecContext(ctx, `UPDATE repo_event_index SET visible=FALSE WHERE event_id=?`, id); err != nil {
 			return err
 		}
-		if _, err := tx.ExecContext(ctx, `UPDATE repo_admission SET phase='holding' WHERE event_id=? AND phase IN ('active','held')`, id); err != nil {
+		if _, err := tx.ExecContext(ctx, `UPDATE repo_admission SET phase='holding' WHERE event_id=? AND (phase IN ('active','held') OR (phase='intent' AND kind NOT IN (5,62)))`, id); err != nil {
 			return err
 		}
 		if _, err := tx.ExecContext(ctx, `INSERT INTO repo_holding(event_id,coordinate,reason,parked_at,expires_at)
@@ -179,6 +230,11 @@ func applyLifecycleSuppression(ctx context.Context, tx *sql.Tx, request Admissio
 			return err
 		} else if n != 1 {
 			return errors.New("lifecycle parking anchor missing or already held by another transition")
+		}
+		if park.AnnouncementRollback {
+			if _, err := tx.ExecContext(ctx, `UPDATE repo_holding SET reason=? WHERE event_id=? AND reason=?`, marker+":announcement-rollback", park.AnchorID, marker); err != nil {
+				return err
+			}
 		}
 		if _, err := tx.ExecContext(ctx, `INSERT INTO repo_feed(transition_id,coordinate,event_id,visible,recorded_at)
  SELECT ?||event_id,coordinate,event_id,FALSE,? FROM repo_event_index WHERE coordinate=? AND visible=TRUE
@@ -208,7 +264,7 @@ const lifecycleGateSQL = `SELECT gate.request_id
  ON life.type='request-retain' AND life.request_id=gate.request_id AND life.author=gate.author AND life.target=gate.request_id
  JOIN repo_admission a ON a.event_id=gate.request_id AND a.phase IN ('active','intent')
  WHERE gate.author=? AND gate.expires_at>? AND gate.request_id<>? AND
- ((gate.type='event' AND gate.target=? AND ? NOT IN (5,62))
+ ((gate.type IN ('event','preemptive') AND gate.target=? AND ? NOT IN (5,62))
   OR (gate.type='address' AND gate.target=? AND gate.cutoff>=?)
   OR (gate.type='author' AND gate.target=?))
  ORDER BY life.cutoff DESC,a.received_at,gate.request_id LIMIT 1`
@@ -284,7 +340,7 @@ func renewLifecycleWindow(ctx context.Context, tx *sql.Tx, requestID, author str
 	if err := writeLifecycleRequestWindows(ctx, tx, requestID, author, used); err != nil {
 		return err
 	}
-	_, err := tx.ExecContext(ctx, `UPDATE repo_tombstones SET expires_at=MAX(expires_at,?) WHERE author=? AND request_id=? AND type IN ('event','address','author')`, used.RetainUntil, author, requestID)
+	_, err := tx.ExecContext(ctx, `UPDATE repo_tombstones SET expires_at=MAX(expires_at,?) WHERE author=? AND request_id=? AND type IN ('event','preemptive','address','author')`, used.RetainUntil, author, requestID)
 	return err
 }
 

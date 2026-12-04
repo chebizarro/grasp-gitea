@@ -109,6 +109,13 @@ func (s *Service) restoreLifecycleRequestBytes(ctx context.Context, rawID string
 
 type lifecycleArchiveKey struct{ request, path string }
 
+func WithLifecyclePRRetirement(retire func(context.Context, store.LifecycleHeldRecord) error) Option {
+	return func(s *Service) { s.lifecyclePRRetire = retire }
+}
+func lifecycleNeedsPRRetirement(r store.LifecycleHeldRecord) bool {
+	return r.Coordinate != "" && (r.Kind == int(nostr.KindGitPullRequest) || r.Kind == int(nostr.KindGitPullRequestUpdate))
+}
+
 func (s *Service) clearLifecycleArchiveKeys(id string) {
 	s.lifecycleArchived.Range(func(key, value any) bool {
 		if key.(lifecycleArchiveKey).request == id {
@@ -118,6 +125,7 @@ func (s *Service) clearLifecycleArchiveKeys(id string) {
 	})
 }
 
+var errLifecyclePlanChanged = errors.New("lifecycle graph snapshot changed")
 var errLifecycleArchivePending = errors.New("repository lifecycle archive is pending")
 var errLifecycleGitPending = errors.New("repository lifecycle Git transition is pending")
 
@@ -137,7 +145,7 @@ func (s *Service) prepareLifecycleArchives(ctx context.Context) error {
 		if !lifecycleKind(nostr.Kind(a.Kind)) {
 			continue
 		}
-		if err := s.prepareLifecycleArchive(ctx, a.ID); err != nil && s.lifecycleArchiveError != nil {
+		if err := s.prepareLifecycleArchive(ctx, a.ID, true); err != nil && s.lifecycleArchiveError != nil {
 			s.lifecycleArchiveError(err)
 		}
 		if err := ctx.Err(); err != nil {
@@ -149,7 +157,7 @@ func (s *Service) prepareLifecycleArchives(ctx context.Context) error {
 
 // Slow filesystem work is serialized separately, never under the relay writer.
 // A restart rechecks physical artifacts by replaying the idempotent callback.
-func (s *Service) prepareLifecycleArchive(ctx context.Context, id string) error {
+func (s *Service) prepareLifecycleArchive(ctx context.Context, id string, maintenance bool) error {
 	s.lifecycleArchiveMu.Lock()
 	defer s.lifecycleArchiveMu.Unlock()
 	a, err := s.ledger.Admission(ctx, id)
@@ -161,6 +169,24 @@ func (s *Service) prepareLifecycleArchive(ctx context.Context, id string) error 
 		return err
 	}
 	for _, target := range held {
+		if lifecycleNeedsPRRetirement(target) {
+			key := lifecycleArchiveKey{id, "pr:" + target.ID}
+			if _, done := s.lifecycleArchived.Load(key); !done {
+				if !maintenance {
+					return errLifecycleArchivePending
+				}
+				if s.lifecyclePRRetire == nil {
+					return errLifecycleArchivePending
+				}
+				if err := s.lifecyclePRRetire(ctx, target); err != nil {
+					return err
+				}
+				if err := s.at("lifecycle-pr-ref"); err != nil {
+					return err
+				}
+				s.lifecycleArchived.Store(key, true)
+			}
+		}
 		if target.ArchivePath == "" {
 			continue
 		}
@@ -182,12 +208,15 @@ func (s *Service) prepareLifecycleArchive(ctx context.Context, id string) error 
 }
 
 func (s *Service) submitLifecycle(ctx context.Context, in Input) (bool, error) {
-	accepted, err := s.journalLifecycle(ctx, in)
+	accepted, err := s.journalLifecycle(ctx, in, true)
+	if errors.Is(err, errLifecyclePlanChanged) {
+		accepted, err = s.journalLifecycle(ctx, in, false)
+	}
 	if !errors.Is(err, errLifecycleArchivePending) {
 		return accepted, err
 	}
 	id := in.Event.ID.Hex()
-	if err := s.prepareLifecycleArchive(ctx, id); err != nil {
+	if err := s.prepareLifecycleArchive(ctx, id, false); err != nil {
 		return false, err
 	}
 	s.writer.Lock()
@@ -199,7 +228,7 @@ func (s *Service) submitLifecycle(ctx context.Context, in Input) (bool, error) {
 	return s.finishDurable(ctx, a)
 }
 
-func (s *Service) journalLifecycle(ctx context.Context, in Input) (accepted bool, err error) {
+func (s *Service) journalLifecycle(ctx context.Context, in Input, graph bool) (accepted bool, err error) {
 	var recovered []nostr.Event
 	defer func() { s.broadcastRecovered(recovered) }()
 	d, err := s.Evaluate(ctx, in)
@@ -263,7 +292,44 @@ func (s *Service) journalLifecycle(ctx context.Context, in Input) (accepted bool
 				if err != nil {
 					return false, err
 				}
-				if row.Phase == "active" && row.Coordinate != "" {
+				if (row.Phase == "active" || (row.Phase == "intent" && target.Kind == nostr.KindRepositoryAnnouncement)) && row.Coordinate != "" {
+					c, err := nostrauthz.ParseRepositoryCoordinate(row.Coordinate)
+					if err != nil {
+						return false, err
+					}
+					// Authority over one's signed event is not authority to park
+					// another owner's physical repository or advance its cutoff.
+					if c.OwnerPubkey != target.PubKey.Hex() {
+						effects.Hold = append(effects.Hold, target.ID.Hex())
+						continue
+					}
+					if row.Phase == "intent" {
+						incumbent, err := s.ledger.LifecycleActiveAnnouncement(ctx, row.Coordinate)
+						if err != nil && !errors.Is(err, sql.ErrNoRows) {
+							return false, err
+						}
+						if err == nil {
+							id, e := nostr.IDFromHex(incumbent.ID)
+							if e != nil {
+								return false, e
+							}
+							if !selected[id] {
+								effects.Hold = append(effects.Hold, target.ID.Hex())
+								continue
+							}
+						}
+					}
+					if idOnlyAnnouncementDeletion(req, ev, target) {
+						prior, _, err := s.announcementPredecessor(ctx, row.Coordinate, target, req, ev)
+						if err != nil {
+							return false, err
+						}
+						if prior.ID != "" {
+							effects.Park = append(effects.Park, store.LifecycleParking{Coordinate: row.Coordinate, AnchorID: row.ID, AnnouncementRollback: true})
+							effects.Hold = append(effects.Hold, target.ID.Hex())
+							continue
+						}
+					}
 					states, err := s.lifecycleStates(ctx, row.Coordinate)
 					if err != nil {
 						return false, err
@@ -285,10 +351,6 @@ func (s *Service) journalLifecycle(ctx context.Context, in Input) (accepted bool
 					if s.lifecycleArchive == nil {
 						return false, errors.New("repository lifecycle Git transition not available")
 					}
-					c, err := nostrauthz.ParseRepositoryCoordinate(row.Coordinate)
-					if err != nil {
-						return false, err
-					}
 					owner, err := nostr.PubKeyFromHex(c.OwnerPubkey)
 					if err != nil {
 						return false, err
@@ -307,9 +369,31 @@ func (s *Service) journalLifecycle(ctx context.Context, in Input) (accepted bool
 			}
 			effects.Hold = append(effects.Hold, target.ID.Hex())
 		}
-		if len(seeds) > 0 {
-			cascade, err := repolifecycle.AcceptancePaths(ctx, seeds, selected, s.lifecycleNeighbors)
+		if len(seeds) > 0 && graph {
+			head, err := s.ledger.AdmissionFeedHead(ctx)
 			if err != nil {
+				return false, err
+			}
+			budget := 16384
+			s.writer.Unlock()
+			cascade, graphErr := repolifecycle.AcceptancePaths(ctx, seeds, selected, func(ctx context.Context, ev nostr.Event) ([]nostr.Event, error) {
+				return s.lifecycleNeighbors(ctx, ev, &budget)
+			})
+			s.writer.Lock()
+			if err := ctx.Err(); err != nil {
+				return false, err
+			}
+			after, err := s.ledger.AdmissionFeedHead(ctx)
+			if err != nil {
+				return false, err
+			}
+			if graphErr != nil || after != head {
+				return false, errLifecyclePlanChanged
+			}
+			if _, err := s.evaluatePolicy(ctx, in); err != nil {
+				return false, err
+			}
+			if err := s.lifecycleGate(ctx, ev, false); err != nil {
 				return false, err
 			}
 			for _, id := range cascade.Orphaned {
@@ -328,7 +412,11 @@ func (s *Service) journalLifecycle(ctx context.Context, in Input) (accepted bool
 	var targets []store.LifecycleTarget
 	if req.Enforce {
 		for _, id := range req.IDs {
-			targets = append(targets, store.LifecycleTarget{Type: "event", Value: id.Hex()})
+			kind := "preemptive"
+			if slices.ContainsFunc(known, func(ev nostr.Event) bool { return ev.ID == id }) {
+				kind = "event"
+			}
+			targets = append(targets, store.LifecycleTarget{Type: kind, Value: id.Hex()})
 		}
 		for _, address := range req.Addresses {
 			targets = append(targets, store.LifecycleTarget{Type: "address", Value: address, Cutoff: int64(ev.CreatedAt)})
@@ -348,7 +436,9 @@ func (s *Service) journalLifecycle(ctx context.Context, in Input) (accepted bool
 	if err := s.at("before-intent"); err != nil {
 		return false, err
 	}
-	if err := s.ledger.WriteLifecycleIntent(ctx, a, ev.PubKey.Hex(), store.LifecycleRequestWindows{ServedUntil: serve, RetainUntil: retain, Used: used}, targets, effects); err != nil {
+	if err := s.announcementTransition(int(nostr.KindRepositoryAnnouncement), func() error {
+		return s.ledger.WriteLifecycleIntent(ctx, a, ev.PubKey.Hex(), store.LifecycleRequestWindows{ServedUntil: serve, RetainUntil: retain, Used: used}, targets, effects)
+	}); err != nil {
 		return false, err
 	}
 	s.signalFeed()
@@ -435,6 +525,11 @@ func (s *Service) finishLifecycle(ctx context.Context, a store.AdmissionRecord, 
 		return err
 	}
 	for _, target := range held {
+		if lifecycleNeedsPRRetirement(target) {
+			if _, ok := s.lifecycleArchived.Load(lifecycleArchiveKey{a.ID, "pr:" + target.ID}); !ok {
+				return errLifecycleArchivePending
+			}
+		}
 		if target.ArchivePath != "" {
 			if _, ok := s.lifecycleArchived.Load(lifecycleArchiveKey{a.ID, target.ArchivePath}); !ok {
 				return errLifecycleArchivePending
@@ -456,6 +551,11 @@ func (s *Service) finishLifecycle(ctx context.Context, a store.AdmissionRecord, 
 		}
 	}
 	for _, target := range held {
+		if strings.HasSuffix(target.Reason, ":announcement-rollback") {
+			if err := s.finishAnnouncementRollback(ctx, ev, target); err != nil {
+				return err
+			}
+		}
 		if target.ArchivePath != "" {
 			if err := s.rollbackLifecycle(ctx, a, target); err != nil {
 				return err

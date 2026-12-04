@@ -30,7 +30,7 @@ func (s *Service) lifecycleDirect(ctx context.Context, event nostr.Event, req re
 		if err != nil {
 			return err
 		}
-		if a.Phase == "active" || a.Phase == "held" {
+		if a.Phase == "active" || a.Phase == "held" || (a.Phase == "intent" && !lifecycleKind(ev.Kind)) {
 			known[ev.ID] = ev
 			active[ev.ID] = true
 		}
@@ -55,7 +55,7 @@ func (s *Service) lifecycleDirect(ctx context.Context, event nostr.Event, req re
 			return nil, nil, errors.New("lifecycle target ID disagrees with journal")
 		}
 		known[ev.ID] = ev
-		active[id] = a.Phase == "active" || a.Phase == "held"
+		active[id] = a.Phase == "active" || a.Phase == "held" || (a.Phase == "intent" && !lifecycleKind(ev.Kind))
 	}
 	if req.Local && (event.Kind == repolifecycle.KindVanish || len(req.Addresses) > 0) {
 		var filters []nostr.Filter
@@ -115,17 +115,12 @@ func addressFilter(address string) nostr.Filter {
 }
 
 func (s *Service) lifecycleRaw(f nostr.Filter, visit func(nostr.Event) error) error {
-	count, err := s.backend.CountEvents(f)
-	if err != nil {
-		return err
-	}
-	if count > maxLifecycleQuery {
-		return errors.New("lifecycle relay scope exceeds its bound")
-	}
-	if count == 0 {
-		return nil
-	}
-	for ev := range s.backend.QueryEvents(f, int(count)) {
+	hits := 0
+	for ev := range s.backend.QueryEvents(f, maxLifecycleQuery+1) {
+		hits++
+		if hits > maxLifecycleQuery {
+			return errors.New("lifecycle relay scope exceeds its bound")
+		}
 		if f.Matches(ev) {
 			if err := visit(ev); err != nil {
 				return err
@@ -135,8 +130,21 @@ func (s *Service) lifecycleRaw(f nostr.Filter, visit func(nostr.Event) error) er
 	return nil
 }
 
-func (s *Service) lifecycleNeighbors(ctx context.Context, ev nostr.Event) ([]nostr.Event, error) {
+func (s *Service) lifecycleNeighbors(ctx context.Context, ev nostr.Event, budget *int) ([]nostr.Event, error) {
 	var neighbors []nostr.Event
+	query := func(f nostr.Filter, collect func(nostr.Event) error) error {
+		if *budget == 0 {
+			return errors.New("lifecycle graph query budget exceeded")
+		}
+		*budget--
+		return s.lifecycleRaw(f, func(ev nostr.Event) error {
+			if *budget == 0 {
+				return errors.New("lifecycle graph probe budget exceeded")
+			}
+			*budget--
+			return collect(ev)
+		})
+	}
 	seen := make(map[nostr.ID]bool)
 	collect := func(next nostr.Event) error {
 		if lifecycleKind(next.Kind) {
@@ -195,7 +203,7 @@ func (s *Service) lifecycleNeighbors(ctx context.Context, ev nostr.Event) ([]nos
 		default:
 			continue
 		}
-		if err := s.lifecycleRaw(f, collect); err != nil {
+		if err := query(f, collect); err != nil {
 			return nil, err
 		}
 	}
@@ -211,7 +219,7 @@ func (s *Service) lifecycleNeighbors(ctx context.Context, ev nostr.Event) ([]nos
 		if key == "q" && address != "" {
 			values = append(values, address)
 		}
-		if err := s.lifecycleRaw(nostr.Filter{Tags: nostr.TagMap{key: values}}, collect); err != nil {
+		if err := query(nostr.Filter{Tags: nostr.TagMap{key: values}}, collect); err != nil {
 			return nil, err
 		}
 	}

@@ -62,6 +62,13 @@ func TestRecoverLifecycleQuiesceAfterVisibilityCommit(t *testing.T) {
 	if err := svc.RecoverLifecycleQuiesce(ctx); err != nil {
 		t.Fatal(err)
 	}
+	if _, err := os.Stat(filepath.Join(repo, "grasp-migrating")); err != nil {
+		t.Fatalf("disabled lifecycle removed fence: %v", err)
+	}
+	svc.cfg.GRASPLifecycleEnabled = true
+	if err := svc.RecoverLifecycleQuiesce(ctx); err != nil {
+		t.Fatal(err)
+	}
 	for _, name := range []string{"grasp-migrating", lifecycleQuiesceReceipt} {
 		if _, err := os.Stat(filepath.Join(repo, name)); !errors.Is(err, os.ErrNotExist) {
 			t.Fatalf("reopened repository retains %s: %v", name, err)

@@ -71,6 +71,7 @@ type Service struct {
 	lifecycle              *repolifecycle.Service
 	lifecycleHolding       time.Duration
 	lifecycleArchive       func(context.Context, store.LifecycleHeldRecord) error
+	lifecyclePRRetire      func(context.Context, store.LifecycleHeldRecord) error
 	lifecycleRollback      func(context.Context, string, nostr.Event, func() error) error
 	lifecycleRemoveArchive func(string) error
 	lifecycleArchiveMu     sync.Mutex
@@ -725,6 +726,21 @@ func (s *Service) recoverOne(ctx context.Context, a store.AdmissionRecord) (bool
 		if err := s.finishLifecycle(ctx, a, ev); err != nil {
 			return false, err
 		}
+	} else if gate := s.lifecycleGate(ctx, ev, false); gate != nil {
+		if !errors.Is(gate, ErrRejected) {
+			return false, gate
+		}
+		// A covered intent must never finalize or restore its predecessors.
+		if err := s.announcementTransition(a.Kind, func() error { return s.ledger.AbortAdmission(ctx, a.ID, nil) }); err != nil {
+			return false, err
+		}
+		s.signalFeed()
+		if s.hasRaw(ev.ID) {
+			if err := s.backend.DeleteEvent(ev.ID); err != nil {
+				return false, err
+			}
+		}
+		return false, gate
 	}
 	if !s.hasRaw(ev.ID) {
 		if permanent := checkStorageEncoding(ev); permanent != nil {

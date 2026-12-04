@@ -17,6 +17,48 @@ func (s *SQLiteStore) WriteAdmissionWithHistory(ctx context.Context, a Admission
 	return s.writeAdmission(ctx, a, nil, suppress, false, retainUntil.UnixMilli())
 }
 
+// RestoreLifecycleAnnouncement reopens a parked view after an ID-only
+// deletion without treating the repository's dependants as deleted.
+func (s *SQLiteStore) RestoreLifecycleAnnouncement(ctx context.Context, request string, prior AdmissionRecord, now int64) (err error) {
+	defer func() { err = retryableAdmissionStorage(err) }()
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	var visibility string
+	var owner sql.NullString
+	if err := tx.QueryRowContext(ctx, `SELECT visibility,active_announcement_id FROM repo_lifecycle WHERE coordinate=?`, prior.Coordinate).Scan(&visibility, &owner); err != nil {
+		return err
+	}
+	if visibility == "active" && owner.String == prior.ID {
+		return nil
+	}
+	if visibility != "parked" {
+		return errors.New("announcement rollback coordinate is not parked")
+	}
+	r, err := tx.ExecContext(ctx, `UPDATE repo_admission SET phase='active',disposition=? WHERE event_id=? AND coordinate=? AND kind=30617 AND phase='suppressed'`, prior.Disposition, prior.ID, prior.Coordinate)
+	if err != nil {
+		return err
+	}
+	if n, err := r.RowsAffected(); err != nil {
+		return err
+	} else if n != 1 {
+		return errors.New("announcement predecessor changed")
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE repo_event_index SET visible=TRUE WHERE event_id=?`, prior.ID); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE repo_lifecycle SET visibility='active',generation=generation+1,active_announcement_id=?,disposition=? WHERE coordinate=?`, prior.ID, prior.Disposition, prior.Coordinate); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `INSERT INTO repo_feed(transition_id,coordinate,event_id,visible,recorded_at)
+ SELECT ?||event_id,coordinate,event_id,TRUE,? FROM repo_event_index WHERE coordinate=? AND visible=TRUE`, "lifecycle-rollback:"+request+":", now, prior.Coordinate); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
 // RestoreLifecycleState publishes the already-installed state and reopens
 // its currently admitted owner view. It cannot restore a held direct target.
 func (s *SQLiteStore) RestoreLifecycleState(ctx context.Context, requestID, ownerID string, state AdmissionRecord, generation, now int64) (err error) {

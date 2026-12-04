@@ -9,8 +9,9 @@ import (
 // LifecycleHeldCandidates filters the durable Git hold ledger instead of
 // loading every pending repository into a request-scoped plan.
 func (s *SQLiteStore) LifecycleHeldCandidates(ctx context.Context, author string, limit int) ([]AdmissionRecord, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT `+admissionFields+` FROM repo_admission a WHERE a.phase='held'
- AND EXISTS (SELECT 1 FROM purgatory_events p WHERE p.event_id=a.event_id AND p.pubkey=?) ORDER BY a.event_id LIMIT ?`, author, limit)
+	rows, err := s.db.QueryContext(ctx, `SELECT `+admissionFields+` FROM repo_admission a WHERE (a.phase='held'
+	AND EXISTS (SELECT 1 FROM purgatory_events p WHERE p.event_id=a.event_id AND p.pubkey=?))
+	OR (a.phase='intent' AND a.kind NOT IN (5,62) AND json_extract(CAST(a.raw_event AS TEXT),'$.pubkey')=?) ORDER BY a.event_id LIMIT ?`, author, author, limit)
 	if err != nil {
 		return nil, err
 	}
@@ -73,8 +74,8 @@ func (s *SQLiteStore) LifecycleParkedCoordinates(ctx context.Context, identifier
 func (s *SQLiteStore) LifecycleRevivalCutoff(ctx context.Context, coordinate string) (sql.NullInt64, error) {
 	var cutoff sql.NullInt64
 	err := s.db.QueryRowContext(ctx, `SELECT revival_cutoff FROM repo_lifecycle l WHERE coordinate=? AND visibility='parked'
- AND NOT EXISTS (SELECT 1 FROM repo_holding h JOIN repo_admission a ON h.reason='lifecycle:'||a.event_id
- WHERE h.coordinate=l.coordinate AND h.archive_path IS NOT NULL AND a.phase='intent')`, coordinate).Scan(&cutoff)
+ AND NOT EXISTS (SELECT 1 FROM repo_holding h JOIN repo_admission a ON h.reason IN ('lifecycle:'||a.event_id,'lifecycle:'||a.event_id||':announcement-rollback')
+ WHERE h.coordinate=l.coordinate AND a.phase='intent')`, coordinate).Scan(&cutoff)
 	if errors.Is(err, sql.ErrNoRows) {
 		err = nil
 	}
@@ -96,8 +97,8 @@ func (s *SQLiteStore) LifecycleRevivalAnnouncement(ctx context.Context, coordina
 // LifecycleHeldForRequest supplies the exact journaled cleanup set, even
 // when the original LMDB events no longer exist after a partial recovery.
 func (s *SQLiteStore) LifecycleHeldForRequest(ctx context.Context, requestID string) ([]LifecycleHeldRecord, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT h.event_id,h.coordinate,COALESCE(h.archive_path,''),a.phase
- FROM repo_holding h JOIN repo_admission a ON a.event_id=h.event_id WHERE h.reason=? ORDER BY h.coordinate,h.event_id`, "lifecycle:"+requestID)
+	rows, err := s.db.QueryContext(ctx, `SELECT h.event_id,h.coordinate,COALESCE(h.archive_path,''),a.phase,a.kind,a.raw_event,h.reason
+ FROM repo_holding h JOIN repo_admission a ON a.event_id=h.event_id WHERE h.reason IN (?,?) ORDER BY h.coordinate,h.event_id`, "lifecycle:"+requestID, "lifecycle:"+requestID+":announcement-rollback")
 	if err != nil {
 		return nil, err
 	}
@@ -105,7 +106,7 @@ func (s *SQLiteStore) LifecycleHeldForRequest(ctx context.Context, requestID str
 	var held []LifecycleHeldRecord
 	for rows.Next() {
 		var r LifecycleHeldRecord
-		if err := rows.Scan(&r.ID, &r.Coordinate, &r.ArchivePath, &r.Phase); err != nil {
+		if err := rows.Scan(&r.ID, &r.Coordinate, &r.ArchivePath, &r.Phase, &r.Kind, &r.Raw, &r.Reason); err != nil {
 			return nil, err
 		}
 		held = append(held, r)
@@ -183,10 +184,10 @@ func (s *SQLiteStore) ForgetLifecycleRequest(ctx context.Context, id string) (er
 }
 
 func (s *SQLiteStore) ExpiredLifecycleHolding(ctx context.Context, now int64, limit int) ([]LifecycleHeldRecord, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT h.event_id,h.coordinate,COALESCE(h.archive_path,''),a.phase
+	rows, err := s.db.QueryContext(ctx, `SELECT h.event_id,h.coordinate,COALESCE(h.archive_path,''),a.phase,a.kind,a.raw_event,h.reason
  FROM repo_holding h JOIN repo_admission a ON a.event_id=h.event_id
  WHERE h.expires_at<=? AND h.reason LIKE 'lifecycle:%'
- AND NOT EXISTS (SELECT 1 FROM repo_admission r WHERE 'lifecycle:'||r.event_id=h.reason AND r.phase='intent') ORDER BY h.expires_at,h.event_id LIMIT ?`, now, limit)
+ AND NOT EXISTS (SELECT 1 FROM repo_admission r WHERE h.reason IN ('lifecycle:'||r.event_id,'lifecycle:'||r.event_id||':announcement-rollback') AND r.phase='intent') ORDER BY h.expires_at,h.event_id LIMIT ?`, now, limit)
 	if err != nil {
 		return nil, err
 	}
@@ -194,7 +195,7 @@ func (s *SQLiteStore) ExpiredLifecycleHolding(ctx context.Context, now int64, li
 	var held []LifecycleHeldRecord
 	for rows.Next() {
 		var r LifecycleHeldRecord
-		if err := rows.Scan(&r.ID, &r.Coordinate, &r.ArchivePath, &r.Phase); err != nil {
+		if err := rows.Scan(&r.ID, &r.Coordinate, &r.ArchivePath, &r.Phase, &r.Kind, &r.Raw, &r.Reason); err != nil {
 			return nil, err
 		}
 		held = append(held, r)
@@ -232,4 +233,8 @@ func (s *SQLiteStore) ForgetLifecycleHolding(ctx context.Context, h LifecycleHel
 	return tx.Commit()
 }
 
-type LifecycleHeldRecord struct{ ID, Coordinate, ArchivePath, Phase string }
+type LifecycleHeldRecord struct {
+	ID, Coordinate, ArchivePath, Phase, Reason string
+	Kind                                       int
+	Raw                                        []byte
+}

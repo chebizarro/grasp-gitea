@@ -67,6 +67,10 @@ func (s *Server) allowPhysicalRepository(w http.ResponseWriter, r *http.Request)
 		return true
 	}
 	parts := strings.Split(strings.TrimPrefix(path.Clean(r.URL.Path), "/"), "/")
+	if s.guardIndirectRepo && unboundRepositoryContent(parts) {
+		http.NotFound(w, r)
+		return false
+	}
 	var owner, repo string
 	var id int64
 	teamMatched := false
@@ -84,6 +88,10 @@ func (s *Server) allowPhysicalRepository(w http.ResponseWriter, r *http.Request)
 		owner, repo = parts[3], parts[4]
 	} else if len(parts) >= 4 && parts[0] == "api" && parts[1] == "v1" && parts[2] == "repositories" {
 		id, _ = strconv.ParseInt(parts[3], 10, 64)
+		if s.guardIndirectRepo && id <= 0 {
+			http.NotFound(w, r)
+			return false
+		}
 	} else if len(parts) >= 2 {
 		owner, repo = parts[0], parts[1]
 	}

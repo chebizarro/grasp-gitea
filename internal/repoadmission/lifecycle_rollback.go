@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"iter"
+	"slices"
 	"time"
 
 	"fiatjaf.com/nostr"
@@ -21,6 +22,113 @@ const lifecycleRevivalOrigin = "lifecycle-revival"
 const lifecycleRelistOrigin = "lifecycle-relist"
 
 type rollbackAuthorityKey struct{}
+
+func idOnlyAnnouncementDeletion(req repolifecycle.Request, request, target nostr.Event) bool {
+	return request.Kind == repolifecycle.KindDeletion && target.Kind == nostr.KindRepositoryAnnouncement && slices.Contains(req.IDs, target.ID) && !(target.CreatedAt <= request.CreatedAt && slices.Contains(req.Addresses, repolifecycle.WireAddress(target)))
+}
+
+func (s *Service) announcementPredecessor(ctx context.Context, c string, target nostr.Event, req repolifecycle.Request, request nostr.Event) (store.AdmissionRecord, nostr.Event, error) {
+	var none store.AdmissionRecord
+	rows, err := s.ledger.LifecycleHistory(ctx, c, int(nostr.KindRepositoryAnnouncement), s.now(), 128)
+	if err != nil {
+		return none, nostr.Event{}, err
+	}
+	states, err := s.ledger.HydrationRecords(ctx, c)
+	if err != nil {
+		return none, nostr.Event{}, err
+	}
+	for _, row := range rows {
+		var prior nostr.Event
+		if err := json.Unmarshal(row.Raw, &prior); err != nil {
+			return none, nostr.Event{}, err
+		}
+		if prior.ID.Hex() != row.ID || prior.PubKey != target.PubKey || !nostr.IsOlder(prior, target) || nostrverify.ValidateEventIDAndSignature(&prior) != nil || expired(prior, s.now()) {
+			continue
+		}
+		if slices.Contains(req.IDs, prior.ID) || (prior.CreatedAt <= request.CreatedAt && slices.Contains(req.Addresses, repolifecycle.WireAddress(prior))) {
+			continue
+		}
+		if err := s.lifecycleGate(ctx, prior, false); errors.Is(err, ErrRejected) {
+			continue
+		} else if err != nil {
+			return none, nostr.Event{}, err
+		}
+		proof := context.WithValue(ctx, rollbackAuthorityKey{}, prior)
+		d, err := s.policy(proof, Input{Event: prior, Origin: Promotion})
+		if errors.Is(err, ErrRejected) {
+			continue
+		}
+		if err != nil {
+			return none, nostr.Event{}, err
+		}
+		if key(d.Coordinate) != c || d.Disposition == "delisted" || len(d.ArchiveSources) != 0 {
+			continue
+		}
+		authorized := true
+		for _, state := range states {
+			if state.Kind != int(nostr.KindRepositoryState) || state.Phase != "active" {
+				continue
+			}
+			var ev nostr.Event
+			if err := json.Unmarshal(state.Raw, &ev); err != nil {
+				return none, nostr.Event{}, err
+			}
+			decision, err := s.policy(proof, Input{Event: ev, Origin: Promotion})
+			if errors.Is(err, ErrRejected) || (!nostrverifyEventOK(ev)) {
+				authorized = false
+				break
+			}
+			if err != nil {
+				return none, nostr.Event{}, err
+			}
+			if key(decision.Coordinate) != c {
+				authorized = false
+				break
+			}
+		}
+		if authorized {
+			row.Disposition = d.Disposition
+			return row, prior, nil
+		}
+	}
+	return none, nostr.Event{}, nil
+}
+
+func nostrverifyEventOK(ev nostr.Event) bool {
+	return nostrverify.ValidateEventIDAndSignature(&ev) == nil
+}
+
+func (s *Service) finishAnnouncementRollback(ctx context.Context, request nostr.Event, target store.LifecycleHeldRecord) error {
+	var removed nostr.Event
+	if err := json.Unmarshal(target.Raw, &removed); err != nil {
+		return err
+	}
+	req, err := s.lifecycle.Parse(request)
+	if err != nil {
+		return err
+	}
+	row, prior, err := s.announcementPredecessor(ctx, target.Coordinate, removed, req, request)
+	if err != nil {
+		return err
+	}
+	if row.ID == "" {
+		return fmt.Errorf("%w: viable announcement predecessor changed", errLifecycleGitPending)
+	}
+	if !s.hasRaw(prior.ID) {
+		if _, err := s.backend.ReplaceEvent(prior); err != nil && !errors.Is(err, eventstore.ErrDupEvent) {
+			return err
+		}
+	}
+	if !s.hasRaw(prior.ID) {
+		return errors.New("announcement predecessor not installed")
+	}
+	if err := s.at("lifecycle-announcement-lmdb"); err != nil {
+		return err
+	}
+	return s.announcementTransition(int(prior.Kind), func() error {
+		return s.ledger.RestoreLifecycleAnnouncement(ctx, request.ID.Hex(), row, s.now().UnixMilli())
+	})
+}
 
 func (s *Service) installRetainedState(ctx context.Context, requestID, ownerID string, row store.AdmissionRecord, ev nostr.Event) error {
 	// Revival must not evict a different placement's visible wire revision.
@@ -97,7 +205,9 @@ func (s *Service) installRetainedState(ctx context.Context, requestID, ownerID s
 		if err := s.at("lifecycle-rollback-lmdb"); err != nil {
 			return err
 		}
-		if err := s.ledger.RestoreLifecycleState(ctx, requestID, ownerID, row, gen, s.now().UnixMilli()); err != nil {
+		if err := s.announcementTransition(int(nostr.KindRepositoryAnnouncement), func() error {
+			return s.ledger.RestoreLifecycleState(ctx, requestID, ownerID, row, gen, s.now().UnixMilli())
+		}); err != nil {
 			return err
 		}
 		s.signalFeed()
@@ -407,7 +517,8 @@ func (s *Service) promoteLifecycleState(ctx context.Context, a store.AdmissionRe
 // authority during rollback, without making its content client-visible.
 func (s *Service) PolicyQuery(ctx context.Context, f nostr.Filter, limit int) iter.Seq[nostr.Event] {
 	return func(yield func(nostr.Event) bool) {
-		if owner, ok := ctx.Value(rollbackAuthorityKey{}).(nostr.Event); ok && f.Matches(owner) {
+		owner, ok := ctx.Value(rollbackAuthorityKey{}).(nostr.Event)
+		if ok && f.Matches(owner) {
 			if !yield(owner) {
 				return
 			}
@@ -418,7 +529,12 @@ func (s *Service) PolicyQuery(ctx context.Context, f nostr.Filter, limit int) it
 				limit--
 			}
 		}
-		s.Query(ctx, f, limit)(yield)
+		s.Query(ctx, f, limit)(func(ev nostr.Event) bool {
+			if ok && ev.Kind == owner.Kind && ev.PubKey == owner.PubKey && ev.Tags.GetD() == owner.Tags.GetD() {
+				return true
+			}
+			return yield(ev)
+		})
 	}
 }
 
