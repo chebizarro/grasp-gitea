@@ -1,0 +1,442 @@
+package repoadmission
+
+import (
+	"context"
+	"database/sql"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"fiatjaf.com/nostr"
+	"fiatjaf.com/nostr/nip40"
+	"github.com/sharegap/grasp-gitea/internal/nostrauthz"
+	"github.com/sharegap/grasp-gitea/internal/nostrverify"
+	"github.com/sharegap/grasp-gitea/internal/purgatory"
+	"github.com/sharegap/grasp-gitea/internal/store"
+)
+
+type HeldStateScope struct {
+	Announcement nostr.Event
+	FinalExpiry  time.Time
+}
+
+// HeldStateScopes is a private planner input, never a visibility or feed
+// API. Revalidate non-Git policy before held bytes can influence a relay dial.
+func (s *Service) HeldStateScopes(ctx context.Context) ([]HeldStateScope, error) {
+	if !s.hydration {
+		return nil, nil
+	}
+	now := s.now()
+	holds, err := s.ledger.HeldAnnouncements(ctx, now)
+	if err != nil {
+		return nil, err
+	}
+	var out []HeldStateScope
+	for _, hold := range holds {
+		ev, err := s.checkHeldAnnouncement(ctx, hold)
+		if errors.Is(err, ErrRejected) {
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		final := hold.Expires
+		if !hold.SoftExpired {
+			final = final.Add(24 * time.Hour)
+		}
+		if at := nip40.GetExpiration(ev.Tags); at != -1 {
+			if expiry := time.Unix(int64(at), 0); expiry.Before(final) {
+				final = expiry
+			}
+		}
+		out = append(out, HeldStateScope{ev, final})
+	}
+	return out, nil
+}
+
+// CurrentHeldAnnouncement requires the row to be the current eligible
+// revision, including while its scratch object database is soft-expired.
+func (s *Service) CurrentHeldAnnouncement(ctx context.Context, id string) (store.HeldAnnouncement, nostr.Event, error) {
+	holds, err := s.ledger.HeldAnnouncementCandidates(ctx, s.now(), id, "")
+	if err != nil {
+		return store.HeldAnnouncement{}, nostr.Event{}, err
+	}
+	for _, h := range holds {
+		if h.ID == id {
+			ev, err := s.checkHeldAnnouncement(ctx, h)
+			return h, ev, err
+		}
+	}
+	return store.HeldAnnouncement{}, nostr.Event{}, rejected("announcement hold is no longer current")
+}
+
+func (s *Service) checkHeldAnnouncement(ctx context.Context, h store.HeldAnnouncement) (nostr.Event, error) {
+	var ev nostr.Event
+	if err := json.Unmarshal(h.Raw, &ev); err != nil || ev.ID.Hex() != h.ID {
+		return ev, rejected("invalid held announcement encoding")
+	}
+	if err := nostrverify.ValidateEventIDAndSignature(&ev); err != nil || expired(ev, s.now()) {
+		return ev, rejected("invalid or expired held announcement")
+	}
+	if err := validateHydrationAnnouncement(ev); err != nil {
+		return ev, err
+	}
+	denied, err := s.ledger.AnnouncementTombstoned(ctx, h.AdmissionRecord, ev.PubKey.Hex(), s.now())
+	if err != nil {
+		return ev, err
+	}
+	if denied {
+		return ev, rejected("held announcement tombstoned")
+	}
+	d, err := s.policy(ctx, Input{Event: ev, Origin: Origin(h.Origin), SourceRelay: h.Source, ReceivedAt: time.UnixMilli(h.Received)})
+	if err != nil {
+		return ev, err
+	}
+	if key(d.Coordinate) != h.Coordinate || d.Disposition == "" {
+		return ev, rejected("held announcement no longer eligible")
+	}
+	return ev, nil
+}
+
+func validHydrationOID(oid string) bool {
+	if (len(oid) != 40 && len(oid) != 64) || strings.Trim(oid, "0") == "" || strings.ToLower(oid) != oid {
+		return false
+	}
+	var bytes [32]byte
+	_, err := hex.Decode(bytes[:], []byte(oid))
+	return err == nil
+}
+
+func validateHydrationAnnouncement(ev nostr.Event) error {
+	dCount := 0
+	for _, tag := range ev.Tags {
+		if len(tag) == 0 {
+			continue
+		}
+		if tag[0] == "d" {
+			dCount++
+		}
+		if tag[0] == "maintainers" {
+			for _, raw := range tag[1:] {
+				if _, err := nostr.PubKeyFromHex(raw); err != nil {
+					return rejected("invalid announcement maintainer")
+				}
+			}
+		}
+	}
+	if dCount != 1 {
+		return rejected("announcement requires exactly one d tag")
+	}
+	if ev.Kind != nostr.KindRepositoryAnnouncement || strings.TrimSpace(ev.Tags.GetD()) != ev.Tags.GetD() || ev.Tags.GetD() == "" || strings.ContainsAny(ev.Tags.GetD(), "/\\\\\x00") || ev.Tags.GetD() == "." || ev.Tags.GetD() == ".." {
+		return rejected("invalid held repository announcement")
+	}
+	return nil
+}
+
+// PendingGitOffer is used only by the receive-only initial push endpoint.
+// It does not relax normal read visibility and never trusts a stored path.
+func (s *Service) PendingGitOffer(ctx context.Context, coordinate nostrauthz.RepositoryCoordinate) (nostr.Event, nostr.Event, bool, error) {
+	pending, err := s.ledger.PendingHydration(ctx, coordinate.String())
+	if err != nil || !pending {
+		return nostr.Event{}, nostr.Event{}, false, err
+	}
+	rows, err := s.ledger.HydrationRecords(ctx, coordinate.String())
+	if err != nil {
+		return nostr.Event{}, nostr.Event{}, false, err
+	}
+	for _, row := range rows {
+		if row.Kind != int(nostr.KindRepositoryState) || row.Phase != "held" {
+			continue
+		}
+		d, err := s.CurrentGitDemand(ctx, row)
+		if errors.Is(err, ErrRejected) {
+			continue
+		}
+		if err != nil {
+			return nostr.Event{}, nostr.Event{}, false, err
+		}
+		if d.PendingAnnouncement == "" || d.Coordinate != coordinate {
+			continue
+		}
+		held, ann, err := s.CurrentHeldAnnouncement(ctx, d.PendingAnnouncement)
+		if errors.Is(err, ErrRejected) {
+			continue
+		}
+		if err != nil {
+			return nostr.Event{}, nostr.Event{}, false, err
+		}
+		if !held.SoftExpired && held.Expires.After(s.now()) {
+			return ann, d.Event, true, nil
+		}
+	}
+	return nostr.Event{}, nostr.Event{}, false, nil
+}
+
+const HydrationContentRef = "refs/grasp-hydration/content"
+
+func (s *Service) announcementGitReady(ctx context.Context, d Decision) bool {
+	if d.RepoPath == "" {
+		return false
+	}
+	if out, err := exec.CommandContext(ctx, "git", "--git-dir", d.RepoPath, "for-each-ref", "--count=1", "--format=%(objectname)", "refs/heads/", "refs/tags/", "refs/nostr/").Output(); err == nil && s.objectType(ctx, d.RepoPath, strings.TrimSpace(string(out))) != "" {
+		return true
+	}
+	stage := s.HydrationStage(d.input.Event.ID)
+	out, err := exec.CommandContext(ctx, "git", "--git-dir", stage, "rev-parse", "--verify", HydrationContentRef).Output()
+	return err == nil && s.objectType(ctx, d.RepoPath, strings.TrimSpace(string(out))) != ""
+}
+
+func (s *Service) HydrationStage(id nostr.ID) string {
+	return filepath.Join(s.staging, id.Hex()+".git")
+}
+
+func (s *Service) pendingState(ctx context.Context, ev nostr.Event) (Decision, error) {
+	holds, err := s.ledger.HeldAnnouncementCandidates(ctx, s.now(), "", ev.Tags.GetD())
+	if err != nil {
+		return Decision{}, err
+	}
+	var candidate Decision
+	for _, h := range holds {
+		c, err := nostrauthz.ParseRepositoryCoordinate(h.Coordinate)
+		if err != nil || c.RepoID != ev.Tags.GetD() {
+			continue
+		}
+		ann, err := s.checkHeldAnnouncement(ctx, h)
+		if errors.Is(err, ErrRejected) {
+			continue
+		}
+		if err != nil {
+			return Decision{}, err
+		}
+		allowed := ann.PubKey == ev.PubKey
+		for _, tag := range ann.Tags {
+			if len(tag) > 1 && tag[0] == "maintainers" {
+				for _, author := range tag[1:] {
+					if author == ev.PubKey.Hex() {
+						allowed = true
+					}
+				}
+			}
+		}
+		if !allowed {
+			continue
+		}
+		if candidate.pendingAnnouncement != "" {
+			return Decision{}, rejected("ambiguous pending repository state")
+		}
+		candidate = Decision{Coordinate: c, RepoPath: s.HydrationStage(ann.ID), pendingAnnouncement: h.ID}
+	}
+	return candidate, nil
+}
+
+func (s *Service) checkHoldDeadline(ctx context.Context, a store.AdmissionRecord, stillHeld bool) error {
+	if stillHeld {
+		return nil
+	}
+	if a.Kind != int(nostr.KindRepositoryAnnouncement) {
+		if !time.UnixMilli(a.Received).Add(purgatory.DefaultTTL).After(s.now()) {
+			return rejected("Git hold expired")
+		}
+		return nil
+	}
+	held, err := s.ledger.HeldAnnouncementByID(ctx, a)
+	if err != nil {
+		return err
+	}
+	if held.SoftExpired || !held.Expires.After(s.now()) {
+		return rejected("announcement hold needs eligible state revival")
+	}
+	return nil
+}
+
+func HydrationDue(origin Origin, receivedAt time.Time) time.Time {
+	if origin == Sync {
+		return receivedAt.Add(500 * time.Millisecond)
+	}
+	return receivedAt.Add(3 * time.Minute)
+}
+
+type GitDemand struct {
+	Event               nostr.Event
+	Coordinate          nostrauthz.RepositoryCoordinate
+	RepoPath            string
+	Generation          int64
+	Held                bool
+	Origin              Origin
+	ReceivedAt          time.Time
+	SourceRelay         string
+	PendingAnnouncement string
+}
+
+// CurrentGitDemand authorizes acquisition using only authenticated journal
+// entries, rechecking the signature, policy and current coordinate. This is
+// not a publication decision or permission to install at the returned path.
+func (s *Service) CurrentGitDemand(ctx context.Context, a store.AdmissionRecord) (GitDemand, error) {
+	var ev nostr.Event
+	if err := json.Unmarshal(a.Raw, &ev); err != nil {
+		return GitDemand{}, err
+	}
+	if ev.ID.Hex() != a.ID {
+		return GitDemand{}, errors.New("hydration record ID mismatch")
+	}
+	held := a.Phase == "held"
+	received := time.UnixMilli(a.Received)
+	if a.Phase != "active" && !held {
+		return GitDemand{}, rejected("not current hydration demand")
+	}
+	if !held {
+		if _, ok, err := s.Visible(ctx, ev); err != nil {
+			return GitDemand{}, err
+		} else if !ok {
+			return GitDemand{}, rejected("hydration event no longer visible")
+		}
+	}
+	if held && ev.Kind != nostr.KindRepositoryAnnouncement && !received.Add(purgatory.DefaultTTL).After(s.now()) {
+		return GitDemand{}, rejected("hydration hold expired")
+	}
+	if held && ev.Kind == nostr.KindRepositoryAnnouncement {
+		if _, _, err := s.CurrentHeldAnnouncement(ctx, a.ID); err != nil {
+			return GitDemand{}, err
+		}
+	}
+	origin := Origin(a.Origin)
+	d, err := s.evaluatePolicy(ctx, Input{Event: ev, Origin: origin, SourceRelay: a.Source, ReceivedAt: received})
+	if err != nil {
+		return GitDemand{}, err
+	}
+	if key(d.Coordinate) != a.Coordinate {
+		return GitDemand{}, rejected("hydration coordinate changed")
+	}
+	return GitDemand{Event: ev, Coordinate: d.Coordinate, RepoPath: d.RepoPath, Generation: d.PlacementGeneration, Held: held, Origin: origin, ReceivedAt: received, SourceRelay: a.Source, PendingAnnouncement: d.pendingAnnouncement}, nil
+}
+
+// WithGitDestination is the local installation gate, not the fetch gate.
+// Downloading must finish in isolated scratch storage before entering it.
+func (s *Service) WithGitDestination(ctx context.Context, expect GitDemand, install func(string) error) error {
+	check := func() error {
+		if fence := s.wireFence(expect.Event); fence != nil {
+			fence.Lock()
+			defer fence.Unlock()
+		}
+		a, err := s.ledger.Admission(ctx, expect.Event.ID.Hex())
+		if err != nil {
+			return err
+		}
+		current, err := s.CurrentGitDemand(ctx, a)
+		if err != nil {
+			return err
+		}
+		if current.Coordinate != expect.Coordinate || current.Generation != expect.Generation || current.RepoPath != expect.RepoPath || current.RepoPath == "" {
+			return errors.New("hydration destination moved")
+		}
+		return install(current.RepoPath)
+	}
+	if s.placement != nil {
+		return s.placement(expect.Coordinate, check)
+	}
+	return check()
+}
+
+// PromoteGitDemand retries the original signed input after local object
+// arrival. Submit rechecks current authority and takes the placement fence.
+func (s *Service) PromoteGitDemand(ctx context.Context, id string) error {
+	a, err := s.ledger.Admission(ctx, id)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	if err != nil || a.Phase != "held" {
+		return err
+	}
+	d, err := s.CurrentGitDemand(ctx, a)
+	if err != nil {
+		return err
+	}
+	accepted, err := s.Submit(ctx, Input{Event: d.Event, Origin: d.Origin, SourceRelay: d.SourceRelay, ReceivedAt: d.ReceivedAt})
+	if accepted && s.broadcast != nil {
+		s.broadcast(d.Event)
+	}
+	return err
+}
+
+// WithCurrentReflection fences the local materialization only, not the
+// Gitea API call that follows it. Reject a stale physical mapping.
+func (s *Service) WithCurrentReflection(ctx context.Context, ev nostr.Event, m store.Mapping, apply func() error) (bool, error) {
+	coord := nostrauthz.RepositoryCoordinate{OwnerPubkey: m.Pubkey, RepoID: m.RepoID}
+	var applied bool
+	check := func() error {
+		c, visible, err := s.Visible(ctx, ev)
+		if err != nil || !visible {
+			return err
+		}
+		if c != coord.String() {
+			return errors.New("reflection coordinate changed")
+		}
+		current, err := s.ledger.GetProvisionedMappingByRepoAddr(ctx, m.Pubkey, m.RepoID)
+		if err != nil {
+			return err
+		}
+		if current.Migrating || current.GiteaRepoID != m.GiteaRepoID || current.Owner != m.Owner || current.RepoName != m.RepoName {
+			return errors.New("reflection placement changed")
+		}
+		if err := apply(); err != nil {
+			return err
+		}
+		applied = true
+		return nil
+	}
+	var err error
+	if s.placement != nil {
+		err = s.placement(coord, check)
+	} else {
+		err = check()
+	}
+	return applied, err
+}
+
+func (s *Service) ReflectedHeads(ctx context.Context, c nostrauthz.RepositoryCoordinate) (map[string]bool, error) {
+	m, err := s.ledger.GetProvisionedMappingByRepoAddr(ctx, c.OwnerPubkey, c.RepoID)
+	if err != nil {
+		return nil, err
+	}
+	return s.ledger.ReflectedHeads(ctx, m.GiteaRepoID)
+}
+
+// WithCurrentPR guarantees the event, coordinate and commit remain admitted
+// while a local refs/nostr update is made. No remote operation belongs here.
+func (s *Service) WithCurrentPR(ctx context.Context, item FeedItem, apply func(string, string) error) error {
+	if !item.Visible || (item.Event.Kind != nostr.KindGitPullRequest && item.Event.Kind != nostr.KindGitPullRequestUpdate) {
+		return nil
+	}
+	check := func() error {
+		a, err := s.ledger.Admission(ctx, item.Event.ID.Hex())
+		if err != nil {
+			return err
+		}
+		d, err := s.CurrentGitDemand(ctx, a)
+		if errors.Is(err, ErrRejected) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if d.Coordinate != item.Coordinate || d.Held || d.RepoPath == "" {
+			return nil
+		}
+		oids := purgatory.RequiredSHAs(&item.Event)
+		if len(oids) != 1 {
+			return nil
+		}
+		if s.objectType(ctx, d.RepoPath, oids[0]) != "commit" {
+			return errors.New("admitted PR commit not available")
+		}
+		return apply(d.RepoPath, oids[0])
+	}
+	if s.placement != nil {
+		return s.placement(item.Coordinate, check)
+	}
+	return check()
+}

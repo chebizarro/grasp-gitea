@@ -25,6 +25,7 @@ import (
 	"github.com/sharegap/grasp-gitea/internal/echofp"
 	"github.com/sharegap/grasp-gitea/internal/gitea"
 	"github.com/sharegap/grasp-gitea/internal/nostrauthz"
+	"github.com/sharegap/grasp-gitea/internal/nostrstate"
 	"github.com/sharegap/grasp-gitea/internal/nostrverify"
 	"github.com/sharegap/grasp-gitea/internal/refsnostr"
 	"github.com/sharegap/grasp-gitea/internal/relay"
@@ -65,6 +66,7 @@ type PatchRejectionPublisher interface {
 
 // Reflector reflects verified Nostr collaboration events into Gitea.
 type Reflector struct {
+	parityGitGate           func(context.Context, nostr.Event, store.Mapping, func() error) (bool, error)
 	store                   Store
 	gitea                   GiteaClient
 	repositoriesDir         string
@@ -85,6 +87,10 @@ func New(st Store, g GiteaClient, repositoriesDir string, logger *slog.Logger) *
 		logger:              logger,
 		validateGitCloneURL: safefetch.ValidateGitCloneURL,
 	}
+}
+
+func (r *Reflector) SetParityGitGate(gate func(context.Context, nostr.Event, store.Mapping, func() error) (bool, error)) {
+	r.parityGitGate = gate
 }
 
 func (r *Reflector) SetStatusSyncEnabled(enabled bool) {
@@ -523,6 +529,31 @@ func (r *Reflector) reflectPatch(ctx context.Context, mapping store.Mapping, ev 
 	}
 
 	repoPath := filepath.Join(r.repositoriesDir, mapping.Owner, mapping.RepoName+".git")
+	if r.parityGitGate != nil {
+		branch := nostrstate.ReflectedBranchPrefix + ev.ID.Hex()
+		var base string
+		applied, err := r.parityGitGate(ctx, *ev, mapping, func() error {
+			var err error
+			base, err = resolveBaseBranch(ctx, repoPath)
+			if err != nil {
+				return err
+			}
+			if validSHA.MatchString(tip) {
+				return setLocalPRHead(ctx, repoPath, branch, tip, false)
+			}
+			if ev.Kind != relay.KindPatch || !looksLikeFormatPatch(ev.Content) {
+				return errLocalPRCommit
+			}
+			return applyPatchContentBranch(ctx, repoPath, base, branch, ev.Content)
+		})
+		if errors.Is(err, errLocalPRCommit) && ev.Kind == relay.KindPatch {
+			return r.recordPatchOnly(ctx, mapping, ev, tip)
+		}
+		if err != nil || !applied {
+			return false, err
+		}
+		return r.createReflectedPR(ctx, mapping, ev, tip, branch, base)
+	}
 	branch := patchBranchNameForRepo(ctx, repoPath, ev)
 	base, err := resolveBaseBranch(ctx, repoPath)
 	if err != nil {
@@ -546,6 +577,10 @@ func (r *Reflector) reflectPatch(ctx context.Context, mapping store.Mapping, ev 
 		}
 	}
 
+	return r.createReflectedPR(ctx, mapping, ev, tip, branch, base)
+}
+
+func (r *Reflector) createReflectedPR(ctx context.Context, mapping store.Mapping, ev *nostr.Event, tip, branch, base string) (bool, error) {
 	title := patchTitle(ev)
 	body := patchBody(ev)
 	pr, err := r.gitea.CreatePullRequest(ctx, mapping.Owner, mapping.RepoName, branch, base, title, body)
@@ -612,6 +647,15 @@ func (r *Reflector) reflectPRUpdate(ctx context.Context, mapping store.Mapping, 
 	if !validSHA.MatchString(tip) {
 		r.logger.Info("reflector: PR update missing usable c-tip", "event", ev.ID.Hex(), "tip", tip)
 		return false, nil
+	}
+	if r.parityGitGate != nil {
+		path := filepath.Join(r.repositoriesDir, mapping.Owner, mapping.RepoName+".git")
+		applied, err := r.parityGitGate(ctx, *ev, mapping, func() error { return setLocalPRHead(ctx, path, root.HeadBranch, tip, true) })
+		if err != nil || !applied {
+			return false, err
+		}
+		_, err = r.store.RecordReflectedEvent(ctx, store.ReflectedEvent{NostrEventID: ev.ID.Hex(), GiteaRepoID: mapping.GiteaRepoID, GiteaIndex: root.GiteaIndex, HeadBranch: root.HeadBranch, Kind: int(relay.KindPRUpdate), EchoFingerprint: echofp.PRUpdate(tip)})
+		return err == nil, err
 	}
 	clones := tagValues(ev.Tags, "clone")
 	if len(clones) == 0 {

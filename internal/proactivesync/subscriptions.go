@@ -184,12 +184,20 @@ type subscriptionPlanner struct {
 	accepted                  map[nostr.ID]bool
 	ring                      [8192]nostr.ID
 	ringNext                  int
+	policyChanges             func() <-chan struct{}
+	coverage                  plannerCoverage
+	expiryTimer               gitTimer
 }
 
 // RunSubscriptions owns the parity transport. It is independent of the
 // legacy Git scheduler, and must be joined before closing the admission store.
 func (s *Service) RunSubscriptions(ctx context.Context, client *relay.Client, admission *repoadmission.Service, store relay.FrontierStore, self ...string) error {
+	return s.RunSubscriptionsWithPolicy(ctx, client, admission, store, nil, nil, self...)
+}
+
+func (s *Service) RunSubscriptionsWithPolicy(ctx context.Context, client *relay.Client, admission *repoadmission.Service, store relay.FrontierStore, policyChanges func() <-chan struct{}, ready func(bool, bool), self ...string) error {
 	p := &subscriptionPlanner{client: client, admission: admission, store: store, logger: s.logger, clock: plannerClock{time.Now, realWait}, dialing: make(chan struct{}, 8), history: make(chan struct{}, 8), spacing: make(chan struct{}, 1), accepted: make(map[nostr.ID]bool)}
+	p.policyChanges, p.coverage.report = policyChanges, ready
 	return p.run(ctx, self)
 }
 
@@ -246,6 +254,7 @@ func (p *subscriptionPlanner) run(ctx context.Context, self []string) error {
 	peers := make(map[string]*relayPeer)
 	var lastDeferred scopeDeferral
 	defer func() {
+		p.coverage.stop()
 		cancel()
 		for _, peer := range peers {
 			<-peer.done
@@ -253,10 +262,24 @@ func (p *subscriptionPlanner) run(ctx context.Context, self []string) error {
 		<-feedDone
 	}()
 	for {
+		heldChange := p.admission.SyncPrerequisiteChanges()
+		var policyChange <-chan struct{}
+		if p.policyChanges != nil {
+			policyChange = p.policyChanges()
+		}
 		mu.Lock()
 		desired := planSubscriptions(index, excluded)
 		mu.Unlock()
 		desired, deferred := admitScopes(desired)
+		holds, err := p.admission.HeldStateScopes(ctx)
+		if err != nil {
+			return err
+		}
+		held := make([]heldTarget, 0, len(holds))
+		for _, hold := range holds {
+			held = append(held, heldTarget{hold.Announcement, hold.FinalExpiry})
+		}
+		expiry := addHeldScopes(desired, &deferred, held, excluded, p.clock.now())
 		if deferred != lastDeferred {
 			if deferred.count > 0 {
 				p.logger.Warn("parity relay scopes uncovered until capacity is available", "deferred", deferred.count, "sample_filters", deferred.sample[:min(deferred.count, len(deferred.sample))])
@@ -265,6 +288,7 @@ func (p *subscriptionPlanner) run(ctx context.Context, self []string) error {
 			}
 			lastDeferred = deferred
 		}
+		p.coverage.plan(desired, deferred.count > 0)
 		for endpoint, peer := range peers {
 			if _, ok := desired[endpoint]; !ok {
 				peer.stop()
@@ -284,10 +308,25 @@ func (p *subscriptionPlanner) run(ctx context.Context, self []string) error {
 				peer.set(filters)
 			}
 		}
+		var expired <-chan time.Time
+		stopTimer := func() {}
+		if !expiry.IsZero() {
+			start := p.expiryTimer
+			if start == nil {
+				start = newGitTimer
+			}
+			expired, stopTimer = start(max(0, expiry.Sub(p.clock.now())))
+		}
 		select {
 		case <-ctx.Done():
-			return ctx.Err()
 		case <-changes:
+		case <-heldChange:
+		case <-policyChange:
+		case <-expired:
+		}
+		stopTimer()
+		if err := ctx.Err(); err != nil {
+			return err
 		}
 	}
 }
@@ -573,7 +612,7 @@ func (p *subscriptionPlanner) runFilter(ctx context.Context, endpoint, key strin
 			}
 		case "EOSE":
 			stopOpen()
-			reason, err := p.liveGeneration(ctx, sub, session, filter, caps, peerHistory, &pending, save, key)
+			reason, err := p.liveGeneration(ctx, sub, session, filter, caps, peerHistory, &pending, save, scopeIdentity{endpoint, key})
 			if err != nil {
 				return err
 			}
@@ -592,10 +631,11 @@ func (p *subscriptionPlanner) runFilter(ctx context.Context, endpoint, key strin
 // Each EOSE establishes a new live generation. A CLOSED ends that
 // generation, joins its history worker, and requires a new retained pass
 // after an authenticated REQ reestablishes live coverage.
-func (p *subscriptionPlanner) liveGeneration(ctx context.Context, sub *relay.Subscription, session *relay.Session, filter nostr.Filter, caps relay.Capabilities, peerHistory chan struct{}, pending *liveDeferrals, save func(context.Context, relay.Frontier) error, key string) (string, error) {
+func (p *subscriptionPlanner) liveGeneration(ctx context.Context, sub *relay.Subscription, session *relay.Session, filter nostr.Filter, caps relay.Capabilities, peerHistory chan struct{}, pending *liveDeferrals, save func(context.Context, relay.Frontier) error, id scopeIdentity) (string, error) {
 	ctx, cancel := context.WithCancelCause(ctx)
 	done := make(chan struct{})
-	defer func() { cancel(context.Canceled); <-done }()
+	p.coverage.ready(id, coverageState{live: true})
+	defer func() { cancel(context.Canceled); <-done; p.coverage.ready(id, coverageState{}) }()
 	go func() {
 		defer close(done)
 		for ctx.Err() == nil {
@@ -603,7 +643,7 @@ func (p *subscriptionPlanner) liveGeneration(ctx context.Context, sub *relay.Sub
 			err := p.retainedPass(ctx, session, filter, caps, peerHistory, pending.process, save)
 			switch {
 			case errors.Is(err, relay.ErrEventDeferred):
-				p.logger.Warn("parity relay history waiting on admission prerequisites", "filter", key)
+				p.logger.Warn("parity relay history waiting on admission prerequisites", "filter", id.filter)
 				select {
 				case <-ctx.Done():
 					return
@@ -611,9 +651,11 @@ func (p *subscriptionPlanner) liveGeneration(ctx context.Context, sub *relay.Sub
 					continue
 				}
 			case errors.Is(err, relay.ErrHistoryIncomplete):
-				p.logger.Warn("parity relay history incomplete", "filter", key)
+				p.logger.Warn("parity relay history incomplete", "filter", id.filter)
 			case err != nil:
 				cancel(err)
+			default:
+				p.coverage.ready(id, coverageState{live: true, retained: true})
 			}
 			return
 		}

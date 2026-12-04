@@ -31,6 +31,7 @@ import (
 // Service republishes NIP-34 repository announcement and state events
 // to Nostr relays when Gitea mirror syncs complete.
 type Service struct {
+	stateHeadExclusions func(context.Context, int64) (map[string]bool, error)
 	store               *store.SQLiteStore
 	logger              *slog.Logger
 	repositoriesDir     string
@@ -163,7 +164,18 @@ func (s *Service) EnqueueProposedState(ctx context.Context, giteaRepoID int64, p
 		return "", fmt.Errorf("lookup mapping by gitea repo id %d: %w", giteaRepoID, err)
 	}
 	repoPath := filepath.Join(s.repositoriesDir, mapping.Owner, mapping.RepoName+".git")
-	currentHead, currentBranches, currentTags, err := snapshotRefs(ctx, repoPath)
+	if s.stateHeadExclusions != nil {
+		excluded, err := s.stateHeadExclusions(ctx, mapping.GiteaRepoID)
+		if err != nil {
+			return "", err
+		}
+		for branch := range proposed.Branches {
+			if reflectedStateHead(branch, excluded) {
+				return "", fmt.Errorf("proposed state cannot claim reflected head %q", branch)
+			}
+		}
+	}
+	currentHead, currentBranches, currentTags, err := s.snapshotStateRefs(ctx, repoPath, mapping.GiteaRepoID)
 	if err != nil {
 		return "", fmt.Errorf("snapshot current refs: %w", err)
 	}
@@ -275,7 +287,7 @@ func (s *Service) RepublishForGiteaRepo(ctx context.Context, giteaRepoID int64) 
 
 	// Snapshot current repo refs from disk.
 	repoPath := filepath.Join(s.repositoriesDir, mapping.Owner, mapping.RepoName+".git")
-	head, branches, tags, err := snapshotRefs(ctx, repoPath)
+	head, branches, tags, err := s.snapshotStateRefs(ctx, repoPath, mapping.GiteaRepoID)
 	if err != nil {
 		return fmt.Errorf("snapshot refs for %s/%s: %w", mapping.Owner, mapping.RepoName, err)
 	}
@@ -617,6 +629,36 @@ func (s *Service) publishToRelays(ctx context.Context, ev *nostr.Event) error {
 		return fmt.Errorf("event %s rejected by all %d relays", ev.ID.Hex(), len(relayURLs))
 	}
 	return nil
+}
+
+// SetStateHeadExclusions is used by parity so reflector-owned heads never
+// enter outbound signed state or the current-state digest.
+func (s *Service) SetStateHeadExclusions(fn func(context.Context, int64) (map[string]bool, error)) {
+	s.stateHeadExclusions = fn
+}
+
+func (s *Service) snapshotStateRefs(ctx context.Context, path string, id int64) (string, map[string]string, map[string]string, error) {
+	head, branches, tags, err := snapshotRefs(ctx, path)
+	if err != nil || s.stateHeadExclusions == nil {
+		return head, branches, tags, err
+	}
+	excluded, err := s.stateHeadExclusions(ctx, id)
+	if err != nil {
+		return "", nil, nil, err
+	}
+	for branch := range branches {
+		if reflectedStateHead(branch, excluded) {
+			delete(branches, branch)
+			if head == branch {
+				head = ""
+			}
+		}
+	}
+	return head, branches, tags, nil
+}
+
+func reflectedStateHead(branch string, excluded map[string]bool) bool {
+	return excluded["refs/heads/"+branch] || nostrstate.IsReflectedBranch(branch)
 }
 
 // snapshotRefs reads the current HEAD, branches, and tags from a bare git repo.

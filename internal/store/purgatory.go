@@ -71,7 +71,7 @@ func (s *SQLiteStore) UpsertPurgatoryEvent(ctx context.Context, ev PurgatoryEven
 func (s *SQLiteStore) ListPurgatoryEvents(ctx context.Context) ([]PurgatoryEvent, error) {
 	rows, err := s.db.QueryContext(ctx, `
 		SELECT event_id, pubkey, kind, d_tag, event_json, event_created_at, required_shas, repo_path, accepted_at
-		FROM purgatory_events ORDER BY accepted_at ASC`)
+		FROM purgatory_events WHERE event_json<>'' ORDER BY accepted_at ASC`)
 	if err != nil {
 		return nil, fmt.Errorf("list purgatory events: %w", err)
 	}
@@ -102,7 +102,7 @@ func (s *SQLiteStore) LatestPurgatoryEvent(ctx context.Context, pubkey string, k
 	err := s.db.QueryRowContext(ctx, `
 		SELECT event_id, pubkey, kind, d_tag, event_json, event_created_at, required_shas, repo_path, accepted_at
 		FROM purgatory_events
-		WHERE pubkey = ? AND kind = ? AND d_tag = ?
+		WHERE pubkey = ? AND kind = ? AND d_tag = ? AND event_json<>''
 		ORDER BY `+replaceableEventOrderSQL+`
 		LIMIT 1`, pubkey, kind, dTag).
 		Scan(&ev.EventID, &ev.Pubkey, &ev.Kind, &ev.DTag, &ev.EventJSON, &ev.EventCreatedAt, &shas, &ev.RepoPath, &ev.AcceptedAt)
@@ -128,7 +128,7 @@ func (s *SQLiteStore) DeletePurgatoryEvent(ctx context.Context, eventID string) 
 // PurgatoryContains reports whether an event is currently held in purgatory.
 func (s *SQLiteStore) PurgatoryContains(ctx context.Context, eventID string) (bool, error) {
 	var one int
-	err := s.db.QueryRowContext(ctx, `SELECT 1 FROM purgatory_events WHERE event_id = ?`, eventID).Scan(&one)
+	err := s.db.QueryRowContext(ctx, `SELECT 1 FROM purgatory_events WHERE event_id = ? AND event_json<>''`, eventID).Scan(&one)
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, nil
 	}

@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/url"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -181,7 +182,7 @@ func relayStateOwnerHints(ev *nostr.Event, repoID string) map[string]struct{} {
 	return hints
 }
 
-func startEmbeddedRelay(ctx context.Context, cfg config.Config, policies *policy.Store, logger *slog.Logger, provision *provisioner.Service) (string, http.Handler, func(context.Context) error, *repoadmission.Service, error) {
+func startEmbeddedRelay(ctx context.Context, cfg config.Config, policies *policy.Store, logger *slog.Logger, provision *provisioner.Service, profiles ...*profileRegistry) (string, http.Handler, func(context.Context) error, *repoadmission.Service, error) {
 	r := khatru.NewRelay()
 	db := &lmdb.LMDBBackend{Path: cfg.EmbeddedRelayDB}
 	if err := db.Init(); err != nil {
@@ -240,7 +241,7 @@ func startEmbeddedRelay(ctx context.Context, cfg config.Config, policies *policy
 			return err
 		}
 		return provision.WithRepositoryPlacement(owner, c.RepoID, fn)
-	})
+	}, repoadmission.WithHydration(cfg.GRASP02Enabled), repoadmission.WithHydrationStaging(filepath.Join(filepath.Dir(cfg.DBPath), "git-hydration")))
 	legacy := rules
 	legacy.Query = func(_ context.Context, f nostr.Filter, limit int) iter.Seq[nostr.Event] {
 		return db.QueryEvents(f, limit)
@@ -290,7 +291,7 @@ func startEmbeddedRelay(ctx context.Context, cfg config.Config, policies *policy
 		}
 	}()
 
-	relayRootHandler := drain.wrap(graspNIP11Handler(r, cfg, policies))
+	relayRootHandler := drain.wrap(graspNIP11Handler(r, cfg, policies, profiles...))
 	addr := fmt.Sprintf(":%d", cfg.EmbeddedRelayPort)
 	httpServer := &http.Server{Addr: addr, Handler: relayRootHandler}
 	go func() {
@@ -413,21 +414,21 @@ func wireEmbeddedAdmission(lifetime context.Context, r *khatru.Relay, admission 
 	return drain
 }
 
-func graspNIP11Handler(relayHandler *khatru.Relay, cfg config.Config, policies *policy.Store) http.Handler {
+func graspNIP11Handler(relayHandler *khatru.Relay, cfg config.Config, policies *policy.Store, profiles ...*profileRegistry) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if snapshot := policies.Current(); snapshot != nil && !snapshot.EmbeddedRelay {
 			http.NotFound(w, r)
 			return
 		}
 		if strings.Contains(r.Header.Get("Accept"), "application/nostr+json") {
-			writeGRASPNIP11(w, relayHandler, cfg, policies)
+			writeGRASPNIP11(w, relayHandler, cfg, policies, profiles...)
 			return
 		}
 		relayHandler.ServeHTTP(w, r)
 	})
 }
 
-func writeGRASPNIP11(w http.ResponseWriter, relayHandler *khatru.Relay, cfg config.Config, policies *policy.Store) {
+func writeGRASPNIP11(w http.ResponseWriter, relayHandler *khatru.Relay, cfg config.Config, policies *policy.Store, profiles ...*profileRegistry) {
 	w.Header().Set("Content-Type", "application/nostr+json")
 	w.Header().Set("Access-Control-Allow-Origin", "*")
 
@@ -438,7 +439,7 @@ func writeGRASPNIP11(w http.ResponseWriter, relayHandler *khatru.Relay, cfg conf
 	if relayHandler.Count != nil {
 		info.AddSupportedNIP("45")
 	}
-	if relayHandler.Negentropy {
+	if !cfg.GRASP02Enabled && relayHandler.Negentropy {
 		info.AddSupportedNIP("77")
 	}
 
@@ -452,9 +453,7 @@ func writeGRASPNIP11(w http.ResponseWriter, relayHandler *khatru.Relay, cfg conf
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
-	// GRASP-02 is intentionally not advertised until its complete behavior
-	// passes validation (beads phase1-t7j).
-	doc["supported_grasps"] = []string{"GRASP-01"}
+	doc["supported_grasps"] = supportedProfiles(cfg.GRASP02Enabled, profiles)
 	doc["repo_acceptance_criteria"] = "Repository announcements must list this service in clone and relays tags; collaboration events must reference a hosted repository or accepted issue, patch, or pull request."
 	allowlistEnabled := cfg.AllowlistEnabled()
 	if snapshot := policies.Current(); snapshot != nil {

@@ -75,6 +75,7 @@ type ActorIdentityLookup interface {
 // Handler handles inbound Gitea webhook events, maps them to NIP-34 Nostr
 // events, and publishes via the publisher.
 type Handler struct {
+	gitArrival      func(context.Context, store.Mapping, string) error
 	pub             Publisher
 	store           *store.SQLiteStore
 	secret          string
@@ -130,6 +131,10 @@ func (h *Handler) SetActorSigning(signer ActorSigner, outbox ActorOutbox, lookup
 	if lookup != nil {
 		h.actorLookup = lookup
 	}
+}
+
+func (h *Handler) SetGitArrival(fn func(context.Context, store.Mapping, string) error) {
+	h.gitArrival = fn
 }
 
 func (h *Handler) SetRepositoriesDir(dir string) {
@@ -328,6 +333,12 @@ func (h *Handler) handlePush(ctx context.Context, body []byte) (retErr error) {
 	mapping, err := h.store.GetMappingByGiteaRepoID(ctx, p.Repository.ID)
 	if err != nil {
 		return nil // not a GRASP-managed repo, ignore
+	}
+
+	if h.gitArrival != nil {
+		if err := h.gitArrival(ctx, mapping, p.After); err != nil {
+			h.logger.Warn("webhook: local Git hydration notification failed", "repo_id", mapping.GiteaRepoID, "error", err)
+		}
 	}
 
 	// refs/nostr/<event-id> — this is a patch push from ngit or compatible tooling.
@@ -935,7 +946,7 @@ func (h *Handler) handlePatchPush(ctx context.Context, eventID string, p PushPay
 	}
 
 	if p.After == "" || strings.Trim(p.After, "0") == "" {
-		if h.store != nil {
+		if h.store != nil && h.gitArrival == nil {
 			if err := h.store.DeletePendingNostrRef(ctx, mapping.GiteaRepoID, eventID); err != nil {
 				h.logger.Warn("webhook: failed to clear pending refs/nostr deletion", "event_id", eventID, "error", err)
 			}
@@ -968,7 +979,11 @@ func (h *Handler) handlePatchPush(ctx context.Context, eventID string, p PushPay
 	}
 
 	if h.store != nil {
-		if err := h.store.RecordPendingNostrRef(ctx, store.PendingNostrRef{
+		record := h.store.RecordPendingNostrRef
+		if h.gitArrival != nil {
+			record = h.store.TrackParityRef
+		}
+		if err := record(ctx, store.PendingNostrRef{
 			EventID:     eventID,
 			TipSHA:      p.After,
 			GiteaRepoID: mapping.GiteaRepoID,

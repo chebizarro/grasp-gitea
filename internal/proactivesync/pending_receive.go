@@ -1,0 +1,263 @@
+package proactivesync
+
+import (
+	"context"
+	"fmt"
+	"io"
+	"mime"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"time"
+
+	"fiatjaf.com/nostr"
+	"fiatjaf.com/nostr/nip19"
+	"github.com/sharegap/grasp-gitea/internal/nostrauthz"
+	"github.com/sharegap/grasp-gitea/internal/nostrstate"
+	"github.com/sharegap/grasp-gitea/internal/repoadmission"
+)
+
+const pendingPushLimit = 128 << 20
+const pendingReceiveHook = `#!/bin/sh
+set -eu
+while IFS=' ' read -r old new ref; do
+    if ! grep -F -x -q -- "$new $ref" .grasp-allowed-refs; then
+        echo "ref update does not match the held signed repository state" >&2
+        exit 1
+    fi
+done
+`
+
+func (h *Hydrator) stageContent(ctx context.Context, stage string) string {
+	out, err := hydrationGit(ctx, h.sync.logger, stage, gitOutputLimit, "rev-parse", "--verify", repoadmission.HydrationContentRef)
+	if err != nil {
+		return ""
+	}
+	oid := strings.TrimSpace(string(out))
+	if !hydrationOID(oid) {
+		return ""
+	}
+	return oid
+}
+
+// ServePendingGit allows a first receive-pack only. No upload-pack, refs,
+// objects, LFS, web view or native Gitea route serves this scratch database.
+// Even the receive advertisement comes from an empty repository.
+func (h *Hydrator) ServePendingGit(w http.ResponseWriter, r *http.Request, npub, repo, subpath string) bool {
+	subpath = strings.TrimPrefix(subpath, "/")
+	if !strings.HasPrefix(npub, "npub1") {
+		return false
+	}
+	get := r.Method == http.MethodGet && subpath == "info/refs" && r.URL.RawQuery == "service=git-receive-pack"
+	post := r.Method == http.MethodPost && subpath == "git-receive-pack" && r.URL.RawQuery == ""
+	if !get && !post {
+		return false
+	}
+	kind, decoded, err := nip19.Decode(npub)
+	if err != nil || kind != "npub" {
+		return false
+	}
+	var owner string
+	switch v := decoded.(type) {
+	case nostr.PubKey:
+		owner = v.Hex()
+	case string:
+		if pk, e := nostr.PubKeyFromHex(v); e == nil {
+			owner = pk.Hex()
+		}
+	}
+	if owner == "" {
+		return false
+	}
+	coordinate := nostrauthz.RepositoryCoordinate{OwnerPubkey: owner, RepoID: repo}
+	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Minute)
+	defer cancel()
+	ann, state, ok, err := h.admission.PendingGitOffer(ctx, coordinate)
+	if err != nil {
+		http.Error(w, "pending Git admission unavailable", http.StatusServiceUnavailable)
+		return true
+	}
+	if !ok {
+		return false
+	}
+	releaseSource, ok := h.stagingQuota.claimSource(r.RemoteAddr)
+	if !ok {
+		http.Error(w, "pending Git source busy", http.StatusTooManyRequests)
+		return true
+	}
+	defer releaseSource()
+	acquireExecution := func() bool {
+		select {
+		case h.receiveSlots <- struct{}{}:
+			return true
+		default:
+			http.Error(w, "pending Git receive capacity exhausted", http.StatusServiceUnavailable)
+			return false
+		}
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	if get {
+		if !acquireExecution() {
+			return true
+		}
+		defer func() { <-h.receiveSlots }()
+		empty, err := os.MkdirTemp("", "grasp-pending-advertise-")
+		if err != nil {
+			http.Error(w, "Git receive unavailable", 503)
+			return true
+		}
+		defer os.RemoveAll(empty)
+		if _, err = hydrationGit(ctx, h.sync.logger, empty, gitOutputLimit, "init", "--bare", "--template=", "."); err != nil {
+			http.Error(w, "Git receive unavailable", 503)
+			return true
+		}
+		out, err := hydrationGit(ctx, h.sync.logger, empty, gitOutputLimit, "receive-pack", "--stateless-rpc", "--advertise-refs", ".")
+		if err != nil {
+			http.Error(w, "Git receive unavailable", 503)
+			return true
+		}
+		const service = "# service=git-receive-pack\n"
+		w.Header().Set("Content-Type", "application/x-git-receive-pack-advertisement")
+		_, _ = fmt.Fprintf(w, "%04x%s0000", len(service)+4, service)
+		_, _ = w.Write(out)
+		return true
+	}
+	media, _, _ := mime.ParseMediaType(r.Header.Get("Content-Type"))
+	if media != "application/x-git-receive-pack-request" || r.Header.Get("Content-Encoding") != "" {
+		http.Error(w, "unsupported Git receive encoding", http.StatusUnsupportedMediaType)
+		return true
+	}
+	if r.ContentLength > pendingPushLimit {
+		http.Error(w, "pending Git push too large", http.StatusRequestEntityTooLarge)
+		return true
+	}
+	limit := int64(pendingPushLimit)
+	if r.ContentLength >= 0 {
+		limit = r.ContentLength
+	}
+	releaseQuota, err := h.reserveStage(ctx, coordinate.String(), 2*limit+(1<<20))
+	if err != nil {
+		http.Error(w, "pending Git staging quota exhausted", http.StatusServiceUnavailable)
+		return true
+	}
+	defer releaseQuota()
+	controller := http.NewResponseController(w)
+	defer func() { _ = controller.SetReadDeadline(time.Time{}) }()
+	reader := &pendingBodyReader{ctx: ctx, source: r.Body, controller: controller}
+	body, err := os.CreateTemp("", "grasp-pending-receive-")
+	if err != nil {
+		http.Error(w, "Git receive unavailable", 503)
+		return true
+	}
+	defer os.Remove(body.Name())
+	defer body.Close()
+	n, err := io.Copy(body, io.LimitReader(reader, limit+1))
+	if err != nil {
+		http.Error(w, "Git receive interrupted", 400)
+		return true
+	}
+	if n > limit {
+		http.Error(w, "pending Git push too large", http.StatusRequestEntityTooLarge)
+		return true
+	}
+	if _, err := body.Seek(0, io.SeekStart); err != nil {
+		http.Error(w, "Git receive unavailable", 503)
+		return true
+	}
+	if !acquireExecution() {
+		return true
+	}
+	defer func() { <-h.receiveSlots }()
+	// No client body read or response write takes place while the local
+	// staging fence is held. The active repository placement lock is unused.
+	stage := h.admission.HydrationStage(ann.ID)
+	lock := &h.stageLocks[ann.ID[0]]
+	out, arrived, err := func() ([]byte, bool, error) {
+		lock.Lock()
+		defer lock.Unlock()
+		current, latest, eligible, err := h.admission.PendingGitOffer(ctx, coordinate)
+		if err != nil {
+			return nil, false, err
+		}
+		if !eligible || current.ID != ann.ID || latest.ID != state.ID || h.stageContent(ctx, stage) != "" {
+			return nil, false, fmt.Errorf("pending Git proof changed")
+		}
+		refs, _, err := nostrstate.ParseSignedRefs(latest)
+		if err != nil {
+			return nil, false, err
+		}
+		scratch, err := os.MkdirTemp("", "grasp-pending-quarantine-")
+		if err != nil {
+			return nil, false, err
+		}
+		defer os.RemoveAll(scratch)
+		if _, err = hydrationGit(ctx, h.sync.logger, scratch, gitOutputLimit, "init", "--bare", "--template=", "."); err != nil {
+			return nil, false, err
+		}
+		var approved strings.Builder
+		for ref, oid := range refs {
+			fmt.Fprintf(&approved, "%s %s\n", oid, ref)
+		}
+		if err := os.WriteFile(filepath.Join(scratch, ".grasp-allowed-refs"), []byte(approved.String()), 0600); err != nil {
+			return nil, false, err
+		}
+		if err := os.MkdirAll(filepath.Join(scratch, "hooks"), 0700); err != nil {
+			return nil, false, err
+		}
+		if err := os.WriteFile(filepath.Join(scratch, "hooks", "pre-receive"), []byte(pendingReceiveHook), 0700); err != nil {
+			return nil, false, err
+		}
+		res, err := runHydrationGit(ctx, h.sync.logger, scratch, body, gitOutputLimit, "-c", "receive.fsckObjects=true", "-c", "receive.denyDeletes=true", "-c", "receive.unpackLimit=1", "-c", "receive.maxInputSize="+strconv.Itoa(pendingPushLimit), "receive-pack", "--stateless-rpc", ".")
+		if err != nil {
+			return res, false, err
+		}
+		for ref, oid := range refs {
+			out, err := hydrationGit(ctx, h.sync.logger, scratch, gitOutputLimit, "rev-parse", "--verify", ref)
+			if err == nil && strings.TrimSpace(string(out)) == oid {
+				current, latest, eligible, err := h.admission.PendingGitOffer(ctx, coordinate)
+				if err != nil || !eligible || current.ID != ann.ID || latest.ID != state.ID {
+					return res, false, fmt.Errorf("pending Git proof changed during receipt")
+				}
+				committed := false
+				defer func() {
+					if !committed {
+						if err := removeAnnouncementStage(stage); err != nil {
+							h.sync.logger.Warn("could not discard incomplete pending receive", "coordinate", coordinate.String(), "error", err)
+						}
+					}
+				}()
+				if err := h.prepareAnnouncementStage(ctx, stage); err != nil {
+					return res, false, err
+				}
+				if err := h.installStage(ctx, coordinate.String(), filepath.Join(scratch, "objects"), filepath.Join(stage, "objects")); err != nil {
+					return res, false, err
+				}
+				if _, err := hydrationGit(ctx, h.sync.logger, stage, gitOutputLimit, "update-ref", repoadmission.HydrationContentRef, oid); err != nil {
+					return res, false, err
+				}
+				committed = true
+				return res, true, nil
+			}
+		}
+		return res, false, nil
+	}()
+	if arrived {
+		generation, _, lookupErr := h.ledger.RepositoryVisibility(ctx, coordinate.String())
+		if lookupErr == nil {
+			lookupErr = h.ledger.QueueHydration(ctx, coordinate.String(), generation, h.now())
+		}
+		if lookupErr != nil {
+			h.sync.logger.Warn("stage received objects; unable to wake hydration", "coordinate", coordinate.String(), "error", lookupErr)
+		}
+		h.Wake()
+	}
+	if err != nil {
+		http.Error(w, "pending Git receive unavailable", http.StatusConflict)
+		return true
+	}
+	w.Header().Set("Content-Type", "application/x-git-receive-pack-result")
+	_, _ = w.Write(out)
+	return true
+}
