@@ -258,7 +258,7 @@ func startEmbeddedRelay(ctx context.Context, cfg config.Config, policies *policy
 		return "", nil, nil, nil, fmt.Errorf("index retained relay events: %w", err)
 	}
 	localURL := fmt.Sprintf("ws://localhost:%d", cfg.EmbeddedRelayPort)
-	drain := wireEmbeddedAdmission(ctx, r, admission, localURL)
+	drain := wireEmbeddedAdmission(ctx, r, admission, localURL, cfg.GRASPCIEnabled)
 	admission.SetBroadcast(func(ev nostr.Event) { r.BroadcastEvent(ev) })
 	if cfg.GRASP02Enabled {
 		// Boot validation records the dedicated service signer first.
@@ -322,7 +322,7 @@ func startEmbeddedRelay(ctx context.Context, cfg config.Config, policies *policy
 	return localURL, relayRootHandler, shutdown, admission, nil
 }
 
-func wireEmbeddedAdmission(lifetime context.Context, r *khatru.Relay, admission *repoadmission.Service, localURL string) *embeddedRelayDrain {
+func wireEmbeddedAdmission(lifetime context.Context, r *khatru.Relay, admission *repoadmission.Service, localURL string, liveCI ...bool) *embeddedRelayDrain {
 	drain := &embeddedRelayDrain{}
 	r.Info.AddSupportedNIP("40") // visibility enforces expiry without khatru deleting raw bytes
 	r.QueryStored = func(ctx context.Context, f nostr.Filter) iter.Seq[nostr.Event] {
@@ -351,9 +351,26 @@ func wireEmbeddedAdmission(lifetime context.Context, r *khatru.Relay, admission 
 		defer drain.active.Done()
 		return admission.Count(ctx, f)
 	}
-	// Ephemeral events never reach the durable write callback. Their policy
-	// and live-only routing belong to W10.
-	r.OnEvent = func(_ context.Context, ev nostr.Event) (bool, string) {
+	// The synchronous OnEvent hook routes the update and can report refusal.
+	// Mark an internal listener to khatru so a successful local-only delivery
+	// does not incorrectly produce "no one was listening".
+	if len(liveCI) > 0 && liveCI[0] {
+		r.OnEphemeralEvent = func(context.Context, nostr.Event) {}
+	}
+	// Ephemeral events never reach the durable write callback.
+	r.OnEvent = func(ctx context.Context, ev nostr.Event) (bool, string) {
+		if ev.Kind == 29846 && admission.LiveSecretEnabled() {
+			if lifetime.Err() != nil || !drain.begin() {
+				return true, "blocked: relay shutting down"
+			}
+			defer drain.active.Done()
+			pk, _ := khatru.GetAuthed(ctx)
+			err := admission.RouteLiveSecret(ctx, repoadmission.Input{Event: ev, Origin: repoadmission.Client, TransportIdentity: pk, SourceRelay: localURL})
+			if err != nil {
+				return true, "blocked: live secret update refused"
+			}
+			return false, ""
+		}
 		return ev.Kind.IsEphemeral(), "only GRASP repository and collaboration events are accepted"
 	}
 	write := func(ctx context.Context, ev nostr.Event) error {
@@ -387,6 +404,9 @@ func wireEmbeddedAdmission(lifetime context.Context, r *khatru.Relay, admission 
 			return true
 		}
 		defer drain.active.Done()
+		if ev.Kind == 29846 && admission.LiveSecretEnabled() {
+			return false
+		}
 		_, visible, err := admission.Visible(ws.Context, ev)
 		return err != nil || !visible
 	}

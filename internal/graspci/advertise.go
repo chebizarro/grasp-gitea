@@ -101,3 +101,47 @@ func (p Publisher) WithdrawRepository(ctx context.Context, now time.Time, reposi
 	}
 	return p.advertisement(ctx, 5, now, tags, destinations)
 }
+
+// RunCoordinatorAdvertisement refreshes discovery while no execution backend
+// has registered capabilities. It never claims acting or advertises selectors.
+func (p Publisher) RunCoordinatorAdvertisement(ctx context.Context, policy string, destinations []string, inbox *SecretInbox) error {
+	if len(destinations) == 0 {
+		return nil
+	}
+	ticker := time.NewTicker(15 * time.Minute)
+	defer ticker.Stop()
+	var changes <-chan struct{}
+	if inbox != nil {
+		changes = inbox.changes()
+	}
+	var last int64 = -1
+	for {
+		now := time.Now()
+		if now.Unix() <= last {
+			waiter := time.NewTimer(time.Until(time.Unix(last+1, 0)))
+			select {
+			case <-ctx.Done():
+				waiter.Stop()
+				return ctx.Err()
+			case <-waiter.C:
+			}
+			now = time.Now()
+		}
+		last = now.Unix()
+		var err error
+		if inbox != nil {
+			err = inbox.announce(ctx, p, now, policy, destinations)
+		} else {
+			_, err = p.AdvertiseCoordinator(ctx, now, policy, nil, destinations)
+		}
+		if err != nil {
+			return err
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-ticker.C:
+		case <-changes:
+		}
+	}
+}

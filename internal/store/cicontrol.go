@@ -30,6 +30,15 @@ func (s *ParityCILedger) AppendStandingControl(ctx context.Context, c ParityCICo
 	return s.appendControl(ctx, s.claims.db, c)
 }
 
+// AppendManualControl retains one-shot signed intent. Inserting it does not
+// authorize a run; Git binding and replay eligibility are checked separately.
+func (s *ParityCILedger) AppendManualControl(ctx context.Context, c ParityCIControl) (bool, error) {
+	if c.Kind != 9840 {
+		return false, errors.New("not a manual CI trigger")
+	}
+	return s.appendControl(ctx, s.claims.db, c)
+}
+
 type ciControlWriter interface {
 	ExecContext(context.Context, string, ...any) (sql.Result, error)
 }

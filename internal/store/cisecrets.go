@@ -23,7 +23,17 @@ type CISecretReceipt struct {
 // already authorized, authenticated secret update. Only encrypted values and
 // remove markers cross this boundary. Sorted mutations avoid deadlocks between
 // concurrent updates to overlapping names in Postgres.
+var ErrCIBoundScope = errors.New("CI secret scope requires sealing")
+
 func (s *ParityCILedger) ApplySecretFrontier(ctx context.Context, receipt CISecretReceipt, operations []CISecretOperation) (int, error) {
+	return s.applySecretFrontier(ctx, receipt, operations, false)
+}
+
+func (s *ParityCILedger) ApplyOrdinarySecretFrontier(ctx context.Context, receipt CISecretReceipt, operations []CISecretOperation) (int, error) {
+	return s.applySecretFrontier(ctx, receipt, operations, true)
+}
+
+func (s *ParityCILedger) applySecretFrontier(ctx context.Context, receipt CISecretReceipt, operations []CISecretOperation, ordinary bool) (int, error) {
 	if receipt.Coordinate == "" || receipt.EventID == "" || receipt.Author == "" || receipt.AdvertisementID == "" || receipt.CreatedAt < 0 || len(operations) == 0 || len(operations) > 100 {
 		return 0, errors.New("invalid CI secret receipt")
 	}
@@ -40,6 +50,30 @@ func (s *ParityCILedger) ApplySecretFrontier(ctx context.Context, receipt CISecr
 		return 0, err
 	}
 	defer tx.Rollback()
+	if c.sqlite {
+		// Enter the SQLite writer transaction before reading the binding.
+		if _, err := tx.ExecContext(ctx, `UPDATE ci_secret_frontier SET removed=removed WHERE 1=0`); err != nil {
+			return 0, err
+		}
+	} else {
+		if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock(hashtextextended($1,0))`, "parity-ci-secret:"+receipt.Coordinate); err != nil {
+			return 0, err
+		}
+	}
+	if ordinary {
+		var bound bool
+		if err := tx.QueryRowContext(ctx, c.query(`SELECT EXISTS(SELECT 1 FROM ci_secret_frontier WHERE coordinate=$1 AND name='WORKFLOW_SECRETS_DECRYPTION_BUNKER' AND NOT removed)`), receipt.Coordinate).Scan(&bound); err != nil {
+			return 0, err
+		}
+		if bound {
+			return 0, ErrCIBoundScope
+		}
+		for _, op := range operations {
+			if op.Name == "WORKFLOW_SECRETS_DECRYPTION_BUNKER" {
+				return 0, ErrCIBoundScope
+			}
+		}
+	}
 	applied := 0
 	for _, op := range operations {
 		var ct, keyID any
@@ -64,4 +98,28 @@ func (s *ParityCILedger) ApplySecretFrontier(ctx context.Context, receipt CISecr
 		return 0, err
 	}
 	return applied, nil
+}
+
+type CISecretValue struct {
+	CISecretReceipt
+	CISecretOperation
+}
+
+func (s *ParityCILedger) SecretFrontier(ctx context.Context, coordinate string) ([]CISecretValue, error) {
+	c := s.claims
+	rows, err := c.db.QueryContext(ctx, c.query(`SELECT name,ciphertext,removed,COALESCE(key_id,''),author,created_at,event_id,advertisement_id
+ FROM ci_secret_frontier WHERE coordinate=$1`), coordinate)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var values []CISecretValue
+	for rows.Next() {
+		v := CISecretValue{CISecretReceipt: CISecretReceipt{Coordinate: coordinate}}
+		if err := rows.Scan(&v.Name, &v.Ciphertext, &v.Remove, &v.KeyID, &v.Author, &v.CreatedAt, &v.EventID, &v.AdvertisementID); err != nil {
+			return nil, err
+		}
+		values = append(values, v)
+	}
+	return values, rows.Err()
 }

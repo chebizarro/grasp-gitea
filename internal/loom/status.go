@@ -176,7 +176,7 @@ func (s *DurableStatusSink) deliverDue(ctx context.Context) {
 		}
 		var httpErr *gitea.HTTPError
 		awaiting := errors.As(err, &httpErr) && httpErr.StatusCode == http.StatusNotFound
-		next := now.Add(retryBackoff(d.Attempts))
+		next := now.Add(StatusRetryBackoff(d.Attempts))
 		if e := s.store.MarkLoomStatusRetry(ctx, d.WorkflowRunID, d.ProtocolEventID, next, err.Error(), awaiting); e != nil {
 			s.logger.Warn("Loom status retry was not persisted", "job", d.WorkflowRunID, "error", e)
 		}
@@ -185,7 +185,7 @@ func (s *DurableStatusSink) deliverDue(ctx context.Context) {
 	}
 }
 
-func retryBackoff(attempts int) time.Duration {
+func StatusRetryBackoff(attempts int) time.Duration {
 	if attempts < 0 {
 		attempts = 0
 	}

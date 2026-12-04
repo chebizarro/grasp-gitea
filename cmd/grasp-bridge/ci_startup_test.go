@@ -17,3 +17,10 @@ func TestCIIdentityDisabledDoesNotAccessLedger(t *testing.T) {
 		t.Fatal("shared CI implicitly accepted a missing Postgres ledger")
 	}
 }
+
+func TestCIDisabledDoesNotStartIntake(t *testing.T) {
+	intake, ledger, err := openCIIntake(config.Config{}, nil, nil, nil, nil)
+	if err != nil || intake != nil || ledger != nil {
+		t.Fatalf("disabled parity CI allocated an intake or worker ledger: %v", err)
+	}
+}

@@ -67,6 +67,15 @@ type ParityCIPublish struct {
 // Queue deduplicates logical admission and commits any initial publications
 // alongside the run. All payloads must be built before entering the store.
 func (s *ParityCILedger) Queue(ctx context.Context, run ParityCIRun, publish []ParityCIPublish) (bool, error) {
+	return s.QueueWithStatus(ctx, run, publish, nil)
+}
+
+type CIStatusIntent struct {
+	Destination string
+	Payload     []byte
+}
+
+func (s *ParityCILedger) QueueWithStatus(ctx context.Context, run ParityCIRun, publish []ParityCIPublish, status *CIStatusIntent) (bool, error) {
 	c := s.claims
 	tx, err := c.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -81,6 +90,9 @@ func (s *ParityCILedger) Queue(ctx context.Context, run ParityCIRun, publish []P
 		return false, err
 	}
 	if err := s.insertPublications(ctx, tx, publish); err != nil {
+		return false, err
+	}
+	if err := s.insertCITransitionStatus(ctx, tx, run.RunID, 0, status); err != nil {
 		return false, err
 	}
 	if err := tx.Commit(); err != nil {
@@ -147,6 +159,9 @@ func (s *ParityCILedger) Renew(ctx context.Context, lease ParityCILease, duratio
 // Conclude atomically freezes terminal state and queues exact signed bytes.
 // Cancel acceptance supersedes any old active token by advancing revision.
 func (s *ParityCILedger) Conclude(ctx context.Context, lease ParityCILease, conclusion string, publish []ParityCIPublish) (bool, error) {
+	return s.ConcludeWithStatus(ctx, lease, conclusion, publish, nil)
+}
+func (s *ParityCILedger) ConcludeWithStatus(ctx context.Context, lease ParityCILease, conclusion string, publish []ParityCIPublish, status *CIStatusIntent) (bool, error) {
 	c := s.claims
 	tx, err := c.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -161,6 +176,9 @@ func (s *ParityCILedger) Conclude(ctx context.Context, lease ParityCILease, conc
 		return false, err
 	}
 	if err := s.insertPublications(ctx, tx, publish); err != nil {
+		return false, err
+	}
+	if err := s.insertCITransitionStatus(ctx, tx, lease.RunID, lease.Revision+1, status); err != nil {
 		return false, err
 	}
 	if err := tx.Commit(); err != nil {
@@ -181,3 +199,47 @@ func (s *ParityCILedger) insertPublications(ctx context.Context, tx *sql.Tx, pub
 	}
 	return nil
 }
+
+// AllocationEvidence returns only allocations belonging to this coordinator.
+func (s *ParityCILedger) AllocationEvidence(ctx context.Context, id string) ([]byte, error) {
+	var raw []byte
+	c := s.claims
+	err := c.db.QueryRowContext(ctx, c.query(`SELECT a.raw_allocation FROM ci_allocations a JOIN ci_runs r ON r.run_id=a.run_id
+ WHERE a.allocation_id=$1 AND r.coordinator_pubkey=$2`), id, s.coordinator).Scan(&raw)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	return raw, err
+}
+
+// RecordObservedJob retains early or late observations without advancing run
+// state. A backend must validate job identity before accepting terminal proof.
+func (s *ParityCILedger) RecordObservedJob(ctx context.Context, id, run, job, signer, relay string, raw []byte) error {
+	c := s.claims
+	_, err := c.db.ExecContext(ctx, c.query(`INSERT INTO ci_evidence(event_id,run_id,job_id,evidence_type,signer,raw_event,observed_relay,accepted_at)
+ VALUES($1,$2,$3,'observed',$4,$5,$6,DB_NOW) ON CONFLICT(event_id) DO NOTHING`), id, run, job, signer, raw, relay)
+	return err
+}
+
+// ObservedJobIDs associates retained observations with a now-admitted run.
+// The results are candidates, not authorized terminal job evidence.
+func (s *ParityCILedger) ObservedJobIDs(ctx context.Context, run string) ([]string, error) {
+	c := s.claims
+	rows, err := c.db.QueryContext(ctx, c.query(`SELECT e.event_id FROM ci_evidence e JOIN ci_runs r ON r.run_id=e.run_id WHERE r.run_id=$1 AND r.coordinator_pubkey=$2 AND e.evidence_type='observed' ORDER BY e.event_id`), run, s.coordinator)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var result []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		result = append(result, id)
+	}
+	return result, rows.Err()
+}
+
+// CoordinatorIdentity is the public actor to which this ledger is bound.
+func (s *ParityCILedger) CoordinatorIdentity() string { return s.coordinator }

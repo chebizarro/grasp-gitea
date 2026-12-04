@@ -24,6 +24,7 @@ import (
 	"github.com/sharegap/grasp-gitea/internal/configfabric"
 	"github.com/sharegap/grasp-gitea/internal/gitea"
 	"github.com/sharegap/grasp-gitea/internal/giteaproxy"
+	"github.com/sharegap/grasp-gitea/internal/graspci"
 	"github.com/sharegap/grasp-gitea/internal/hiveci"
 	"github.com/sharegap/grasp-gitea/internal/hooks"
 	"github.com/sharegap/grasp-gitea/internal/loom"
@@ -795,6 +796,28 @@ func main() {
 		reflectorSvc.SetPatchRejectionPublisher(publisherSvc)
 	}
 
+	ciIntake, ciLedger, err := openCIIntake(cfg, st, postgresStore, admission, policies)
+	if err != nil {
+		logger.Error("could not start CI intake", "error", err)
+		os.Exit(1)
+	}
+	inbox, err := openCISecretInbox(cfg, ciIntake, ciLedger)
+	if err != nil {
+		logger.Error("could not open CI secret inbox", "error", err)
+		os.Exit(1)
+	}
+	if inbox != nil {
+		defer inbox.Close()
+		ciIntake.ReceiveSecret = inbox.Receive
+	}
+	if ciIntake != nil {
+		admission.SetLiveSecretHandler(func(ctx context.Context, ev nostr.Event, source string) error {
+			if source == embeddedRelayURL && cfg.GraspRelayURL != "" {
+				source = cfg.GraspRelayURL
+			}
+			return ciIntake.HandleControl(ctx, ev, source)
+		})
+	}
 	var admissionDone sync.WaitGroup
 	if admission != nil {
 		if parityRelayClient != nil {
@@ -808,6 +831,61 @@ func main() {
 		consume := func(name string, fn func(context.Context, repoadmission.FeedItem) error) {
 			admissionDone.Add(1)
 			go func() { defer admissionDone.Done(); admission.RunConsumer(ctx, name, logger, fn) }()
+		}
+		if ciIntake != nil {
+			key, err := cfg.OpenCICoordinatorSigner()
+			if err != nil {
+				logger.Error("failed to open CI coordinator signer", "error", err)
+				os.Exit(1)
+			}
+			adRelays := append([]string(nil), cfg.GRASPCIRelays...)
+			if embeddedRelayURL != "" {
+				adRelays = append(adRelays, embeddedRelayURL)
+			}
+			publisher := graspci.Publisher{PublicKey: ciIntake.PublicKey, Sign: func(ev *nostr.Event) error { return ev.Sign(key) }, Queue: ciLedger}
+			admissionDone.Go(func() {
+				if err := publisher.RunCoordinatorAdvertisement(ctx, cfg.GRASPCIExecutionPolicy, adRelays, inbox); err != nil && ctx.Err() == nil {
+					logger.Error("CI coordinator advertisement failed", "error", err)
+					cancel()
+				}
+			})
+			consume("nip-c1:"+ciIntake.PublicKey.Hex(), func(ctx context.Context, item repoadmission.FeedItem) error {
+				if !item.Visible {
+					return nil
+				}
+				return ciIntake.HandleAccepted(ctx, item.Event, item.Coordinate, graspci.Provenance{Relay: item.SourceRelay, PlacementGeneration: item.PlacementGeneration})
+			})
+			client := parityRelayClient
+			if client == nil {
+				client = relay.NewClient(nil)
+			}
+			dialer, err := openCIOutboxDialer(cfg, embeddedRelayURL, client)
+			if err != nil {
+				logger.Error("failed to initialize CI relay transport", "error", err)
+				os.Exit(1)
+			}
+			if inbox != nil {
+				for _, endpoint := range inbox.Relays {
+					admissionDone.Go(func() {
+						if err := inbox.Listen(ctx, client, endpoint, ciIntake.PublicKey); err != nil && ctx.Err() == nil {
+							logger.Error("CI secret inbox listener stopped")
+							cancel()
+						}
+					})
+				}
+			}
+			admissionDone.Go(func() {
+				if err := graspci.RunGiteaStatusOutbox(ctx, ciLedger, giteaClient, ciStatusPlacement(st)); err != nil && ctx.Err() == nil {
+					logger.Error("CI status delivery worker failed", "error", err)
+					cancel()
+				}
+			})
+			admissionDone.Go(func() {
+				if err := graspci.RunRelayOutbox(ctx, ciLedger, dialer, nil); err != nil && ctx.Err() == nil {
+					logger.Error("CI relay delivery worker failed", "error", err)
+					cancel()
+				}
+			})
 		}
 		if cfg.GRASP02Enabled || cfg.GRASPCIEnabled {
 			consume("user-grasp-lists", func(ctx context.Context, item repoadmission.FeedItem) error {

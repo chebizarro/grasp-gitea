@@ -49,8 +49,9 @@ type WorkflowIntent struct {
 }
 
 type IntakeLedger interface {
-	Queue(context.Context, store.ParityCIRun, []store.ParityCIPublish) (bool, error)
+	QueueWithStatus(context.Context, store.ParityCIRun, []store.ParityCIPublish, *store.CIStatusIntent) (bool, error)
 	AppendStandingControl(context.Context, store.ParityCIControl) (bool, error)
+	AppendManualControl(context.Context, store.ParityCIControl) (bool, error)
 	Run(context.Context, string) (store.ParityCIRunSnapshot, bool, error)
 	CancelRun(context.Context, string, int64, store.ParityCIControl) (bool, error)
 }
@@ -67,6 +68,8 @@ type Coordinator struct {
 	OwnsAllocation func(context.Context, nostr.ID) (bool, error)
 	ReceiveSecret  func(context.Context, nostr.Event, string) error
 	Now            func() time.Time
+	StatusPrefix   string
+	PrepareQueued  func(context.Context, Trigger, WorkflowIntent, string) ([]store.ParityCIPublish, error)
 }
 
 func (c *Coordinator) now() time.Time {
@@ -207,6 +210,9 @@ func (c *Coordinator) handleControl(ctx context.Context, ev nostr.Event, provena
 			if !scope.Maintainers[author] {
 				continue
 			}
+			if _, err := c.Ledger.AppendManualControl(ctx, value); err != nil {
+				return err
+			}
 			if err := c.queue(ctx, Trigger{Event: ev, Coordinate: coord, Provenance: provenance, Manual: &control}); err != nil {
 				return err
 			}
@@ -233,7 +239,19 @@ func (c *Coordinator) queue(ctx context.Context, trigger Trigger) error {
 		domain, _ := json.Marshal([]string{c.PublicKey.Hex(), coordinate, eventID, p.Commit, p.Path, p.SHA256, p.Family})
 		digest := sha256.Sum256(domain)
 		id := hex.EncodeToString(digest[:])
-		if _, err := c.Ledger.Queue(ctx, store.ParityCIRun{RunID: id, ClaimKey: "nip-c1:" + id, Coordinate: coordinate, TriggerID: eventID, Commit: p.Commit, WorkflowPath: p.Path, WorkflowSHA256: p.SHA256, Family: p.Family, Backend: p.Backend, Binding: string(p.Binding), Plan: string(p.Plan)}, nil); err != nil {
+		run := store.ParityCIRun{RunID: id, ClaimKey: "nip-c1:" + id, Coordinate: coordinate, TriggerID: eventID, Commit: p.Commit, WorkflowPath: p.Path, WorkflowSHA256: p.SHA256, Family: p.Family, Backend: p.Backend, Binding: string(p.Binding), Plan: string(p.Plan)}
+		status, err := statusIntent(store.ParityCIRunSnapshot{ParityCIRun: run, State: "queued"}, c.StatusPrefix, "")
+		if err != nil {
+			return err
+		}
+		var publications []store.ParityCIPublish
+		if c.PrepareQueued != nil {
+			publications, err = c.PrepareQueued(ctx, trigger, p, id)
+			if err != nil {
+				return err
+			}
+		}
+		if _, err := c.Ledger.QueueWithStatus(ctx, run, publications, status); err != nil {
 			return err
 		}
 	}

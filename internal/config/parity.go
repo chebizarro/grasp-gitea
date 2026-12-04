@@ -566,3 +566,20 @@ func parityContains(parent, child string) bool {
 	rel, err := filepath.Rel(parent, child)
 	return err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(os.PathSeparator))
 }
+
+// OpenCICoordinatorSigner reopens the exact signer validated during boot.
+func (p ParityConfig) OpenCICoordinatorSigner() (nostr.SecretKey, error) {
+	const role = "GRASP_CI_COORDINATOR_SIGNER_FILE"
+	info, err := os.Lstat(p.GRASPCICoordinatorSignerFile)
+	if err != nil || !info.Mode().IsRegular() || info.Mode().Perm()&0o077 != 0 {
+		return nostr.SecretKey{}, fmt.Errorf("invalid %s", role)
+	}
+	signer, err := readParitySigner(role, p.GRASPCICoordinatorSignerFile, info)
+	if err != nil {
+		return nostr.SecretKey{}, err
+	}
+	if signer.Public() != p.ciCoordinatorPub {
+		return nostr.SecretKey{}, fmt.Errorf("%s changed after boot validation", role)
+	}
+	return signer, nil
+}

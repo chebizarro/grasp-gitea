@@ -44,7 +44,7 @@ func (s *ParityCILedger) DueRelayDeliveries(ctx context.Context, limit int) ([]R
 		return nil, errors.New("CI delivery batch must be between 1 and 128")
 	}
 	c := s.claims
-	rows, err := c.db.QueryContext(ctx, c.query(`SELECT event_id,destination,payload,attempts FROM ci_outbox WHERE event_id IS NOT NULL AND acknowledged_at IS NULL AND next_attempt_at<=DB_NOW ORDER BY next_attempt_at,event_id,destination LIMIT $1`), limit)
+	rows, err := c.db.QueryContext(ctx, c.query(`SELECT event_id,destination,payload,attempts FROM ci_outbox WHERE event_id IS NOT NULL AND acknowledged_at IS NULL AND (error_code IS NULL OR error_code<>'relay_policy_refused') AND next_attempt_at<=DB_NOW ORDER BY next_attempt_at,event_id,destination LIMIT $1`), limit)
 	if err != nil {
 		return nil, err
 	}
@@ -64,7 +64,7 @@ func (s *ParityCILedger) DueRelayDeliveries(ctx context.Context, limit int) ([]R
 // WebSocket connection lifetime.
 func (s *ParityCILedger) NextRelayDelivery(ctx context.Context) (time.Time, bool, error) {
 	var ms sql.NullInt64
-	err := s.claims.db.QueryRowContext(ctx, `SELECT MIN(next_attempt_at) FROM ci_outbox WHERE event_id IS NOT NULL AND acknowledged_at IS NULL`).Scan(&ms)
+	err := s.claims.db.QueryRowContext(ctx, `SELECT MIN(next_attempt_at) FROM ci_outbox WHERE event_id IS NOT NULL AND acknowledged_at IS NULL AND (error_code IS NULL OR error_code<>'relay_policy_refused')`).Scan(&ms)
 	if err != nil || !ms.Valid {
 		return time.Time{}, false, err
 	}
@@ -84,4 +84,22 @@ func (s *ParityCILedger) RescheduleRelayDelivery(ctx context.Context, d RelayDel
 	}
 	c := s.claims
 	return ciChanged(c.db.ExecContext(ctx, c.query(`UPDATE ci_outbox SET next_attempt_at=DB_NOW+$1,attempts=attempts+1,error_code='relay_not_acknowledged' WHERE event_id=$2 AND destination=$3 AND attempts=$4 AND acknowledged_at IS NULL`), delay.Milliseconds(), d.EventID, d.Destination, d.Attempts))
+}
+
+// ParkRelayDelivery preserves the signed payload and leaves the delivery
+// unacknowledged. A later exact positive OK can still win a racing refusal.
+func (s *ParityCILedger) ParkRelayDelivery(ctx context.Context, d RelayDelivery) (bool, error) {
+	c := s.claims
+	return ciChanged(c.db.ExecContext(ctx, c.query(`UPDATE ci_outbox SET attempts=attempts+1,error_code='relay_policy_refused'
+ WHERE event_id=$1 AND destination=$2 AND attempts=$3 AND acknowledged_at IS NULL`), d.EventID, d.Destination, d.Attempts))
+}
+
+// CooldownRelayDestination applies a relay's rate limit to all its remaining
+// deliveries, without treating refusal as acknowledgement or changing bytes.
+func (s *ParityCILedger) CooldownRelayDestination(ctx context.Context, destination string, delay time.Duration) error {
+	c := s.claims
+	_, err := c.db.ExecContext(ctx, c.query(`UPDATE ci_outbox SET next_attempt_at=DB_NOW+$1,error_code='relay_rate_limited'
+ WHERE destination=$2 AND event_id IS NOT NULL AND acknowledged_at IS NULL
+ AND (error_code IS NULL OR error_code<>'relay_policy_refused') AND next_attempt_at<DB_NOW+$1`), delay.Milliseconds(), destination)
+	return err
 }

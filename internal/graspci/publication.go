@@ -7,6 +7,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"github.com/coder/websocket"
+	"strings"
 	"time"
 
 	"fiatjaf.com/nostr"
@@ -15,7 +17,13 @@ import (
 	"github.com/sharegap/grasp-gitea/internal/store"
 )
 
+type RelayDialer interface {
+	Connect(context.Context, string) (*relay.Session, error)
+}
+
 type RelayOutbox interface {
+	CooldownRelayDestination(context.Context, string, time.Duration) error
+	ParkRelayDelivery(context.Context, store.RelayDelivery) (bool, error)
 	DueRelayDeliveries(context.Context, int) ([]store.RelayDelivery, error)
 	NextRelayDelivery(context.Context) (time.Time, bool, error)
 	AckRelayDelivery(context.Context, store.RelayDelivery) (bool, error)
@@ -25,7 +33,7 @@ type RelayOutbox interface {
 // RunRelayOutbox delivers exact stored bytes through the W2 session. The
 // bounded database rescan also finds writes made by a different bridge that
 // died before signalling. It performs no periodic relay history requests.
-func RunRelayOutbox(ctx context.Context, ledger RelayOutbox, client *relay.Client, wake <-chan struct{}) error {
+func RunRelayOutbox(ctx context.Context, ledger RelayOutbox, client RelayDialer, wake <-chan struct{}) error {
 	for ctx.Err() == nil {
 		batch, err := ledger.DueRelayDeliveries(ctx, 32)
 		if err != nil {
@@ -59,8 +67,10 @@ func RunRelayOutbox(ctx context.Context, ledger RelayOutbox, client *relay.Clien
 	return ctx.Err()
 }
 
-func deliverRelayBatch(ctx context.Context, ledger RelayOutbox, client *relay.Client, batch []store.RelayDelivery) error {
+func deliverRelayBatch(ctx context.Context, ledger RelayOutbox, client RelayDialer, batch []store.RelayDelivery) error {
 	sessions := make(map[string]*relay.Session)
+	failures := make(map[string]error)
+	cooling := make(map[string]bool)
 	defer func() {
 		for _, session := range sessions {
 			if session != nil {
@@ -69,6 +79,9 @@ func deliverRelayBatch(ctx context.Context, ledger RelayOutbox, client *relay.Cl
 		}
 	}()
 	for _, item := range batch {
+		if cooling[item.Destination] {
+			continue
+		}
 		if err := ctx.Err(); err != nil {
 			return err
 		}
@@ -82,9 +95,11 @@ func deliverRelayBatch(ctx context.Context, ledger RelayOutbox, client *relay.Cl
 			session, err = client.Connect(ctx, item.Destination)
 			if err != nil {
 				session = nil
+				failures[item.Destination] = err
 			}
 			sessions[item.Destination] = session
 		}
+		failure := failures[item.Destination]
 		if session != nil {
 			ack, err := session.PublishSignedJSON(ctx, item.Payload)
 			if err == nil && ack.OK {
@@ -93,8 +108,22 @@ func deliverRelayBatch(ctx context.Context, ledger RelayOutbox, client *relay.Cl
 				}
 				continue
 			}
+			failure = err
+		}
+		if terminalRelayFailure(failure) {
+			if _, err := ledger.ParkRelayDelivery(ctx, item); err != nil {
+				return err
+			}
+			continue
 		}
 		delay := 5 * time.Second << min(item.Attempts, 6)
+		if relay.RateLimited(failure) {
+			cooling[item.Destination] = true
+			if err := ledger.CooldownRelayDestination(ctx, item.Destination, max(delay, 65*time.Second)); err != nil {
+				return err
+			}
+			continue
+		}
 		if _, err := ledger.RescheduleRelayDelivery(ctx, item, delay); err != nil {
 			return err
 		}
@@ -131,4 +160,12 @@ func (c *Coordinator) ReplayRepositoryControls(ctx context.Context, session *rel
 			}
 		}
 	}
+}
+
+func terminalRelayFailure(err error) bool {
+	if relay.ParkPeer(err) || websocket.CloseStatus(err) == websocket.StatusPolicyViolation {
+		return true
+	}
+	var refusal *relay.Refusal
+	return errors.As(err, &refusal) && strings.HasPrefix(refusal.Reason, "invalid:")
 }
