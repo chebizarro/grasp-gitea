@@ -90,7 +90,8 @@ func (s *SQLiteStore) AdmissionIntents(ctx context.Context) ([]AdmissionRecord, 
 
 // WriteAdmission atomically records a hold or an intent and the associated
 // visibility suppression. The caller owns the LMDB writer until finalization.
-func (s *SQLiteStore) WriteAdmission(ctx context.Context, a AdmissionRecord, hold *PurgatoryEvent, suppress []string, hydrateAt ...time.Time) error {
+func (s *SQLiteStore) WriteAdmission(ctx context.Context, a AdmissionRecord, hold *PurgatoryEvent, suppress []string, hydrateAt ...time.Time) (err error) {
+	defer func() { err = retryableAdmissionStorage(err) }()
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
@@ -190,7 +191,8 @@ func (s *SQLiteStore) AdmissionPredecessors(ctx context.Context, id string) ([]s
 	return ids, rows.Err()
 }
 
-func (s *SQLiteStore) AbortAdmission(ctx context.Context, id string, present []string) error {
+func (s *SQLiteStore) AbortAdmission(ctx context.Context, id string, present []string) (err error) {
+	defer func() { err = retryableAdmissionStorage(err) }()
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
@@ -226,7 +228,8 @@ func (s *SQLiteStore) AbortAdmission(ctx context.Context, id string, present []s
 	return tx.Commit()
 }
 
-func (s *SQLiteStore) FinishAdmission(ctx context.Context, a AdmissionRecord, backfill bool) error {
+func (s *SQLiteStore) FinishAdmission(ctx context.Context, a AdmissionRecord, backfill bool) (err error) {
+	defer func() { err = retryableAdmissionStorage(err) }()
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
@@ -283,7 +286,8 @@ func (s *SQLiteStore) FinishAdmission(ctx context.Context, a AdmissionRecord, ba
 	return tx.Commit()
 }
 
-func (s *SQLiteStore) ExpireAdmissionHold(ctx context.Context, id string) error {
+func (s *SQLiteStore) ExpireAdmissionHold(ctx context.Context, id string) (err error) {
+	defer func() { err = retryableAdmissionStorage(err) }()
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err

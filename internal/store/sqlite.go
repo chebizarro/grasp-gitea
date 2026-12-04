@@ -246,7 +246,11 @@ func (s *SQLiteStore) WithTenantLock(ctx context.Context, host string, fn func(c
 }
 
 func Open(path string) (*SQLiteStore, error) {
-	db, err := sql.Open("sqlite3", path)
+	dsn, err := sqliteStoreDSN(path)
+	if err != nil {
+		return nil, fmt.Errorf("parse sqlite connection options: %w", err)
+	}
+	db, err := sql.Open("sqlite3", dsn)
 	if err != nil {
 		return nil, fmt.Errorf("open sqlite: %w", err)
 	}
