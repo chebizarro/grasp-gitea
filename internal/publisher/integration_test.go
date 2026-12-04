@@ -213,7 +213,7 @@ func TestRepublishForGiteaRepoEnqueuesOwnerSignedStateWhenGrantPresent(t *testin
 		t.Fatalf("outbox enqueue calls = %d, want 1", len(outbox.calls))
 	}
 	call := outbox.calls[0]
-	if call.kind != relaypkg.KindRepositoryState {
+	if call.kind != int(relaypkg.KindRepositoryState) {
 		t.Fatalf("enqueued kind = %d, want %d", call.kind, relaypkg.KindRepositoryState)
 	}
 	if call.authorPubkey != ownerPub {
@@ -505,13 +505,13 @@ func (tr *testRelay) query(t *testing.T, filter nostr.Filter) []*nostr.Event {
 	return events
 }
 
-func (tr *testRelay) savedEventsByKind(kind int) []*nostr.Event {
+func (tr *testRelay) savedEventsByKind(kind nostr.Kind) []*nostr.Event {
 	tr.mu.Lock()
 	defer tr.mu.Unlock()
 
 	out := make([]*nostr.Event, 0)
 	for _, ev := range tr.saved {
-		if int(ev.Kind) == kind {
+		if ev.Kind == kind {
 			out = append(out, cloneEvent(ev))
 		}
 	}

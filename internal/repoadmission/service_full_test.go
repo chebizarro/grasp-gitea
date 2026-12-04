@@ -68,6 +68,44 @@ func queryIDs(t *testing.T, s *Service, f nostr.Filter, want ...nostr.ID) {
 	}
 }
 
+func TestAdmissionPlannerSnapshotThenFeed(t *testing.T) {
+	ctx := t.Context()
+	db, raw := openAdmission(t, t.TempDir())
+	defer db.Close()
+	defer raw.Close()
+	s := New(db, raw, acceptedCoordinate, nil)
+	old := signed(t, nostr.KindRepositoryAnnouncement, 100, 1, nostr.Tag{"d", "repo"})
+	next := signed(t, nostr.KindRepositoryAnnouncement, 101, 1, nostr.Tag{"d", "repo"})
+	submit(t, s, old, true)
+	const consumer = "snapshot-fixture"
+	var snapshot []nostr.ID
+	if err := s.BootstrapConsumer(ctx, consumer, nostr.Filter{Kinds: []nostr.Kind{old.Kind}}, func(e nostr.Event, coord string) {
+		if coord != coordinate(old.PubKey, "repo").String() {
+			t.Errorf("unbound snapshot event: %q", coord)
+		}
+		snapshot = append(snapshot, e.ID)
+	}); err != nil || len(snapshot) != 1 || snapshot[0] != old.ID {
+		t.Fatalf("snapshot %v: %v", snapshot, err)
+	}
+	submit(t, s, next, true)
+	for _, want := range []struct {
+		id      nostr.ID
+		visible bool
+	}{{old.ID, false}, {next.ID, true}} {
+		if err := s.consume(ctx, consumer, func(_ context.Context, got FeedItem) error {
+			if got.EventID != want.id.Hex() || got.Visible != want.visible {
+				t.Fatalf("feed row %+v; want %+v", got, want)
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := s.consume(ctx, consumer, func(context.Context, FeedItem) error { return errors.New("unexpected extra row") }); !errors.Is(err, errFeedEmpty) {
+		t.Fatalf("feed not caught up: %v", err)
+	}
+}
+
 func TestAdmissionCrashRecovery(t *testing.T) {
 	for _, at := range []string{"before-intent", "intent", "lmdb", "finalize"} {
 		t.Run(at, func(t *testing.T) {

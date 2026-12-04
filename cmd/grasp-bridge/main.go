@@ -336,6 +336,15 @@ func main() {
 		logger.Error("invalid parity configuration", "error", err)
 		os.Exit(1)
 	}
+	var parityRelayClient *relay.Client
+	if cfg.GRASP02Enabled {
+		serviceKey, err := cfg.OpenServiceSigner()
+		if err != nil {
+			logger.Error("cannot start parity relay session signer", "error", err)
+			os.Exit(1)
+		}
+		parityRelayClient = relay.NewClient(func(ev *nostr.Event) error { return ev.Sign(serviceKey) })
+	}
 	seedImport, seededFromEnv := policies.SeedImport()
 	if seededFromEnv {
 		logger.Info("authorized environment policy seed persisted", "audit_id", seedImport.AuditID, "authorized_by", seedImport.AuthorizedBy, "considered_variables", seedImport.ConsideredVariables)
@@ -783,6 +792,14 @@ func main() {
 
 	var admissionDone sync.WaitGroup
 	if admission != nil {
+		if parityRelayClient != nil {
+			admissionDone.Go(func() {
+				if err := proactiveSyncSvc.RunSubscriptions(ctx, parityRelayClient, admission, st, embeddedRelayURL, cfg.GraspRelayURL); err != nil && ctx.Err() == nil {
+					logger.Error("parity relay planner failed", "error", err)
+					cancel()
+				}
+			})
+		}
 		consume := func(name string, fn func(context.Context, repoadmission.FeedItem) error) {
 			admissionDone.Add(1)
 			go func() { defer admissionDone.Done(); admission.RunConsumer(ctx, name, logger, fn) }()
@@ -810,7 +827,13 @@ func main() {
 				if !provisionerSvc.IsListedAnnouncement(item.Event) {
 					return nil
 				}
-				return provisionerSvc.HandleAnnouncementEvent(ctx, &item.Event, item.SourceRelay)
+				if err := provisionerSvc.HandleAnnouncementEvent(ctx, &item.Event, item.SourceRelay); err != nil {
+					return err
+				}
+				if parityRelayClient != nil {
+					admission.NotifySyncPrerequisiteChange()
+				}
+				return nil
 			case relay.KindRepositoryState:
 				return admission.WithCurrentState(ctx, item, func(path string) error {
 					return proactiveSyncSvc.ApplyAdmittedState(ctx, path, item.Event)

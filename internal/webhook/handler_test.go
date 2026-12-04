@@ -646,7 +646,7 @@ func TestPR_UnlinkedContributorPersistsPendingWhenSignerEnabled(t *testing.T) {
 func TestActorBackfillerEnqueuesPendingRowsAndDeletesThem(t *testing.T) {
 	_, _, st := newTestHandler(t, "")
 	ctx := context.Background()
-	unsigned := nostr.Event{Kind: KindIssue, CreatedAt: nostr.Timestamp(123), Tags: nostr.Tags{{"subject", "Backfill me"}}, Content: "body"}
+	unsigned := nostr.Event{Kind: nostr.Kind(KindIssue), CreatedAt: nostr.Timestamp(123), Tags: nostr.Tags{{"subject", "Backfill me"}}, Content: "body"}
 	b, err := json.Marshal(unsigned)
 	if err != nil {
 		t.Fatal(err)
@@ -792,7 +792,7 @@ func TestPR_SynchronizedEmitsTipUpdateAndCloseEmitsStatus(t *testing.T) {
 		t.Fatalf("after synchronized queued = %d, want open + update: %#v", len(queued), queued)
 	}
 	update := queued[1].event
-	if update.Kind != KindPRUpdate {
+	if update.Kind != nostr.Kind(KindPRUpdate) {
 		t.Fatalf("synchronized emitted kind %d, want %d", update.Kind, KindPRUpdate)
 	}
 	requireTag(t, &update, "a", fmt.Sprintf("30617:%s:%s", testPubkeyHex, testRepoID))
@@ -815,7 +815,7 @@ func TestPR_SynchronizedEmitsTipUpdateAndCloseEmitsStatus(t *testing.T) {
 		t.Fatalf("after close queued = %d, want open + update + status: %#v", len(queued), queued)
 	}
 	status := queued[2].event
-	if status.Kind != KindStatusClosed {
+	if status.Kind != nostr.Kind(KindStatusClosed) {
 		t.Fatalf("close emitted kind %d, want %d", status.Kind, KindStatusClosed)
 	}
 	requireTag(t, &status, "e", root.ID.Hex(), "", "root")
@@ -879,7 +879,7 @@ func TestIssueCommentEmitsNIP22ThreadedComment(t *testing.T) {
 		t.Fatalf("queued = %d, want issue + comment: %#v", len(queued), queued)
 	}
 	cm := queued[1].event
-	if cm.Kind != KindComment {
+	if cm.Kind != nostr.Kind(KindComment) {
 		t.Fatalf("comment kind = %d, want %d", cm.Kind, KindComment)
 	}
 	if cm.Content != "plain comment" {
@@ -1316,7 +1316,7 @@ func TestPatchPush_DifferingRelayTipRejected(t *testing.T) {
 	h, fake, st := newTestHandler(t, "")
 	seedMapping(t, st)
 	fake.fetchResult = &nostr.Event{
-		Kind: KindPatch,
+		Kind: nostr.Kind(KindPatch),
 		Tags: nostr.Tags{{"c", "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}},
 	}
 	mapping, err := st.GetMappingByGiteaRepoID(context.Background(), testGiteaID)
@@ -1343,7 +1343,7 @@ func TestPatchPush_DifferingRelayTipRejected(t *testing.T) {
 func TestPatchPush_AttributesPatchAuthor(t *testing.T) {
 	h, fake, st := newTestHandler(t, "")
 	seedMapping(t, st)
-	fake.fetchResult = &nostr.Event{Kind: KindPatch, PubKey: nostr.MustPubKeyFromHex(testPatchAuthorHex)}
+	fake.fetchResult = &nostr.Event{Kind: nostr.Kind(KindPatch), PubKey: nostr.MustPubKeyFromHex(testPatchAuthorHex)}
 
 	post(t, h, "push", patchPush(testPatchEventID), "")
 

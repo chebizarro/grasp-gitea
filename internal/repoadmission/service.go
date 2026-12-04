@@ -93,6 +93,15 @@ func New(ledger *store.SQLiteStore, backend Backend, policy Policy, placement Pl
 
 var ErrRejected = errors.New("admission rejected")
 
+// ErrPrerequisite marks sync refusals that may be accepted after a mapping or
+// referenced event appears. It is still a rejection for the current attempt.
+var ErrPrerequisite = errors.New("admission prerequisite unavailable")
+
+type prerequisite string
+
+func (e prerequisite) Error() string   { return string(e) }
+func (e prerequisite) Unwrap() []error { return []error{ErrRejected, ErrPrerequisite} }
+
 type rejected string
 
 func (e rejected) Error() string { return string(e) }

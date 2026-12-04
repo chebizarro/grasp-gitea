@@ -550,7 +550,7 @@ func hiveGitOutput(t *testing.T, dir string, args ...string) string {
 	return string(out)
 }
 
-func signedHiveEvent(t *testing.T, priv string, kind int, tags nostr.Tags, content string) *nostr.Event {
+func signedHiveEvent(t *testing.T, priv string, kind nostr.Kind, tags nostr.Tags, content string) *nostr.Event {
 	t.Helper()
 	pub, err := derivePubHex(priv)
 	if err != nil {

@@ -38,6 +38,42 @@ func (s *Service) feedWake() <-chan struct{} {
 	return s.changed
 }
 
+// BootstrapConsumer installs a local snapshot and durable replay boundary under
+// the admission writer gate. Do not perform network I/O in visit.
+func (s *Service) BootstrapConsumer(ctx context.Context, name string, f nostr.Filter, visit func(nostr.Event, string)) error {
+	s.writer.Lock()
+	defer s.writer.Unlock()
+	seq, err := s.ledger.AdmissionFeedHead(ctx)
+	if err != nil {
+		return err
+	}
+	var lookupErr error
+	if err := s.WalkVisible(ctx, f, func(ev nostr.Event) bool {
+		var coord string
+		var visible bool
+		coord, visible, lookupErr = s.Visible(ctx, ev)
+		if visible {
+			visit(ev, coord)
+		}
+		return lookupErr == nil
+	}); err != nil {
+		return err
+	}
+	if lookupErr != nil {
+		return lookupErr
+	}
+	return s.ledger.AckAdmissionFeed(ctx, name, seq)
+}
+
+// SyncPrerequisiteChanges returns a notification closed when admission or
+// repository provisioning may have satisfied a pending sync prerequisite.
+// Subscribe before evaluating the event or retained page to avoid a lost wake.
+func (s *Service) SyncPrerequisiteChanges() <-chan struct{} { return s.feedWake() }
+
+// NotifySyncPrerequisiteChange wakes consumers after a mapping becomes usable
+// outside the admission transaction. It does not acknowledge any feed item.
+func (s *Service) NotifySyncPrerequisiteChange() { s.signalFeed() }
+
 var errFeedEmpty = errors.New("accepted feed caught up")
 
 func (s *Service) RunConsumer(ctx context.Context, name string, logger *slog.Logger, handle func(context.Context, FeedItem) error) {

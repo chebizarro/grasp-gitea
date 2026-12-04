@@ -289,7 +289,7 @@ func (q *fakeRelayQueries) query(_ context.Context, _ string, filter nostr.Filte
 	return nil, nil
 }
 
-func filterHasKind(filter nostr.Filter, kind int) bool {
+func filterHasKind(filter nostr.Filter, kind nostr.Kind) bool {
 	for _, k := range filter.Kinds {
 		if k == nostr.Kind(kind) {
 			return true
@@ -529,7 +529,7 @@ func TestNormalizeSyncIntervalClampsAboveOneHour(t *testing.T) {
 	}
 }
 
-func signedTestEvent(t *testing.T, priv string, kind int, tags nostr.Tags) *nostr.Event {
+func signedTestEvent(t *testing.T, priv string, kind nostr.Kind, tags nostr.Tags) *nostr.Event {
 	t.Helper()
 	pub, err := derivePubHex(priv)
 	if err != nil {

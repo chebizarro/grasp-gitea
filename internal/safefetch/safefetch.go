@@ -55,6 +55,13 @@ var deniedPrefixes = []netip.Prefix{
 // transport dials a previously validated literal address, so a second,
 // unvalidated DNS lookup cannot bypass the guard. Callers should additionally
 // use request contexts or set Client.Timeout for workload-specific deadlines.
+// PublicDialContext resolves, validates, and pins the literal address for a
+// public outbound dial. WebSocket clients must also forbid redirects and proxies.
+func PublicDialContext(ctx context.Context, network, address string) (net.Conn, error) {
+	g := guard{resolver: net.DefaultResolver, dialer: net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}}
+	return g.dialContext(ctx, network, address)
+}
+
 func NewClient() *http.Client {
 	return newClient(net.DefaultResolver)
 }

@@ -1,0 +1,736 @@
+package proactivesync
+
+import (
+	"cmp"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"log/slog"
+	"maps"
+	"slices"
+	"strings"
+	"sync"
+	"time"
+
+	"fiatjaf.com/nostr"
+	"github.com/sharegap/grasp-gitea/internal/nostrauthz"
+	"github.com/sharegap/grasp-gitea/internal/nostrstate"
+	"github.com/sharegap/grasp-gitea/internal/relay"
+	"github.com/sharegap/grasp-gitea/internal/repoadmission"
+)
+
+const maxActiveRelayPeers = 16
+const maxActiveFiltersPerPeer = 16
+
+const plannerConsumer = "relay-subscriptions-v1"
+const filterChunk = 32
+
+var anchorKinds = []nostr.Kind{
+	relay.KindPatch, relay.KindPROpen, relay.KindPRUpdate, relay.KindIssue, relay.KindStatusOpen,
+	relay.KindStatusApplied, relay.KindStatusClosed, relay.KindStatusDraft, relay.KindNIP22Comment, relay.KindNIP32Label,
+}
+
+func isPlannerKind(k nostr.Kind) bool {
+	return k == relay.KindRepositoryAnnouncement || slices.Contains(anchorKinds, k)
+}
+
+type acceptedTarget struct {
+	event      nostr.Event
+	coordinate string
+}
+type filtersByKey map[string]nostr.Filter
+
+func fingerprint(filter nostr.Filter) string {
+	f := filter.Clone()
+	slices.Sort(f.Kinds)
+	slices.SortFunc(f.Authors, func(a, b nostr.PubKey) int { return cmp.Compare(a.Hex(), b.Hex()) })
+	// nostr's generated serializer iterates the tag map. Planner filters use
+	// exactly one tag key (or none), making this wire representation stable.
+	for _, v := range f.Tags {
+		slices.Sort(v)
+	}
+	sum := sha256.Sum256([]byte(f.String()))
+	return hex.EncodeToString(sum[:])
+}
+
+func planSubscriptions(index map[string]acceptedTarget, excluded map[string]bool) map[string]filtersByKey {
+	out := make(map[string]filtersByKey)
+	announcements := make(map[string][]nostr.Event)
+	threads := make(map[string][]string)
+	for id, item := range index {
+		if item.coordinate == "" {
+			continue
+		}
+		if item.event.Kind == relay.KindRepositoryAnnouncement {
+			announcements[item.coordinate] = append(announcements[item.coordinate], item.event)
+		} else {
+			threads[item.coordinate] = append(threads[item.coordinate], id)
+		}
+	}
+	type relationships struct {
+		addresses, threads []string
+		authors            []nostr.PubKey
+	}
+	relations := make(map[string]*relationships)
+	for key, events := range announcements {
+		coord, err := nostrauthz.ParseRepositoryCoordinate(key)
+		if err != nil {
+			continue
+		}
+		authors, err := nostrstate.Maintainers(events, coord.OwnerPubkey, coord.RepoID)
+		if err != nil {
+			authors = nil
+		}
+		keys := []nostr.PubKey{}
+		for _, author := range append(authors, coord.OwnerPubkey) {
+			if pk, err := nostr.PubKeyFromHex(author); err == nil {
+				keys = append(keys, pk)
+			}
+		}
+		slices.SortFunc(keys, func(a, b nostr.PubKey) int { return cmp.Compare(a.Hex(), b.Hex()) })
+		keys = slices.Compact(keys)
+		peers := make(map[string]bool)
+		for _, ev := range events {
+			for _, tag := range ev.Tags {
+				if len(tag) > 1 && tag[0] == "relays" {
+					for _, raw := range tag[1:] {
+						if endpoint, err := relay.NormalizeEndpoint(raw); err == nil && !excluded[endpoint] {
+							peers[endpoint] = true
+						}
+					}
+				}
+			}
+		}
+		for endpoint := range peers {
+			filters := out[endpoint]
+			if filters == nil {
+				filters = make(filtersByKey)
+				out[endpoint] = filters
+			}
+			for chunk := range slices.Chunk(keys, filterChunk) {
+				f := nostr.Filter{Kinds: []nostr.Kind{relay.KindRepositoryAnnouncement, relay.KindRepositoryState}, Authors: chunk, Tags: nostr.TagMap{"d": {coord.RepoID}}}
+				filters[fingerprint(f)] = f
+			}
+			r := relations[endpoint]
+			if r == nil {
+				r = &relationships{}
+				relations[endpoint] = r
+			}
+			r.authors = append(r.authors, keys...)
+			r.addresses = append(r.addresses, key)
+			for _, ev := range events {
+				r.addresses = append(r.addresses, (nostrauthz.RepositoryCoordinate{OwnerPubkey: ev.PubKey.Hex(), RepoID: ev.Tags.GetD()}).String())
+			}
+			r.threads = append(r.threads, threads[key]...)
+		}
+	}
+	for peer, rel := range relations {
+		filters := out[peer]
+		slices.SortFunc(rel.authors, func(a, b nostr.PubKey) int { return cmp.Compare(a.Hex(), b.Hex()) })
+		for authors := range slices.Chunk(slices.Compact(rel.authors), filterChunk) {
+			f := nostr.Filter{Kinds: []nostr.Kind{relay.KindUserGraspList}, Authors: authors}
+			filters[fingerprint(f)] = f
+		}
+		add := func(tag string, values []string) {
+			values = slices.Clone(values)
+			slices.Sort(values)
+			for chunk := range slices.Chunk(slices.Compact(values), filterChunk) {
+				f := nostr.Filter{Kinds: anchorKinds, Tags: nostr.TagMap{tag: chunk}}
+				filters[fingerprint(f)] = f
+			}
+		}
+		for _, tag := range []string{"a", "A"} {
+			add(tag, rel.addresses)
+		}
+		for _, tag := range []string{"e", "E"} {
+			add(tag, rel.threads)
+		}
+		add("q", slices.Concat(rel.addresses, rel.threads))
+	}
+	return out
+}
+
+type plannerClock struct {
+	now  func() time.Time
+	wait func(context.Context, time.Duration) error
+}
+
+func realWait(ctx context.Context, d time.Duration) error {
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+type peerTransport interface {
+	Probe(context.Context, string) (relay.Capabilities, error)
+	Connect(context.Context, string) (*relay.Session, error)
+}
+
+type subscriptionPlanner struct {
+	client                    peerTransport
+	admission                 *repoadmission.Service
+	store                     relay.FrontierStore
+	logger                    *slog.Logger
+	clock                     plannerClock
+	dialing, history, spacing chan struct{}
+	lastStart                 time.Time // protected by spacing
+	cacheMu                   sync.Mutex
+	accepted                  map[nostr.ID]bool
+	ring                      [8192]nostr.ID
+	ringNext                  int
+}
+
+// RunSubscriptions owns the parity transport. It is independent of the
+// legacy Git scheduler, and must be joined before closing the admission store.
+func (s *Service) RunSubscriptions(ctx context.Context, client *relay.Client, admission *repoadmission.Service, store relay.FrontierStore, self ...string) error {
+	p := &subscriptionPlanner{client: client, admission: admission, store: store, logger: s.logger, clock: plannerClock{time.Now, realWait}, dialing: make(chan struct{}, 8), history: make(chan struct{}, 8), spacing: make(chan struct{}, 1), accepted: make(map[nostr.ID]bool)}
+	return p.run(ctx, self)
+}
+
+func (p *subscriptionPlanner) run(ctx context.Context, self []string) error {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	excluded := make(map[string]bool)
+	for _, raw := range self {
+		if url, err := relay.NormalizeEndpoint(raw); err == nil {
+			excluded[url] = true
+		}
+	}
+	index := make(map[string]acceptedTarget)
+	var mu sync.Mutex
+	kinds := append(slices.Clone(anchorKinds), relay.KindRepositoryAnnouncement)
+	if err := p.admission.BootstrapConsumer(ctx, plannerConsumer, nostr.Filter{Kinds: kinds}, func(ev nostr.Event, coord string) { index[ev.ID.Hex()] = acceptedTarget{ev, coord} }); err != nil {
+		return err
+	}
+	changes := make(chan struct{}, 1)
+	feedDone := make(chan struct{})
+	go func() {
+		defer close(feedDone)
+		p.admission.RunConsumer(ctx, plannerConsumer, p.logger, func(ctx context.Context, item repoadmission.FeedItem) error {
+			ev := item.Event
+			if item.Visible && ev.ID.Hex() != item.EventID {
+				id, err := nostr.IDFromHex(item.EventID)
+				if err != nil {
+					return err
+				}
+				if err = p.admission.WalkVisible(ctx, nostr.Filter{IDs: []nostr.ID{id}}, func(e nostr.Event) bool { ev = e; return false }); err != nil {
+					return err
+				}
+			}
+			mu.Lock()
+			_, known := index[item.EventID]
+			changed := known || item.Visible && isPlannerKind(ev.Kind)
+			if changed {
+				if item.Visible && isPlannerKind(ev.Kind) {
+					index[item.EventID] = acceptedTarget{ev, item.Coordinate.String()}
+				} else {
+					delete(index, item.EventID)
+				}
+			}
+			mu.Unlock()
+			if changed {
+				select {
+				case changes <- struct{}{}:
+				default:
+				}
+			}
+			return nil
+		})
+	}()
+	peers := make(map[string]*relayPeer)
+	var lastDeferred scopeDeferral
+	defer func() {
+		cancel()
+		for _, peer := range peers {
+			<-peer.done
+		}
+		<-feedDone
+	}()
+	for {
+		mu.Lock()
+		desired := planSubscriptions(index, excluded)
+		mu.Unlock()
+		desired, deferred := admitScopes(desired)
+		if deferred != lastDeferred {
+			if deferred.count > 0 {
+				p.logger.Warn("parity relay scopes uncovered until capacity is available", "deferred", deferred.count, "sample_filters", deferred.sample[:min(deferred.count, len(deferred.sample))])
+			} else {
+				p.logger.Info("parity relay scope capacity restored")
+			}
+			lastDeferred = deferred
+		}
+		for endpoint, peer := range peers {
+			if _, ok := desired[endpoint]; !ok {
+				peer.stop()
+				<-peer.done
+				delete(peers, endpoint)
+			}
+		}
+		for endpoint, filters := range desired {
+			peer := peers[endpoint]
+			if peer == nil {
+				peerCtx, stop := context.WithCancel(ctx)
+				peer = &relayPeer{endpoint: endpoint, stop: stop, done: make(chan struct{}), changed: make(chan struct{}, 1)}
+				peers[endpoint] = peer
+				peer.set(filters)
+				go p.peerLoop(peerCtx, peer)
+			} else {
+				peer.set(filters)
+			}
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-changes:
+		}
+	}
+}
+
+type scopeDeferral struct {
+	count  int
+	sample [8]string
+}
+
+func (d *scopeDeferral) add(keys []string) {
+	if d.count < len(d.sample) {
+		copy(d.sample[d.count:], keys)
+	}
+	d.count += len(keys)
+}
+
+// Bound owned sessions and workers. Uncovered scopes remain eligible when
+// accepted topology frees capacity; we don't rotate healthy live REQs on a
+// timer. Report a bounded sample of uncovered filter fingerprints.
+func admitScopes(all map[string]filtersByKey) (map[string]filtersByKey, scopeDeferral) {
+	endpoints := slices.Sorted(maps.Keys(all))
+	selected := make(map[string]filtersByKey, min(len(endpoints), maxActiveRelayPeers))
+	var deferred scopeDeferral
+	for i, endpoint := range endpoints {
+		filters := all[endpoint]
+		if i >= maxActiveRelayPeers {
+			deferred.add(slices.Sorted(maps.Keys(filters)))
+			continue
+		}
+		keys := slices.SortedFunc(maps.Keys(filters), func(a, b string) int {
+			// Retain owner/state/list filters ahead of hot collaboration fan-out.
+			aa, bb := len(filters[a].Authors) > 0, len(filters[b].Authors) > 0
+			if aa != bb {
+				if aa {
+					return -1
+				}
+				return 1
+			}
+			return cmp.Compare(a, b)
+		})
+		active := make(filtersByKey, min(len(keys), maxActiveFiltersPerPeer))
+		for _, key := range keys[:min(len(keys), maxActiveFiltersPerPeer)] {
+			active[key] = filters[key]
+		}
+		deferred.add(keys[len(active):])
+		selected[endpoint] = active
+	}
+	return selected, deferred
+}
+
+type relayPeer struct {
+	endpoint string
+	stop     context.CancelFunc
+	done     chan struct{}
+	changed  chan struct{}
+	mu       sync.Mutex
+	filters  filtersByKey
+}
+
+func (r *relayPeer) current() filtersByKey { r.mu.Lock(); defer r.mu.Unlock(); return r.filters }
+func (r *relayPeer) set(f filtersByKey) {
+	r.mu.Lock()
+	same := len(f) == len(r.filters)
+	if same {
+		for k := range f {
+			if _, ok := r.filters[k]; !ok {
+				same = false
+				break
+			}
+		}
+	}
+	if !same {
+		r.filters = f
+		select {
+		case r.changed <- struct{}{}:
+		default:
+		}
+	}
+	r.mu.Unlock()
+}
+
+func permit(ctx context.Context, gate chan struct{}) error {
+	select {
+	case gate <- struct{}{}:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (p *subscriptionPlanner) paceStart(ctx context.Context) error {
+	if err := permit(ctx, p.spacing); err != nil {
+		return err
+	}
+	defer func() { <-p.spacing }()
+	if delay := p.lastStart.Add(250 * time.Millisecond).Sub(p.clock.now()); delay > 0 {
+		if err := p.clock.wait(ctx, delay); err != nil {
+			return err
+		}
+	}
+	p.lastStart = p.clock.now()
+	return ctx.Err()
+}
+
+func (p *subscriptionPlanner) connect(ctx context.Context, endpoint string) (*relay.Session, relay.Capabilities, error) {
+	var caps relay.Capabilities
+	if err := permit(ctx, p.dialing); err != nil {
+		return nil, caps, err
+	}
+	defer func() { <-p.dialing }()
+	if err := p.paceStart(ctx); err != nil {
+		return nil, caps, err
+	}
+	caps, err := p.client.Probe(ctx, endpoint)
+	if relay.RateLimited(err) {
+		return nil, caps, err
+	}
+	if slices.Contains(caps.Profiles, "GRASP-08") {
+		return nil, caps, &relay.Refusal{Reason: "restricted: peer is private"}
+	}
+	// NIP-11 can be absent; the transport still validates the dial and uses REQ.
+	if err := p.paceStart(ctx); err != nil {
+		return nil, caps, err
+	}
+	session, err := p.client.Connect(ctx, endpoint)
+	return session, caps, err
+}
+
+func (p *subscriptionPlanner) peerLoop(ctx context.Context, peer *relayPeer) {
+	defer close(peer.done)
+	backoff := 5 * time.Second
+	for ctx.Err() == nil {
+		before := peer.current()
+		session, caps, err := p.connect(ctx, peer.endpoint)
+		if err == nil {
+			started := p.clock.now()
+			err = p.runSession(ctx, peer, session, caps)
+			session.Close()
+			if p.clock.now().Sub(started) >= 5*time.Minute {
+				backoff = 5 * time.Second
+			}
+		}
+		if ctx.Err() != nil {
+			return
+		}
+		if relay.ParkPeer(err) {
+			p.logger.Warn("parity relay parked after policy refusal")
+			// Do not treat an outstanding startup notification as new work.
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				case <-peer.changed:
+				}
+				current := peer.current()
+				if len(current) != len(before) {
+					break
+				}
+				changed := false
+				for key := range current {
+					if _, ok := before[key]; !ok {
+						changed = true
+						break
+					}
+				}
+				if changed {
+					break
+				}
+			}
+			continue
+		}
+		delay := backoff
+		if relay.RateLimited(err) {
+			delay = max(delay, 65*time.Second)
+		}
+		p.logger.Warn("parity relay disconnected", "rate_limited", relay.RateLimited(err), "retry_in", delay)
+		if p.clock.wait(ctx, delay) != nil {
+			return
+		}
+		backoff = min(backoff*2, time.Hour)
+	}
+}
+
+func (p *subscriptionPlanner) runSession(ctx context.Context, peer *relayPeer, session *relay.Session, caps relay.Capabilities) error {
+	ctx, cancel := context.WithCancel(ctx)
+	var wg sync.WaitGroup
+	defer func() { cancel(); wg.Wait() }()
+	type worker struct {
+		stop context.CancelFunc
+		done chan struct{}
+	}
+	active := make(map[string]worker)
+	fail := make(chan error, 1)
+	peerHistory := make(chan struct{}, 1)
+	for {
+		desired := peer.current()
+		for key, worker := range active {
+			if _, ok := desired[key]; !ok {
+				worker.stop()
+				<-worker.done
+				delete(active, key)
+			}
+		}
+		for key, filter := range desired {
+			if _, ok := active[key]; !ok {
+				fc, stop := context.WithCancel(ctx)
+				done := make(chan struct{})
+				active[key] = worker{stop, done}
+				wg.Go(func() {
+					defer close(done)
+					if err := p.runFilter(fc, peer.endpoint, key, filter, session, caps, peerHistory); err != nil && fc.Err() == nil {
+						select {
+						case fail <- err:
+						default:
+						}
+					}
+				})
+			}
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-session.Done():
+			return session.Err()
+		case err := <-fail:
+			return err
+		case <-peer.changed:
+		}
+	}
+}
+
+func (p *subscriptionPlanner) runFilter(ctx context.Context, endpoint, key string, filter nostr.Filter, session *relay.Session, caps relay.Capabilities, peerHistory chan struct{}) error {
+	save := func(ctx context.Context, f relay.Frontier) error {
+		return p.store.SaveRelayFrontier(ctx, endpoint, key, f)
+	}
+	invalidate := func() error {
+		prev, err := p.store.LoadRelayFrontier(ctx, endpoint, key)
+		if err != nil {
+			return err
+		}
+		prev.HistoryComplete = false
+		prev.Since = 0
+		return save(ctx, prev)
+	}
+	if err := invalidate(); err != nil {
+		return err
+	}
+	process := func(ctx context.Context, ev nostr.Event) error { return p.process(ctx, endpoint, ev) }
+	pending := liveDeferrals{changes: p.admission.SyncPrerequisiteChanges, process: process}
+	live := filter.Clone()
+	live.LimitZero = true
+	openCtx, stopOpen := context.WithTimeout(ctx, 20*time.Second)
+	defer stopOpen()
+	sub, err := session.Subscribe(openCtx, live)
+	if err != nil {
+		return err
+	}
+	defer func() { sub.Close() }()
+	fallback := false
+	for {
+		frame, err := pending.next(openCtx, sub)
+		if err != nil {
+			return err
+		}
+		switch frame.Type {
+		case "EVENT":
+			if err = pending.handle(openCtx, frame); err != nil {
+				return err
+			}
+		case "CLOSED":
+			if !fallback && (strings.HasPrefix(frame.Reason, "invalid:") || strings.HasPrefix(frame.Reason, "unsupported:")) {
+				fallback = true
+				live.LimitZero = false
+				live.Limit = 64 // never exclude backdated live deliveries with a since filter
+				sub.Close()
+				next, err := session.Subscribe(openCtx, live)
+				if err != nil {
+					return err
+				}
+				sub = next
+			} else if err = sub.RetryAuth(openCtx, frame.Reason); err != nil {
+				return err
+			}
+		case "EOSE":
+			stopOpen()
+			reason, err := p.liveGeneration(ctx, sub, session, filter, caps, peerHistory, &pending, save, key)
+			if err != nil {
+				return err
+			}
+			if err = invalidate(); err != nil {
+				return err
+			}
+			openCtx, stopOpen = context.WithTimeout(ctx, 20*time.Second)
+			defer stopOpen()
+			if err = sub.RetryAuth(openCtx, reason); err != nil {
+				return err
+			}
+		}
+	}
+}
+
+// Each EOSE establishes a new live generation. A CLOSED ends that
+// generation, joins its history worker, and requires a new retained pass
+// after an authenticated REQ reestablishes live coverage.
+func (p *subscriptionPlanner) liveGeneration(ctx context.Context, sub *relay.Subscription, session *relay.Session, filter nostr.Filter, caps relay.Capabilities, peerHistory chan struct{}, pending *liveDeferrals, save func(context.Context, relay.Frontier) error, key string) (string, error) {
+	ctx, cancel := context.WithCancelCause(ctx)
+	done := make(chan struct{})
+	defer func() { cancel(context.Canceled); <-done }()
+	go func() {
+		defer close(done)
+		for ctx.Err() == nil {
+			changed := p.admission.SyncPrerequisiteChanges()
+			err := p.retainedPass(ctx, session, filter, caps, peerHistory, pending.process, save)
+			switch {
+			case errors.Is(err, relay.ErrEventDeferred):
+				p.logger.Warn("parity relay history waiting on admission prerequisites", "filter", key)
+				select {
+				case <-ctx.Done():
+					return
+				case <-changed:
+					continue
+				}
+			case errors.Is(err, relay.ErrHistoryIncomplete):
+				p.logger.Warn("parity relay history incomplete", "filter", key)
+			case err != nil:
+				cancel(err)
+			}
+			return
+		}
+	}()
+	for {
+		frame, err := pending.next(ctx, sub)
+		if err != nil {
+			if cause := context.Cause(ctx); cause != nil {
+				return "", cause
+			}
+			return "", err
+		}
+		switch frame.Type {
+		case "EVENT":
+			if err = pending.handle(ctx, frame); err != nil {
+				return "", err
+			}
+		case "CLOSED":
+			return frame.Reason, nil
+		}
+	}
+}
+
+// Live deferrals remain owned by the subscription across AUTH generations.
+// Bound memory; an overflow is a delivery fault and forces a scope replay.
+type liveDeferrals struct {
+	changes func() <-chan struct{}
+	process relay.ProcessEvent
+	pending map[nostr.ID]relay.Frame
+	wake    <-chan struct{}
+	bytes   int
+}
+
+func (d *liveDeferrals) handle(ctx context.Context, frame relay.Frame) error {
+	wake := d.changes()
+	err := d.process(ctx, frame.Event)
+	if !errors.Is(err, relay.ErrEventDeferred) {
+		return err
+	}
+	if _, ok := d.pending[frame.Event.ID]; ok {
+		return nil
+	}
+	if len(d.pending) >= 32 || d.bytes+frame.WireSize() > 512<<10 {
+		return errors.New("relay live prerequisite buffer exhausted")
+	}
+	if len(d.pending) == 0 {
+		d.pending = make(map[nostr.ID]relay.Frame)
+		d.wake = wake
+	}
+	d.pending[frame.Event.ID] = frame
+	d.bytes += frame.WireSize()
+	return nil
+}
+
+func (d *liveDeferrals) next(ctx context.Context, sub *relay.Subscription) (relay.Frame, error) {
+	for {
+		frame, woke, err := sub.NextOrWake(ctx, d.wake)
+		if err != nil || !woke {
+			return frame, err
+		}
+		d.wake = d.changes()
+		for id, frame := range d.pending {
+			err = d.process(ctx, frame.Event)
+			if errors.Is(err, relay.ErrEventDeferred) {
+				continue
+			}
+			if err != nil {
+				return relay.Frame{}, err
+			}
+			delete(d.pending, id)
+			d.bytes -= frame.WireSize()
+		}
+		if len(d.pending) == 0 {
+			d.wake = nil
+		}
+	}
+}
+
+func (p *subscriptionPlanner) retainedPass(ctx context.Context, session *relay.Session, filter nostr.Filter, caps relay.Capabilities, peerHistory chan struct{}, process relay.ProcessEvent, save func(context.Context, relay.Frontier) error) error {
+	if err := permit(ctx, peerHistory); err != nil {
+		return err
+	}
+	defer func() { <-peerHistory }()
+	if err := permit(ctx, p.history); err != nil {
+		return err
+	}
+	defer func() { <-p.history }()
+	return session.CatchUp(ctx, filter, caps, p.admission.WalkVisible, process, save)
+}
+
+func (p *subscriptionPlanner) process(ctx context.Context, endpoint string, event nostr.Event) error {
+	p.cacheMu.Lock()
+	cached := p.accepted[event.ID]
+	p.cacheMu.Unlock()
+	if cached {
+		return nil
+	}
+	if err := p.admission.IngestSync(ctx, event, endpoint); err != nil {
+		if errors.Is(err, repoadmission.ErrPrerequisite) {
+			return relay.ErrEventDeferred
+		}
+		if errors.Is(err, repoadmission.ErrRejected) {
+			return nil
+		}
+		return err
+	}
+	_, visible, err := p.admission.Visible(ctx, event)
+	if err != nil || !visible {
+		return err
+	} // holds remain eligible for retry
+	p.cacheMu.Lock()
+	defer p.cacheMu.Unlock()
+	if !p.accepted[event.ID] {
+		delete(p.accepted, p.ring[p.ringNext])
+		p.ring[p.ringNext] = event.ID
+		p.ringNext = (p.ringNext + 1) % len(p.ring)
+		p.accepted[event.ID] = true
+	}
+	return nil
+}
