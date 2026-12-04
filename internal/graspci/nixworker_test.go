@@ -506,9 +506,10 @@ jobs:
 		t.Fatal(err)
 	}
 	worker.Ledger = newLedger
-	workerCtx, stopWorker = context.WithCancel(ctx)
-	finished = make(chan error, 1)
-	go func() { finished <- worker.Run(workerCtx) }()
+	recoveredCtx, stopRecovered := context.WithCancel(ctx)
+	recoveredDone := make(chan error, 1)
+	go func() { recoveredDone <- worker.Run(recoveredCtx) }()
+	defer func() { stopRecovered(); <-recoveredDone }()
 	select {
 	case <-ctx.Done():
 		t.Fatal("recovered worker did not reattach result filter")
