@@ -52,6 +52,7 @@ type Decision struct {
 	Requirements        []string
 	Held                bool
 	pendingAnnouncement string
+	contributor         *ContributorPolicy
 	input               Input
 }
 
@@ -342,6 +343,11 @@ func (s *Service) checkGit(ctx context.Context, d Decision) (Decision, error) {
 		return d, nil
 	}
 	in := d.input
+	if d.contributor != nil {
+		ready, err := d.contributor.Ready(ctx, in.Event, d.Coordinate)
+		d.Held = !ready
+		return d, err
+	}
 	if s.hydration && s.staging != "" && in.Origin != historical && in.Event.Kind == nostr.KindRepositoryAnnouncement {
 		d.Held = !s.announcementGitReady(ctx, d)
 		return d, nil
@@ -502,7 +508,17 @@ func (s *Service) Commit(ctx context.Context, decision Decision) (accepted bool,
 			return errors.New("repository placement changed during Git checks")
 		}
 		d.Requirements, d.Held = checked.Requirements, checked.Held
+		if d.contributor != nil && !d.Held {
+			release, err := d.contributor.Prepare(ctx, d.input.Event, d.Coordinate)
+			if err != nil {
+				return err
+			}
+			defer release()
+		}
 		accepted, err = s.commit(ctx, d)
+		if err == nil && d.Held && d.contributor != nil && lookupErr != nil && d.contributor.Notify != nil {
+			d.contributor.Notify()
+		}
 		if err == nil && d.Disposition == "delisted" {
 			return rejected("blocked: repository de-listed")
 		}
@@ -562,7 +578,7 @@ func (s *Service) commit(ctx context.Context, d Decision) (bool, error) {
 	}
 	repl, f := replacement(ev)
 	a := store.AdmissionRecord{ID: ev.ID.Hex(), Coordinate: key(d.Coordinate), Kind: int(ev.Kind), Created: int64(ev.CreatedAt), Raw: raw, Phase: "intent", Disposition: d.Disposition, Generation: d.PlacementGeneration, Received: d.input.ReceivedAt.UnixMilli(), Origin: string(d.input.Origin), Source: d.input.SourceRelay, Parents: string(parentJSON), Replacement: repl}
-	if s.ledger.ArchiveAccessEnabled() && a.Coordinate != "" && ev.Kind != nostr.KindRepositoryAnnouncement {
+	if d.contributor == nil && s.ledger.ArchiveAccessEnabled() && a.Coordinate != "" && ev.Kind != nostr.KindRepositoryAnnouncement {
 		disposition, err := s.ledger.ArchiveDisposition(ctx, a.Coordinate)
 		if err != nil {
 			return false, err
@@ -587,7 +603,7 @@ func (s *Service) commit(ctx context.Context, d Decision) (bool, error) {
 			}
 		}
 		held := &store.PurgatoryEvent{Pubkey: ev.PubKey.Hex(), DTag: ev.Tags.GetD(), RepoPath: d.RepoPath, RequiredSHAs: d.Requirements, AcceptedAt: d.input.ReceivedAt}
-		if s.hydration {
+		if s.hydration && d.contributor == nil {
 			due := HydrationDue(d.input.Origin, d.input.ReceivedAt)
 			if err := s.announcementTransition(a.Kind, func() error { return s.ledger.WriteAdmission(ctx, a, held, suppress, due) }); err != nil {
 				return false, err
@@ -616,7 +632,12 @@ func (s *Service) commit(ctx context.Context, d Decision) (bool, error) {
 	if err := s.at("before-intent"); err != nil {
 		return false, err
 	}
-	if err := s.announcementTransition(a.Kind, func() error { return s.ledger.WriteAdmission(ctx, a, nil, suppress) }); err != nil {
+	if d.contributor != nil {
+		err = s.ledger.WriteSubmissionAdmission(ctx, a)
+	} else {
+		err = s.announcementTransition(a.Kind, func() error { return s.ledger.WriteAdmission(ctx, a, nil, suppress) })
+	}
+	if err != nil {
 		return false, err
 	}
 	s.signalFeed() // suppression is already authoritative

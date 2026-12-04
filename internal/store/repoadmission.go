@@ -90,13 +90,26 @@ func (s *SQLiteStore) AdmissionIntents(ctx context.Context) ([]AdmissionRecord, 
 
 // WriteAdmission atomically records a hold or an intent and the associated
 // visibility suppression. The caller owns the LMDB writer until finalization.
-func (s *SQLiteStore) WriteAdmission(ctx context.Context, a AdmissionRecord, hold *PurgatoryEvent, suppress []string, hydrateAt ...time.Time) (err error) {
+func (s *SQLiteStore) WriteAdmission(ctx context.Context, a AdmissionRecord, hold *PurgatoryEvent, suppress []string, hydrateAt ...time.Time) error {
+	return s.writeAdmission(ctx, a, hold, suppress, false, hydrateAt...)
+}
+
+func (s *SQLiteStore) WriteSubmissionAdmission(ctx context.Context, a AdmissionRecord) error {
+	return s.writeAdmission(ctx, a, nil, nil, true)
+}
+
+func (s *SQLiteStore) writeAdmission(ctx context.Context, a AdmissionRecord, hold *PurgatoryEvent, suppress []string, submission bool, hydrateAt ...time.Time) (err error) {
 	defer func() { err = retryableAdmissionStorage(err) }()
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
+	if submission {
+		if err := pinSubmission(ctx, tx, a.ID, a.Coordinate); err != nil {
+			return err
+		}
+	}
 	delist := a.Disposition == "delisted"
 	if delist {
 		a.Disposition = ""
@@ -236,6 +249,11 @@ func (s *SQLiteStore) FinishAdmission(ctx context.Context, a AdmissionRecord, ba
 	}
 	defer tx.Rollback()
 	{
+		if a.Kind == 1618 || a.Kind == 1619 {
+			if err := activateSubmission(ctx, tx, a.ID); err != nil {
+				return err
+			}
+		}
 		visible := a.Disposition != "delisted"
 		// Backfill has a real snapshot sequence but is never replayed as live work.
 		prefix := "accept:"

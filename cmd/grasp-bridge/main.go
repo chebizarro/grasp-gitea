@@ -496,6 +496,10 @@ func main() {
 	defer signal.Stop(reloadSignals)
 
 	profiles := &profileRegistry{}
+	if err := initContributor(cfg, st, logger, profiles); err != nil {
+		logger.Error("GRASP-06 submission storage unavailable", "error", err)
+		os.Exit(1)
+	}
 	embeddedRelayURL, relayRootHandler, shutdownEmbedded, admission, err := startEmbeddedRelay(ctx, cfg, policies, logger, provisionerSvc, profiles)
 	if err != nil {
 		logger.Error("failed to start embedded relay", "error", err)
@@ -717,6 +721,9 @@ func main() {
 	apiServer := api.New(cfg, provisionerSvc, publisherSvc, st, logger)
 	if cfg.GRASP08Enabled {
 		apiServer.SetPrivateBoundary(profiles.private.Members, cfg.GRASPPrivatePublicOrigin, profiles.private.Endpoint, cfg.EdgeSharedSecret, cfg.AdminAPIToken, servicePublicKey, graspprivate.HookReads(admission))
+	}
+	if profiles.submissions != nil {
+		apiServer.SetContributorGit(http.HandlerFunc(profiles.serveContributor))
 	}
 	if hydrator != nil {
 		apiServer.SetPendingGit(hydrator.ServePendingGit)
@@ -1058,6 +1065,15 @@ func main() {
 			consume("user-grasp-lists", func(ctx context.Context, item repoadmission.FeedItem) error {
 				return handleAcceptedGraspList(ctx, item, publisherSvc.HandleUserGraspListEvent)
 			})
+		}
+		if profiles.submissions != nil {
+			admissionDone.Add(1)
+			go func() {
+				defer admissionDone.Done()
+				profiles.submissions.Run(ctx, admission.PromoteContributor)
+			}()
+			consume("grasp06-mirror", contributorMirror(profiles.submissions, cfg, provisionerSvc, admission))
+			profiles.contributor.Store(true)
 		}
 		consume("hive-ci", func(ctx context.Context, item repoadmission.FeedItem) error {
 			return handleAcceptedHiveCI(ctx, st, hiveRunner, item)

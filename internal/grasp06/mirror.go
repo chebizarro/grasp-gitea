@@ -1,0 +1,97 @@
+package grasp06
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"path/filepath"
+
+	"github.com/sharegap/grasp-gitea/internal/repoadmission"
+)
+
+// Mirror consumes only the finalized feed. Transfer is local and one-way;
+// there is no dependency from PR admission back to this operation.
+func (s *Service) Mirror(ctx context.Context, item repoadmission.FeedItem, repositories string, placement repoadmission.PlacementGate, admission *repoadmission.Service) error {
+	if !item.Visible {
+		return nil
+	}
+	target, claimed, err := s.Match(item.Event)
+	if err != nil || !claimed || target != item.Coordinate {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(ctx, gitDeadline)
+	defer cancel()
+	return placement(target, func() error {
+		a, err := s.ledger.Admission(ctx, item.Event.ID.Hex())
+		if err != nil {
+			return err
+		}
+		if a.Phase != "active" {
+			return nil
+		}
+		_, visible, err := s.ledger.AdmissionVisibility(ctx, a.ID)
+		if err != nil || !visible {
+			return err
+		}
+		row, err := s.ledger.Submission(ctx, a.ID)
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil // legacy admission predating the contributor profile
+		}
+		if err != nil {
+			return err
+		}
+		if row.Phase != "active" || row.Target != target.String() || row.Submitter != item.Event.PubKey.Hex() || row.Identifier != target.RepoID || row.Commit != commitOf(item.Event) {
+			return ErrBinding
+		}
+		mapping, err := s.ledger.GetProvisionedMappingByRepoAddr(ctx, target.OwnerPubkey, target.RepoID)
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if mapping.Migrating {
+			return errors.New("mirror placement is migrating")
+		}
+		if mapping.GiteaRepoID <= 0 || mapping.Owner == "" || mapping.RepoName == "" {
+			return nil
+		}
+		// Leave read-only archives to archive reconciliation. Recheck both
+		// visibility and write policy under the same placement fence.
+		_, visible, writable, err := s.ledger.RepositoryAccess(ctx, target.String())
+		if err != nil || !visible || !writable {
+			return err
+		}
+		path := filepath.Join(repositories, mapping.Owner, mapping.RepoName+".git")
+		if err = realDir(filepath.Dir(path), false); err != nil {
+			return err
+		}
+		if err = realDir(path, false); err != nil {
+			return err
+		}
+		source, err := s.repo(scope{row.Submitter, row.Identifier}, false)
+		if err != nil {
+			return err
+		}
+		ref := refPrefix + row.ID
+		prior, err := s.git(ctx, path, "for-each-ref", "--format=%(objectname) %(symref)", ref)
+		if err != nil {
+			return err
+		}
+		if len(prior) != 0 && string(prior) != row.Commit+" \n" {
+			s.logger.Warn("GRASP-06 mirror refused conflicting hosted ref", "event", row.ID)
+			return nil
+		}
+		if len(prior) == 0 {
+			if err = s.transfer(ctx, source, path, ref, row.Commit); err != nil {
+				return err
+			}
+		}
+		// Tracking precedes the expected-old write so a crash cannot orphan a
+		// hosted PR ref from refsnostr's current-placement reaper.
+		if err = admission.TrackPRRef(ctx, target, row.ID, row.Commit); err != nil {
+			return err
+		}
+		return s.setRef(ctx, path, ref, row.Commit)
+	})
+}

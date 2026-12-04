@@ -21,6 +21,7 @@ import (
 
 type Rules struct {
 	PrivateMember   func(nostr.PubKey) bool
+	Contributor     *ContributorPolicy
 	Config          config.ParityConfig
 	RepositoriesDir string
 	Ledger          *store.SQLiteStore
@@ -227,6 +228,26 @@ func (p Rules) Evaluate(ctx context.Context, in Input) (d Decision, err error) {
 			return d, rejected("blocked: identity kind requires dedicated policy")
 		}
 		return d, p.admitMailboxIdentity(ctx, in)
+	}
+	if parity && p.Config.GRASP06Enabled && p.Contributor != nil {
+		c, claimed, err := p.Contributor.Match(ev)
+		if claimed {
+			if err != nil {
+				return d, rejected("invalid: " + err.Error())
+			}
+			for _, tag := range ev.Tags {
+				if len(tag) < 2 || (tag[0] != "a" && tag[0] != "A" && tag[0] != "q") {
+					continue
+				}
+				if candidate, err := nostrauthz.ParseRepositoryCoordinate(tag[1]); err == nil {
+					if err := p.restrict(candidate); err != nil {
+						return d, err
+					}
+				}
+			}
+			d.Coordinate, d.contributor = c, p.Contributor
+			return d, nil
+		}
 	}
 	direct := false
 	missingReference := false

@@ -24,12 +24,18 @@ const maxPendingBodies = 8
 var errStageQuota = errors.New("hydration staging quota exhausted")
 
 type stagingQuota struct {
-	mu       sync.Mutex
-	reserved map[string]int64
-	sources  map[string]bool
+	mu        sync.Mutex
+	reserved  map[string]int64
+	receivers ReceiveSourceSlots
 }
 
-func (q *stagingQuota) claimSource(address string) (func(), bool) {
+// ReceiveSourceSlots bounds anonymous Git request bodies globally and per source.
+type ReceiveSourceSlots struct {
+	mu      sync.Mutex
+	sources map[string]bool
+}
+
+func (q *ReceiveSourceSlots) Claim(address string) (func(), bool) {
 	ip, _, err := net.SplitHostPort(address)
 	if err != nil {
 		ip = address
@@ -48,6 +54,15 @@ func (q *stagingQuota) claimSource(address string) (func(), bool) {
 	q.sources[ip] = true
 	return func() { q.mu.Lock(); defer q.mu.Unlock(); delete(q.sources, ip) }, true
 }
+
+// GitBodyReader enforces the pending Git body progress budget on a smart-HTTP request.
+func GitBodyReader(ctx context.Context, w http.ResponseWriter, body io.Reader) (io.Reader, func()) {
+	controller := http.NewResponseController(w)
+	return &pendingBodyReader{ctx: ctx, source: body, controller: controller}, func() { _ = controller.SetReadDeadline(time.Time{}) }
+}
+
+// GitDiskUsage counts regular files without following symlinks.
+func GitDiskUsage(path string, limit int64) (int64, error) { return diskTreeSize(path, limit) }
 
 func diskTreeSize(path string, limit int64) (int64, error) {
 	var total int64

@@ -82,7 +82,7 @@ func (h *Hydrator) ServePendingGit(w http.ResponseWriter, r *http.Request, npub,
 	if !ok {
 		return false
 	}
-	releaseSource, ok := h.stagingQuota.claimSource(r.RemoteAddr)
+	releaseSource, ok := h.stagingQuota.receivers.Claim(r.RemoteAddr)
 	if !ok {
 		http.Error(w, "pending Git source busy", http.StatusTooManyRequests)
 		return true
@@ -143,9 +143,8 @@ func (h *Hydrator) ServePendingGit(w http.ResponseWriter, r *http.Request, npub,
 		return true
 	}
 	defer releaseQuota()
-	controller := http.NewResponseController(w)
-	defer func() { _ = controller.SetReadDeadline(time.Time{}) }()
-	reader := &pendingBodyReader{ctx: ctx, source: r.Body, controller: controller}
+	reader, clearDeadline := GitBodyReader(ctx, w, r.Body)
+	defer clearDeadline()
 	body, err := os.CreateTemp("", "grasp-pending-receive-")
 	if err != nil {
 		http.Error(w, "Git receive unavailable", 503)

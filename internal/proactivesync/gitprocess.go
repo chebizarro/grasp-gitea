@@ -48,12 +48,22 @@ func hydrationGit(ctx context.Context, log *slog.Logger, cwd string, limit int, 
 }
 
 func runHydrationGit(ctx context.Context, log *slog.Logger, cwd string, input io.Reader, limit int, args ...string) ([]byte, error) {
+	return runBoundedGit(ctx, log, cwd, input, nil, limit, "http", args...)
+}
+
+// RunLocalGit runs trusted local plumbing without network transports. If dst
+// is set, the caller owns response deadlines and the byte stream is not captured.
+func RunLocalGit(ctx context.Context, log *slog.Logger, cwd string, input io.Reader, dst io.Writer, limit int, args ...string) ([]byte, error) {
+	return runBoundedGit(ctx, log, cwd, input, dst, limit, "file", args...)
+}
+
+func runBoundedGit(ctx context.Context, log *slog.Logger, cwd string, input io.Reader, dst io.Writer, limit int, transports string, args ...string) ([]byte, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 	cmd := exec.Command("git", append([]string{"-c", "http.followRedirects=false", "-c", "http.proxy=", "-c", "credential.helper=", "-c", "gc.auto=0", "-c", "maintenance.auto=false", "-c", "fetch.unpackLimit=1", "-c", "fetch.fsckObjects=true"}, args...)...)
 	cmd.Dir = cwd
-	cmd.Env = []string{"PATH=/usr/bin:/bin", "LC_ALL=C", "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null", "GIT_TERMINAL_PROMPT=0", "GIT_ALLOW_PROTOCOL=http", "GIT_NO_REPLACE_OBJECTS=1"}
+	cmd.Env = []string{"PATH=/usr/bin:/bin", "LC_ALL=C", "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null", "GIT_TERMINAL_PROMPT=0", "GIT_ALLOW_PROTOCOL=" + transports, "GIT_NO_REPLACE_OBJECTS=1"}
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	activity := make(chan struct{}, 1)
 	var size atomic.Int64
@@ -61,6 +71,9 @@ func runHydrationGit(ctx context.Context, log *slog.Logger, cwd string, input io
 	failure := gitCapture{cap: gitErrorLimit, activity: activity, size: &size}
 	cmd.Stdin = input
 	cmd.Stdout = &output
+	if dst != nil {
+		cmd.Stdout = io.MultiWriter(dst, &gitCapture{activity: activity, size: &size})
+	}
 	cmd.Stderr = &failure
 	if err := cmd.Start(); err != nil {
 		return nil, err
