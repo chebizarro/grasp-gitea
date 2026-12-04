@@ -181,7 +181,7 @@ func (s *ParityCILedger) lease(ctx context.Context, runID string, revision int64
 	eligible := `state='queued' AND lease_owner IS NULL`
 	if recovery {
 		state = `state=CASE WHEN state='active' THEN 'interrupted' ELSE state END`
-		eligible = `((state IN ('active','cancelling','interrupted','finalizing') AND (lease_until<=DB_NOW OR (backend='nix' AND state='active' AND lease_until IS NULL)))
+		eligible = `((state IN ('active','cancelling','interrupted','finalizing') AND (lease_until<=DB_NOW OR (backend='nix' AND state IN ('active','cancelling') AND lease_until IS NULL)))
 		OR (state='cancelling' AND started_at IS NULL AND lease_owner IS NULL))`
 	}
 	c := s.claims

@@ -142,22 +142,16 @@ func (c *Catalog) Observe(ctx context.Context, ev nostr.Event, source string, no
 	if len(raw) > 64<<10 {
 		return false, fmt.Errorf("oversized offering event")
 	}
+	// Retire the old revision before any outbound I/O. A changed manifest
+	// makes the replacement temporarily ineligible, never the old offer.
 	var manifest any
-	// Fetch by immutable digest only when there is a new manifest, not after
-	// capacity-only replacements. Keep even an unavailable new revision so
-	// failure to fetch cannot resurrect the previous advertisement.
-	var fetchErr error
-	if ad.EnvironmentDigest != "" && ad.Expires > now {
-		if old.manifest != nil && ad.EnvironmentDigest == old.ad.EnvironmentDigest && ad.EnvironmentURL == old.ad.EnvironmentURL {
-			manifest = old.manifest
-		} else {
-			manifest, fetchErr = c.loadManifest(ctx, ad.EnvironmentURL, ad.EnvironmentDigest)
-		}
+	if old.manifest != nil && ad.EnvironmentDigest == old.ad.EnvironmentDigest && ad.EnvironmentURL == old.ad.EnvironmentURL {
+		manifest = old.manifest
 	}
 	offer := cachedOffering{Candidate: Candidate{ev.PubKey, ev.ID, ad.Offering, relayURL, ad.Available, ad.Total, raw, c.secret[ev.PubKey]}, created: ev.CreatedAt, ad: ad, values: values, manifest: manifest}
 	c.mu.Lock()
-	defer c.mu.Unlock()
 	if prev, ok := c.offers[key]; ok && !newer(prev) {
+		c.mu.Unlock()
 		return false, nil
 	}
 	for k, prior := range c.offers {
@@ -166,11 +160,27 @@ func (c *Catalog) Observe(ctx context.Context, ev nostr.Event, source string, no
 		}
 	}
 	if _, exists := c.offers[key]; !exists && len(c.offers) >= maxOfferings {
+		c.mu.Unlock()
 		return false, fmt.Errorf("provider catalog quota exceeded")
 	}
 	c.offers[key] = offer
 	c.wakeLocked()
-	return true, fetchErr
+	c.mu.Unlock()
+	if manifest != nil || ad.EnvironmentDigest == "" || ad.Expires <= now || ad.Available == 0 || ad.Isolation != "hardware-vm" {
+		return true, nil
+	}
+	manifest, err = c.loadManifest(ctx, ad.EnvironmentURL, ad.EnvironmentDigest)
+	if err != nil {
+		return true, err
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if current, ok := c.offers[key]; ok && current.ID == ev.ID {
+		current.manifest = manifest
+		c.offers[key] = current
+		c.wakeLocked()
+	}
+	return true, nil
 }
 
 func (c *Catalog) loadManifest(ctx context.Context, endpoint, digest string) (any, error) {

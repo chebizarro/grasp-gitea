@@ -53,9 +53,10 @@ type NixPlanDocument struct {
 }
 
 type NixPlanner struct {
-	Coordinator nostr.PubKey
-	Ledger      *store.ParityCILedger
-	Resolve     func(context.Context, Trigger) ([]NixSource, error)
+	Coordinator   nostr.PubKey
+	Ledger        *store.ParityCILedger
+	InvalidSource func(error)
+	Resolve       func(context.Context, Trigger) ([]NixSource, error)
 }
 
 func (p NixPlanner) Plan(ctx context.Context, t Trigger) ([]WorkflowIntent, error) {
@@ -72,6 +73,12 @@ func (p NixPlanner) Plan(ctx context.Context, t Trigger) ([]WorkflowIntent, erro
 	var plans []WorkflowIntent
 	for _, source := range sources {
 		next, err := p.planSource(ctx, t, source)
+		if errors.Is(err, workflow.ErrInvalidWorkflow) {
+			if p.InvalidSource != nil {
+				p.InvalidSource(err)
+			}
+			continue
+		}
 		if err != nil {
 			return nil, err
 		}
@@ -280,7 +287,11 @@ func (p NixPlanner) planSource(ctx context.Context, t Trigger, s NixSource) ([]W
 			common = append(common, nostr.Tag{"r", s.Trigger.Ref})
 		}
 		common = append(common, s.Thread...)
-		triggerKey, _ := json.Marshal([]any{s.Trigger.Kind, s.Trigger.Ref, s.Trigger.Activity, s.Thread})
+		triggerRef := s.Trigger.Ref
+		if s.Trigger.Kind == workflow.PullRequest {
+			triggerRef = ""
+		} // the signed head revision, not a moving target branch, owns the claim
+		triggerKey, _ := json.Marshal([]any{s.Trigger.Kind, triggerRef, s.Trigger.Activity, s.Thread})
 		jobs := make(map[string]*workflow.Job, len(w.Jobs))
 		for id, job := range w.Jobs {
 			copy := *job
@@ -288,7 +299,7 @@ func (p NixPlanner) planSource(ctx context.Context, t Trigger, s NixSource) ([]W
 		}
 		if t.Manual != nil && f.Path == t.Manual.Workflow {
 			if err := applyNixManualOverrides(t.Event.Tags, jobs); err != nil {
-				return nil, err
+				return nil, fmt.Errorf("%w: invalid manual overrides", workflow.ErrInvalidWorkflow)
 			}
 		}
 		prRoot := ""

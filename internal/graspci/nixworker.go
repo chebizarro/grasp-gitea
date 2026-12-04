@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -14,7 +15,6 @@ import (
 	"github.com/sharegap/grasp-gitea/internal/graspci/nixprovider"
 	"github.com/sharegap/grasp-gitea/internal/graspci/wire"
 	"github.com/sharegap/grasp-gitea/internal/graspci/workflow"
-	"github.com/sharegap/grasp-gitea/internal/relay"
 	"github.com/sharegap/grasp-gitea/internal/store"
 )
 
@@ -102,8 +102,7 @@ func (w *NixWorker) Run(ctx context.Context) error {
 	done := make(chan outcome, 32)
 	active := map[string]bool{}
 	parked := map[string]*nixParked{}
-	late := map[string]bool{}
-	lateDone := make(chan outcome, 16)
+	late := map[string]context.CancelFunc{}
 	for {
 		wake, provider := w.changedChannel(), w.Catalog.Changed()
 		var exclude []string
@@ -137,24 +136,8 @@ func (w *NixWorker) Run(ctx context.Context) error {
 				})
 			}
 		}
-		if len(late) < 16 {
-			owners, err := w.Ledger.NixLateOwners(ctx, 16)
-			if err != nil {
-				return err
-			}
-			for _, owner := range owners {
-				if late[owner.AllocationID] {
-					continue
-				}
-				late[owner.AllocationID] = true
-				wg.Go(func() {
-					err := w.observeLate(ctx, owner)
-					select {
-					case lateDone <- outcome{owner.AllocationID, err}:
-					case <-ctx.Done():
-					}
-				})
-			}
+		if err := w.updateLate(ctx, &wg, late); err != nil {
+			return err
 		}
 		var timer *time.Timer
 		var deadline <-chan time.Time
@@ -178,11 +161,6 @@ func (w *NixWorker) Run(ctx context.Context) error {
 				timer.Stop()
 			}
 			return err
-		case result := <-lateDone:
-			delete(late, result.id)
-			if result.err != nil && ctx.Err() == nil && w.Report != nil {
-				w.Report(result.err)
-			}
 		case <-sweep.C:
 		case <-wake:
 			if err := w.Ledger.WakeNixParked(ctx); err != nil {
@@ -209,7 +187,73 @@ func (w *NixWorker) Run(ctx context.Context) error {
 	}
 }
 
-func (w *NixWorker) observeLate(ctx context.Context, owner store.CINixLateOwner) error {
+// updateLate groups exact allocation references by relay and signed provider.
+// Changing a set opens replacement streams; unchanged scopes stay live.
+func (w *NixWorker) updateLate(ctx context.Context, wg *sync.WaitGroup, live map[string]context.CancelFunc) error {
+	owners, err := w.Ledger.NixLateOwners(ctx, 4097)
+	if err != nil {
+		return err
+	}
+	if len(owners) > 4096 {
+		return errors.New("Nix late-evidence quota exceeded")
+	}
+	type route struct{ relay, provider string }
+	routes := map[route][]string{}
+	byID := map[string]store.CINixLateOwner{}
+	for _, owner := range owners {
+		byID[owner.AllocationID] = owner
+		for _, endpoint := range owner.Relays {
+			key := route{endpoint, owner.Provider}
+			routes[key] = append(routes[key], owner.AllocationID)
+		}
+	}
+	wanted := map[string]bool{}
+	for key, ids := range routes {
+		author, err := nostr.PubKeyFromHex(key.provider)
+		if err != nil {
+			return err
+		}
+		slices.Sort(ids)
+		for chunk := range slices.Chunk(ids, 64) {
+			fingerprint := key.relay + "\x00" + key.provider + ":" + strings.Join(chunk, ",")
+			wanted[fingerprint] = true
+			if _, existing := live[fingerprint]; existing {
+				continue
+			}
+			life, stop := context.WithCancel(ctx)
+			live[fingerprint] = stop
+			d := nixprovider.Delivery{Dialer: w.Dialer, ObserverError: w.Report}
+			wg.Go(func() {
+				err := d.WatchLateResults(life, key.relay, author, chunk, func(ctx context.Context, event nostr.Event) error {
+					_, allocations := wire.JobRoutes(event)
+					if len(allocations) != 1 {
+						return nil
+					}
+					owner, ok := byID[allocations[0].Hex()]
+					if !ok {
+						return nil
+					}
+					if err := w.acceptLate(ctx, owner, event, key.relay); err != nil && w.Report != nil {
+						w.Report(err)
+					}
+					return nil
+				})
+				if err != nil && life.Err() == nil && w.Report != nil {
+					w.Report(err)
+				}
+			})
+		}
+	}
+	for key, stop := range live {
+		if !wanted[key] {
+			stop()
+			delete(live, key)
+		}
+	}
+	return nil
+}
+
+func (w *NixWorker) acceptLate(ctx context.Context, owner store.CINixLateOwner, event nostr.Event, destination string) error {
 	rows, err := w.Ledger.NixAllocations(ctx, owner.RunID)
 	if err != nil {
 		return err
@@ -239,26 +283,20 @@ func (w *NixWorker) observeLate(ctx context.Context, owner store.CINixLateOwner)
 			}
 			prior = &p
 		}
-		d := nixprovider.Delivery{Dialer: w.Dialer, MayPublish: func(context.Context) (bool, error) { return false, nil }, Receipt: func(context.Context, string, relay.Frame, error) error { return nil }, Observe: func(ctx context.Context, event nostr.Event, endpoint string) (bool, bool, error) {
-			if event.Kind != wire.JobResult {
-				return false, false, nil
-			}
-			obs, err := v.Validate(ctx, a, event, endpoint, nostr.Now(), prior)
-			if err != nil {
-				return false, false, nil
-			}
-			raw, err := json.Marshal(event)
-			if err != nil {
-				return false, false, err
-			}
-			ok, err := w.Ledger.AcceptLateNixResult(ctx, row.RunID, store.CINixEvidence{Allocation: row.ID, ID: event.ID.Hex(), Signer: event.PubKey.Hex(), Relay: endpoint, Raw: raw, Terminal: true, Conclusion: obs.Binding.Conclusion})
-			if ok {
-				w.Catalog.Wake()
-				w.Wake()
-			}
-			return ok, err == nil, err
-		}}
-		return d.Run(ctx, a, true)
+		obs, err := v.Validate(ctx, a, event, destination, nostr.Now(), prior)
+		if err != nil {
+			return err
+		}
+		raw, err := json.Marshal(event)
+		if err != nil {
+			return err
+		}
+		ok, err := w.Ledger.AcceptLateNixResult(ctx, row.RunID, store.CINixEvidence{Allocation: row.ID, ID: event.ID.Hex(), Signer: event.PubKey.Hex(), Relay: destination, Raw: raw, Terminal: true, Conclusion: obs.Binding.Conclusion})
+		if ok {
+			w.Catalog.Wake()
+			w.Wake()
+		}
+		return err
 	}
 	return nil
 }
@@ -298,7 +336,11 @@ func (w *NixWorker) driveRun(ctx context.Context, id string) error {
 			}
 		}
 	}()
-	finish := make(chan string, 256)
+	type attemptExit struct {
+		id  string
+		err error
+	}
+	finish := make(chan attemptExit, 256)
 	observing := map[string]bool{}
 	renew := time.NewTicker(nixLease / 3)
 	defer renew.Stop()
@@ -351,7 +393,7 @@ func (w *NixWorker) driveRun(ctx context.Context, id string) error {
 			if row.AcceptedResult != "" {
 				continue
 			}
-			driver := NixAttemptDriver{Ledger: w.Ledger, Dialer: w.Dialer, Validator: validator, Wake: func() { w.Catalog.Wake(); w.Wake() }, InvalidEvidence: w.Report,
+			driver := NixAttemptDriver{Ledger: w.Ledger, Dialer: w.Dialer, Validator: validator, Wake: func() { w.Catalog.Wake(); w.Wake() }, ReceiptWake: w.Wake, InvalidEvidence: w.Report,
 				Authorize: func(ctx context.Context, _ store.CINixAllocation) (bool, error) {
 					a, e := w.Authorize(ctx, b)
 					return a.Allowed, e
@@ -404,11 +446,8 @@ func (w *NixWorker) driveRun(ctx context.Context, id string) error {
 				launchLease := lease
 				wg.Go(func() {
 					e := driver.Drive(attemptCtx, launchLease, row)
-					if e != nil && attemptCtx.Err() == nil && w.Report != nil {
-						w.Report(e)
-					}
 					select {
-					case finish <- row.ID:
+					case finish <- attemptExit{row.ID, e}:
 					case <-attemptCtx.Done():
 					}
 				})
@@ -627,8 +666,14 @@ func (w *NixWorker) driveRun(ctx context.Context, id string) error {
 			case <-providerWake:
 				clear(noCapacity)
 			case <-tick:
-			case key := <-finish:
-				delete(observing, key)
+			case outcome := <-finish:
+				delete(observing, outcome.id)
+				if outcome.err != nil && !errors.Is(outcome.err, ErrNixObservationLease) {
+					if timer != nil {
+						timer.Stop()
+					}
+					return outcome.err
+				}
 			case <-ctx.Done():
 				if timer != nil {
 					timer.Stop()
@@ -742,7 +787,27 @@ func (w *NixWorker) reserve(ctx context.Context, l store.ParityCILease, b NixPla
 		}
 	}
 	now := nostr.Now()
-	candidates := w.Catalog.Candidates(now, nixprovider.Selection{System: job.System, Environment: job.Environment, Requirements: job.Requirements, Secrets: len(job.Secrets) > 0, Excluded: excluded}, nil)
+	if job.Concurrency != nil && job.Concurrency.CancelInProgress {
+		allowed, err := w.Authorize(ctx, b)
+		if err != nil || !allowed.Allowed {
+			return false, err
+		}
+		changed, err := w.Ledger.RequestNixGroupCancellation(ctx, l, job.Concurrency.Group)
+		if err != nil {
+			return false, err
+		}
+		if changed {
+			w.Wake()
+		}
+	}
+	capacity, err := w.Ledger.NixCapacitySnapshot(ctx)
+	if errors.Is(err, store.ErrCINixCapacityBusy) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	candidates := w.Catalog.Candidates(now, nixprovider.Selection{System: job.System, Environment: job.Environment, Requirements: job.Requirements, Secrets: len(job.Secrets) > 0, Excluded: excluded}, func(provider, offering string) uint64 { return capacity[[2]string{provider, offering}] })
 	if len(candidates) == 0 {
 		return false, nil
 	}

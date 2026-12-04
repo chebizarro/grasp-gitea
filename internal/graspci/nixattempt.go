@@ -26,6 +26,7 @@ type NixAttemptDriver struct {
 	Authorize       func(context.Context, store.CINixAllocation) (bool, error)
 	Retry           func(context.Context, store.CINixAllocation, nixprovider.Observation) (bool, error)
 	Wake            func()
+	ReceiptWake     func()
 	InvalidEvidence func(error)
 }
 
@@ -97,6 +98,9 @@ func (d NixAttemptDriver) Drive(ctx context.Context, lease store.ParityCILease, 
 			}
 			if !accepted {
 				return ErrNixObservationLease
+			}
+			if d.ReceiptWake != nil {
+				d.ReceiptWake()
 			}
 			return nil
 		},

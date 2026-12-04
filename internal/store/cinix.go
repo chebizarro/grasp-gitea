@@ -430,6 +430,12 @@ func (s *ParityCILedger) AcceptNixEvidence(ctx context.Context, lease ParityCILe
 			if _, err := tx.ExecContext(ctx, c.query(`UPDATE ci_allocations SET accepted_result_id=$1,observed_relay=$2,capacity_reserved=0 WHERE allocation_id=$3`), e.ID, e.Relay, e.Allocation); err != nil {
 				return false, err
 			}
+			if _, err := tx.ExecContext(ctx, c.query(`DELETE FROM ci_groups WHERE coordinator_pubkey=$1 AND run_id=$2 AND job_id=$3 AND NOT EXISTS(SELECT 1 FROM ci_allocations WHERE run_id=$2 AND job_id=$3 AND accepted_result_id IS NULL)`), s.coordinator, lease.RunID, job); err != nil {
+				return false, err
+			}
+			if err := s.notifyNix(ctx, tx); err != nil {
+				return false, err
+			}
 			return true, tx.Commit()
 		}
 		if cancelState != "none" {

@@ -290,7 +290,7 @@ func openCINix(cfg config.Config, sqlite *store.SQLiteStore, admission *repoadmi
 	if len(cfg.GRASPCIRelays) == 0 {
 		return nil, errors.New("Nix requires discovery relays")
 	}
-	planner := graspci.NixPlanner{Coordinator: intake.PublicKey, Ledger: ledger, Resolve: func(ctx context.Context, t graspci.Trigger) ([]graspci.NixSource, error) {
+	planner := graspci.NixPlanner{Coordinator: intake.PublicKey, Ledger: ledger, InvalidSource: report, Resolve: func(ctx context.Context, t graspci.Trigger) ([]graspci.NixSource, error) {
 		scope, err := intake.ResolveScope(ctx, t.Coordinate)
 		if err != nil || !scope.Eligible {
 			return nil, err

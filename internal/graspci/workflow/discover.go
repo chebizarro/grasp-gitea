@@ -17,6 +17,10 @@ import (
 const PreferredRoot = ".grasp/nix/workflows"
 const LegacyRoot = ".ngit/nix/workflows"
 
+// ErrInvalidWorkflow marks deterministic rejection of immutable source, not
+// a transient Git or storage failure. Intake must not stall unrelated events.
+var ErrInvalidWorkflow = errors.New("invalid Nix workflow source")
+
 var objectID = regexp.MustCompile(`^(?:[0-9a-f]{40}|[0-9a-f]{64})$`)
 
 type File struct {
@@ -125,11 +129,11 @@ func Discover(ctx context.Context, gitDir, commit string) ([]File, error) {
 			continue
 		}
 		if !IsFilename(e.name) || !regular(e) {
-			return nil, fmt.Errorf("invalid workflow file %s/%s", root, e.name)
+			return nil, fmt.Errorf("%w: invalid workflow file %s/%s", ErrInvalidWorkflow, root, e.name)
 		}
 		entries = append(entries, e)
 		if len(entries) > maxWorkflows {
-			return nil, fmt.Errorf("too many workflow files")
+			return nil, fmt.Errorf("%w: too many workflow files", ErrInvalidWorkflow)
 		}
 	}
 	if len(entries) == 0 {
@@ -141,7 +145,7 @@ func Discover(ctx context.Context, gitDir, commit string) ([]File, error) {
 			return nil, err
 		}
 		if !regular(e) {
-			return nil, fmt.Errorf("workflow source requires regular %s", name)
+			return nil, fmt.Errorf("%w: workflow source requires regular %s", ErrInvalidWorkflow, name)
 		}
 	}
 	var files []File
@@ -154,14 +158,14 @@ func Discover(ctx context.Context, gitDir, commit string) ([]File, error) {
 		}
 		w, err := Parse(content)
 		if err != nil {
-			return nil, fmt.Errorf("%s/%s: %w", root, e.name, err)
+			return nil, fmt.Errorf("%w: %s/%s: %v", ErrInvalidWorkflow, root, e.name, err)
 		}
 		digest := sha256.Sum256(content)
 		files = append(files, File{root + "/" + e.name, hex.EncodeToString(digest[:]), w})
 		workflows[e.name] = w
 	}
 	if err := validateGraph(workflows, true); err != nil {
-		return nil, err
+		return nil, fmt.Errorf("%w: %v", ErrInvalidWorkflow, err)
 	}
 	return files, nil
 }
@@ -178,7 +182,7 @@ func lookupTree(ctx context.Context, gitDir, commit, path string) (string, error
 			return "", nil
 		}
 		if e.kind != "tree" || e.mode != "040000" {
-			return "", fmt.Errorf("workflow directory component %q is not a tree", part)
+			return "", fmt.Errorf("%w: workflow directory component %q is not a tree", ErrInvalidWorkflow, part)
 		}
 		tree = e.oid
 	}

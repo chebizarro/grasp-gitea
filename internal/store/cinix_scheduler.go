@@ -229,6 +229,11 @@ func (s *ParityCILedger) RequestNixGroupCancellation(ctx context.Context, l Pari
 	if err != nil {
 		return false, err
 	}
+	if n != 0 {
+		if err := s.notifyNix(ctx, tx); err != nil {
+			return false, err
+		}
+	}
 	return n != 0, tx.Commit()
 }
 
@@ -239,11 +244,14 @@ func (s *ParityCILedger) NixAllocationMaySend(ctx context.Context, run, id strin
 	return ok, err
 }
 
-type CINixLateOwner struct{ RunID, AllocationID string }
+type CINixLateOwner struct {
+	RunID, AllocationID, Provider string
+	Relays                        []string
+}
 
 func (s *ParityCILedger) NixLateOwners(ctx context.Context, limit int) ([]CINixLateOwner, error) {
 	c := s.claims
-	rows, err := c.db.QueryContext(ctx, c.query(`SELECT a.run_id,a.allocation_id FROM ci_allocations a JOIN ci_runs r ON r.run_id=a.run_id WHERE r.coordinator_pubkey=$1 AND r.state='concluded' AND r.backend='nix' AND a.accepted_result_id IS NULL ORDER BY a.cleanup_deadline,a.allocation_id LIMIT $2`), s.coordinator, limit)
+	rows, err := c.db.QueryContext(ctx, c.query(`SELECT a.run_id,a.allocation_id,a.provider,a.result_relays FROM ci_allocations a JOIN ci_runs r ON r.run_id=a.run_id WHERE r.coordinator_pubkey=$1 AND r.state='concluded' AND r.backend='nix' AND a.accepted_result_id IS NULL ORDER BY a.cleanup_deadline,a.allocation_id LIMIT $2`), s.coordinator, limit)
 	if err != nil {
 		return nil, err
 	}
@@ -251,7 +259,11 @@ func (s *ParityCILedger) NixLateOwners(ctx context.Context, limit int) ([]CINixL
 	var ids []CINixLateOwner
 	for rows.Next() {
 		var key CINixLateOwner
-		if err := rows.Scan(&key.RunID, &key.AllocationID); err != nil {
+		var raw string
+		if err := rows.Scan(&key.RunID, &key.AllocationID, &key.Provider, &raw); err != nil {
+			return nil, err
+		}
+		if err := json.Unmarshal([]byte(raw), &key.Relays); err != nil {
 			return nil, err
 		}
 		ids = append(ids, key)
@@ -287,6 +299,39 @@ func (s *ParityCILedger) AcceptLateNixResult(ctx context.Context, run string, e 
 		return false, err
 	}
 	return true, tx.Commit()
+}
+
+// NixCapacitySnapshot is advisory for deterministic ordering only. Reservation
+// repeats the capacity check under its transaction and provider lock.
+func (s *ParityCILedger) NixCapacitySnapshot(ctx context.Context) (map[[2]string]uint64, error) {
+	c := s.claims
+	rows, err := c.db.QueryContext(ctx, c.query(`SELECT a.provider,a.raw_advertisement FROM ci_allocations a JOIN ci_runs r ON r.run_id=a.run_id WHERE r.coordinator_pubkey=$1 AND a.capacity_reserved>0 AND a.accepted_result_id IS NULL AND a.cleanup_deadline>DB_NOW LIMIT 16385`), s.coordinator)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	slots := map[[2]string]uint64{}
+	for n := 0; rows.Next(); n++ {
+		if n >= 16384 {
+			return nil, ErrCINixCapacityBusy
+		}
+		var provider string
+		var raw []byte
+		if err := rows.Scan(&provider, &raw); err != nil {
+			return nil, err
+		}
+		var ad nostr.Event
+		if json.Unmarshal(raw, &ad) != nil {
+			return nil, errors.New("invalid retained Nix capacity advertisement")
+		}
+		for _, tag := range ad.Tags {
+			if len(tag) > 1 && tag[0] == "d" {
+				slots[[2]string{provider, tag[1]}]++
+				break
+			}
+		}
+	}
+	return slots, rows.Err()
 }
 
 type CINixJob struct {

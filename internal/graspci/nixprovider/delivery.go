@@ -22,8 +22,9 @@ type Delivery struct {
 	Observe func(context.Context, nostr.Event, string) (accepted, terminal bool, err error)
 	Receipt func(context.Context, string, relay.Frame, error) error
 	// MayPublish is evaluated again immediately before any retransmission.
-	MayPublish    func(context.Context) (bool, error)
-	ObserverError func(error)
+	MayPublish        func(context.Context) (bool, error)
+	AuthorizationWake func() <-chan struct{}
+	ObserverError     func(error)
 }
 
 type subscriptionNotice struct {
@@ -116,6 +117,9 @@ func (d Delivery) run(ctx context.Context, a SignedAllocation, alreadyReceived b
 		}
 		allowed, err := d.MayPublish(life)
 		if err != nil || !allowed {
+			if err == nil {
+				schedule()
+			}
 			return err
 		}
 		nextSend = nil
@@ -141,9 +145,17 @@ func (d Delivery) run(ctx context.Context, a SignedAllocation, alreadyReceived b
 	}
 	pendingFirst := !alreadyReceived
 	for {
+		var permission <-chan struct{}
+		if d.AuthorizationWake != nil && nextSend == nil && !alreadyReceived {
+			permission = d.AuthorizationWake()
+		}
 		select {
 		case <-ctx.Done():
 			return context.Cause(ctx)
+		case <-permission:
+			if err := publish(); err != nil {
+				return err
+			}
 		case n := <-notices:
 			if n.event != nil {
 				accepted, terminal, err := d.Observe(life, *n.event, n.endpoint)
@@ -210,7 +222,45 @@ func (d Delivery) publish(ctx context.Context, endpoint string, raw []byte, dead
 		return relay.Frame{}, err
 	}
 	defer s.Close()
+	allowed, err := d.MayPublish(ctx)
+	if err != nil {
+		return relay.Frame{}, err
+	}
+	if !allowed {
+		return relay.Frame{}, errors.New("allocation handoff no longer authorized")
+	}
+	if err := ctx.Err(); err != nil {
+		return relay.Frame{}, err
+	}
 	return s.PublishSignedJSON(ctx, raw)
+}
+
+// WatchLateResults keeps one scoped retained/live result stream for a chunk
+// of concluded allocations. No allocation is ever sent by this observer.
+func (d Delivery) WatchLateResults(ctx context.Context, endpoint string, provider nostr.PubKey, ids []string, accept func(context.Context, nostr.Event) error) error {
+	if len(ids) == 0 || len(ids) > 64 || d.Dialer == nil || accept == nil {
+		return fmt.Errorf("invalid late result stream")
+	}
+	life, cancel := context.WithCancel(ctx)
+	done := make(chan struct{})
+	notices := make(chan subscriptionNotice, 64)
+	defer func() { cancel(); <-done }()
+	filter := nostr.Filter{Kinds: []nostr.Kind{wire.JobResult}, Authors: []nostr.PubKey{provider}, Tags: nostr.TagMap{"q": ids}}
+	go func() { defer close(done); d.subscribe(life, endpoint, 0, filter, notices) }()
+	for {
+		select {
+		case <-ctx.Done():
+			return context.Cause(ctx)
+		case <-done:
+			return nil
+		case notice := <-notices:
+			if notice.event != nil {
+				if err := accept(life, *notice.event); err != nil {
+					return err
+				}
+			}
+		}
+	}
 }
 
 func (d Delivery) subscribe(ctx context.Context, endpoint string, stream int, filter nostr.Filter, out chan<- subscriptionNotice) {

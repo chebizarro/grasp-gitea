@@ -41,6 +41,7 @@ func TestNixSchedulerScriptedProvider(t *testing.T) {
 	var builds atomic.Int32
 	var hold atomic.Bool
 	held := make(chan nostr.Event, 1)
+	resultSubscriptions := make(chan string, 64)
 	watchStarted := make(chan struct{})
 	var watchOnce sync.Once
 	send := func(ws *websocket.Conn, msg ...any) error {
@@ -93,6 +94,13 @@ func TestNixSchedulerScriptedProvider(t *testing.T) {
 				mu.Unlock()
 				if err != nil {
 					return
+				}
+				for _, id := range sub.filter.Tags["q"] {
+					select {
+					case resultSubscriptions <- id:
+					case <-ctx.Done():
+						return
+					}
 				}
 			case `"EVENT"`:
 				var a nostr.Event
@@ -323,9 +331,15 @@ jobs:
 	}
 	control(wire.ServiceRequest, now-2)
 	control(wire.ServiceStop, now-1)
+	workerCtx, stopWorker := context.WithCancel(ctx)
 	finished := make(chan error, 1)
-	go func() { finished <- worker.Run(ctx) }()
-	defer func() { cancel(); <-finished }()
+	go func() { finished <- worker.Run(workerCtx) }()
+	defer func() {
+		stopWorker()
+		if finished != nil {
+			<-finished
+		}
+	}()
 	select {
 	case <-checked:
 	case <-ctx.Done():
@@ -402,9 +416,16 @@ jobs:
 		t.Fatal(err)
 	}
 	var aggregate nostr.Event
+	var concludedProgress bool
 	for _, item := range out {
 		var ev nostr.Event
-		if json.Unmarshal(item.Payload, &ev) == nil && ev.Kind == wire.WorkflowResult {
+		if json.Unmarshal(item.Payload, &ev) != nil {
+			continue
+		}
+		if ev.Kind == wire.WorkflowProgress && tagValue(ev, "status") == "concluded" && tagValue(ev, "d") == run {
+			concludedProgress = true
+		}
+		if ev.Kind == wire.WorkflowResult {
 			r, err := wire.ParseWorkflow(&ev, nostr.Now())
 			if err != nil || r.Conclusion != "success" || len(r.Jobs) != 4 || r.ServiceRequestID != request.ID.Hex() {
 				t.Fatalf("wrong signed aggregate: %+v %v", r, err)
@@ -412,8 +433,22 @@ jobs:
 			aggregate = ev
 		}
 	}
-	if aggregate.ID == (nostr.ID{}) {
-		t.Fatal("missing durable signed aggregate")
+	if aggregate.ID == (nostr.ID{}) || !concludedProgress {
+		t.Fatal("missing durable signed aggregate or concluded progress")
+	}
+	statusItems, err := ledger.DueCIStatuses(ctx, 128)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var projected bool
+	for _, item := range statusItems {
+		var fields map[string]any
+		if item.RunID == run && json.Unmarshal(item.Payload, &fields) == nil && fields["state"] == "success" {
+			projected = true
+		}
+	}
+	if !projected {
+		t.Fatal("terminal Gitea status intent was not persisted")
 	}
 	manual := nostr.Event{Kind: wire.ManualTrigger, CreatedAt: nostr.Now(), Tags: nostr.Tags{{"a", repository.String()}, {"p", coord.Public().Hex()}, {"c", commit}, {"w", plans[0].Path, plans[0].SHA256}, {"r", "refs/heads/main"}, {"U", aggregate.ID.Hex(), "finish"}}}
 	if err := manual.Sign(coord); err != nil {
@@ -424,10 +459,12 @@ jobs:
 		t.Fatal(err)
 	}
 	var restartedID string
+	var exactAllocation nostr.ID
 	select {
 	case <-ctx.Done():
 		t.Fatal("bound restart did not dispatch")
 	case allocation := <-events:
+		exactAllocation = allocation.ID
 		if tagValue(allocation, "job") != "finish" || tagValue(allocation, "o") != "manual" {
 			t.Fatalf("restart replayed wrong job or context: %v", allocation.Tags)
 		}
@@ -442,6 +479,48 @@ jobs:
 	case <-ctx.Done():
 		t.Fatal("fixture did not reserve the effectful restart")
 	case late = <-held:
+	}
+	for {
+		wake := worker.changedChannel()
+		rows, err := ledger.NixAllocations(ctx, restartedID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(rows) == 1 && rows[0].ID == exactAllocation.Hex() && rows[0].Acknowledged {
+			break
+		}
+		select {
+		case <-ctx.Done():
+			t.Fatal("allocation relay receipt did not persist")
+		case <-wake:
+		}
+	}
+	stopWorker()
+	<-finished
+	finished = nil
+	for len(resultSubscriptions) > 0 {
+		<-resultSubscriptions
+	}
+	newLedger, err := db.ParityCILedger(coord.Public().Hex())
+	if err != nil {
+		t.Fatal(err)
+	}
+	worker.Ledger = newLedger
+	workerCtx, stopWorker = context.WithCancel(ctx)
+	finished = make(chan error, 1)
+	go func() { finished <- worker.Run(workerCtx) }()
+	select {
+	case <-ctx.Done():
+		t.Fatal("recovered worker did not reattach result filter")
+	case id := <-resultSubscriptions:
+		if id != exactAllocation.Hex() {
+			t.Fatalf("recovery subscribed to %q, wanted %q", id, exactAllocation.Hex())
+		}
+	}
+	select {
+	case unexpected := <-events:
+		t.Fatalf("recovery minted or resent an acknowledged allocation: %v", unexpected.ID)
+	default:
 	}
 	for _, kind := range []nostr.Kind{wire.WorkflowCancel, wire.WorkflowForce} {
 		ev := nostr.Event{Kind: kind, CreatedAt: nostr.Now(), Tags: nostr.Tags{{"a", repository.String()}, {"p", coord.Public().Hex()}, {"r", restartedID}}}
