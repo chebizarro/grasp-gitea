@@ -30,7 +30,14 @@ func TestHeldPRTipRequiresHookCredential(t *testing.T) {
 		}
 		return tip, nil
 	})
-	h := server.Handler()
+	h := server.GitHookHandler()
+	public := httptest.NewRecorder()
+	publicReq := httptest.NewRequest(http.MethodGet, "/repository-state/held-pr-tip", nil)
+	publicReq.Header.Set("Authorization", "Bearer "+auth.HeldPRHookToken("secret"))
+	server.Handler().ServeHTTP(public, publicReq)
+	if public.Code != http.StatusNotFound || calls != 0 {
+		t.Fatal("public ingress routed the hook lookup")
+	}
 	scoped := auth.HeldPRHookToken("secret")
 	for _, token := range []string{"", "secret", scoped} {
 		r := httptest.NewRequest(http.MethodGet, "/repository-state/held-pr-tip?pubkey="+owner+"&repo_id=demo&id="+id, nil)

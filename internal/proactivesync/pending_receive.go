@@ -33,10 +33,8 @@ done
 `
 
 // denyPendingReceive reports a rejected update without handing an unsigned
-// pack to Git. The caller has bounded and spooled the HTTP body; only the
-// command preamble is read here.
-func denyPendingReceive(w http.ResponseWriter, body io.Reader) {
-	const reason = "no eligible signed repository state"
+// pack to Git. Only the bounded command preamble is read.
+func denyPendingReceive(w http.ResponseWriter, body io.Reader, reason string) {
 	var refs []string
 	var report, sideband bool
 	for {
@@ -214,6 +212,10 @@ func (h *Hydrator) ServePendingGit(w http.ResponseWriter, r *http.Request, npub,
 	}
 	reader, clearDeadline := GitBodyReader(ctx, w, r.Body)
 	defer clearDeadline()
+	if !offer {
+		denyPendingReceive(w, io.LimitReader(reader, limit), "no eligible signed repository state")
+		return true
+	}
 	releaseQuota, err := h.reserveStage(ctx, coordinate.String(), 2*limit+(1<<20))
 	if err != nil {
 		http.Error(w, "pending Git staging quota exhausted", http.StatusServiceUnavailable)
@@ -244,12 +246,10 @@ func (h *Hydrator) ServePendingGit(w http.ResponseWriter, r *http.Request, npub,
 		return true
 	}
 	defer func() { <-h.receiveSlots }()
-	if !offer {
-		denyPendingReceive(w, body)
-		return true
-	}
 	// No client body read or response write takes place while the local
 	// staging fence is held. The active repository placement lock is unused.
+	pushed := make(map[string]string)
+	incomplete := false
 	stage := h.admission.HydrationStage(ann.ID)
 	lock := &h.stageLocks[ann.ID[0]]
 	out, arrived, err := func() ([]byte, bool, error) {
@@ -262,7 +262,7 @@ func (h *Hydrator) ServePendingGit(w http.ResponseWriter, r *http.Request, npub,
 		if !eligible || current.ID != ann.ID || latest.ID != state.ID || h.stageContent(ctx, stage) != "" {
 			return nil, false, fmt.Errorf("pending Git proof changed")
 		}
-		refs, _, err := nostrstate.ParseSignedRefs(latest)
+		refs, _, err := nostrstate.ParseParitySignedRefs(latest)
 		if err != nil {
 			return nil, false, err
 		}
@@ -294,6 +294,17 @@ func (h *Hydrator) ServePendingGit(w http.ResponseWriter, r *http.Request, npub,
 		for ref, oid := range refs {
 			out, err := hydrationGit(ctx, h.sync.logger, scratch, gitOutputLimit, "rev-parse", "--verify", ref)
 			if err == nil && strings.TrimSpace(string(out)) == oid {
+				pushed[ref] = oid
+			}
+		}
+		if len(pushed) != 0 {
+			for _, oid := range refs {
+				if len(h.missing(ctx, scratch, []string{oid})) != 0 {
+					incomplete = true
+					return nil, false, nil
+				}
+			}
+			for _, oid := range pushed {
 				current, latest, eligible, err := h.admission.PendingGitOffer(ctx, coordinate)
 				if err != nil || !eligible || current.ID != ann.ID || latest.ID != state.ID {
 					return res, false, fmt.Errorf("pending Git proof changed during receipt")
@@ -328,6 +339,24 @@ func (h *Hydrator) ServePendingGit(w http.ResponseWriter, r *http.Request, npub,
 		if err == nil {
 			err = h.releaseReceived(ctx, coordinate, state)
 		}
+		if err == nil {
+			verified := false
+			err = h.admission.WithCurrentState(ctx, repoadmission.FeedItem{Event: state, Coordinate: coordinate, Visible: true}, func(path string) error {
+				for ref, oid := range pushed {
+					out, err := hydrationGit(ctx, h.sync.logger, path, gitOutputLimit, "rev-parse", "--verify", ref)
+					if err != nil || strings.TrimSpace(string(out)) != oid {
+						return fmt.Errorf("pushed ref not installed at current placement")
+					}
+				}
+				verified = true
+				return nil
+			})
+			incomplete = err != nil || !verified
+			if err != nil {
+				h.sync.logger.Warn("pending receive did not verify served refs", "coordinate", coordinate.String(), "error", err)
+				err = nil // report the unverified refs as rejected, not as a transport error
+			}
+		}
 		generation, _, lookupErr := h.ledger.RepositoryVisibility(ctx, coordinate.String())
 		if lookupErr == nil {
 			lookupErr = h.ledger.QueueHydration(ctx, coordinate.String(), generation, h.now())
@@ -340,6 +369,14 @@ func (h *Hydrator) ServePendingGit(w http.ResponseWriter, r *http.Request, npub,
 	if err != nil {
 		h.sync.logger.Warn("pending Git receive not completed", "coordinate", coordinate.String(), "error", err)
 		http.Error(w, "pending Git receive unavailable", http.StatusConflict)
+		return true
+	}
+	if incomplete {
+		if _, err := body.Seek(0, io.SeekStart); err != nil {
+			http.Error(w, "cannot report pending Git receive", http.StatusServiceUnavailable)
+			return true
+		}
+		denyPendingReceive(w, body, "signed repository state is not installed")
 		return true
 	}
 	w.Header().Set("Content-Type", "application/x-git-receive-pack-result")

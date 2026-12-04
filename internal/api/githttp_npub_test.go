@@ -529,7 +529,7 @@ func TestPublicRootCORS(t *testing.T) {
 			}
 			w := httptest.NewRecorder()
 			srv.Handler().ServeHTTP(w, req)
-			if h := w.Result().Header; h.Get("Access-Control-Allow-Origin") != "*" || h.Get("Access-Control-Allow-Methods") != "GET, POST" || h.Get("Access-Control-Allow-Headers") != "Content-Type, Git-Protocol" {
+			if h := w.Result().Header; h.Get("Access-Control-Allow-Origin") != "*" || h.Get("Access-Control-Allow-Methods") != "GET, POST" || h.Get("Access-Control-Allow-Headers") != "Content-Type" {
 				t.Fatalf("full proxy=%v %s: wrong CORS headers: %v", full, method, h)
 			}
 			if method == http.MethodOptions {

@@ -30,7 +30,7 @@ func TestMaintainerDiscoveryDoesNotHostOrGrantAutomation(t *testing.T) {
 	wrongID := signed(t, root.Kind, 994, 2, nostr.Tag{"d", "other"})
 	rules := Rules{Ledger: db, Config: config.ParityConfig{GRASP02Enabled: true}, Listed: func(ev nostr.Event) bool { return ev.ID == root.ID }}
 	a := New(db, lm, func(ctx context.Context, in Input) (Decision, error) { return rules.Evaluate(ctx, in) }, nil, WithClock(func() time.Time { return time.Unix(1000, 0) }), WithHydration(true), WithHydrationStaging(dir))
-	rules.Query, rules.HeldDiscovery = a.Query, a.HeldMaintainerDiscovery
+	rules.Query, rules.HeldDiscovery = a.Query, a.HeldListedAnnouncements
 	if ok, err := a.Submit(ctx, Input{Event: root}); err != nil || ok {
 		t.Fatalf("listed root should be held: %v %v", ok, err)
 	}
@@ -50,6 +50,9 @@ func TestMaintainerDiscoveryDoesNotHostOrGrantAutomation(t *testing.T) {
 		if _, read, write, err := db.RepositoryAccess(ctx, c); err != nil || read || write {
 			t.Fatalf("discovery enabled Git: %v %v %v", read, write, err)
 		}
+		if rules.MailboxRepositoryEligible(ctx, coordinate(ev.PubKey, "repo")) {
+			t.Fatal("discovery seeded mailbox identity authority")
+		}
 		if ok, err := db.RepositoryAutomationEligible(ctx, c); err != nil || ok {
 			t.Fatalf("discovery enabled automation: %v %v", ok, err)
 		}
@@ -63,8 +66,16 @@ func TestMaintainerDiscoveryDoesNotHostOrGrantAutomation(t *testing.T) {
 		t.Fatalf("blacklist lost to discovery: %v %v", ok, err)
 	}
 	rules.Config.GRASPRepoBlacklist = nil
+	if err := db.ExpireHydrationHold(ctx, root.ID.Hex(), time.Unix(1000, 0)); err != nil {
+		t.Fatal(err)
+	}
+	for _, ev := range []nostr.Event{replacement, signed(t, root.Kind, 996, 3, nostr.Tag{"d", "repo"})} {
+		if ok, err := a.Submit(ctx, Input{Event: ev}); ok || !errors.Is(err, ErrRejected) {
+			t.Fatalf("revoked discovery retained new authority: %v %v", ok, err)
+		}
+	}
 	unavailable := errors.New("discovery ledger unavailable")
-	rules.HeldDiscovery = func(context.Context, nostr.Event, func(nostr.Event) bool) (bool, error) { return false, unavailable }
+	rules.HeldDiscovery = func(context.Context, string, func(nostr.Event) bool) ([]nostr.Event, error) { return nil, unavailable }
 	if ok, err := a.Submit(ctx, Input{Event: outsider}); ok || !errors.Is(err, unavailable) {
 		t.Fatalf("lookup failure mistaken for a discovery decision: %v %v", ok, err)
 	}
@@ -121,6 +132,16 @@ func TestAbbreviatedStateIsInertAndHookUsesCoordinate(t *testing.T) {
 	}
 	if _, err := a.ProposedState(ctx, coordinate(held.PubKey, "repo")); !errors.Is(err, sql.ErrNoRows) {
 		t.Fatalf("cross-coordinate proposal: %v", err)
+	}
+	a.objectType = func(context.Context, string, string) string { return "commit" }
+	if ok, err := a.Submit(ctx, Input{Event: full}); !ok || err != nil {
+		t.Fatalf("full state did not become accepted: %v %v", ok, err)
+	}
+	if ev, err := a.GitPushState(ctx, c); err != nil || ev.ID != full.ID {
+		t.Fatalf("exact coordinate lost its accepted Git proof: %v %v", ev, err)
+	}
+	if _, err := a.GitPushState(ctx, coordinate(held.PubKey, "repo")); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("accepted proof crossed repository coordinates: %v", err)
 	}
 	allowed = false
 	if _, err := a.ProposedState(ctx, c); !errors.Is(err, sql.ErrNoRows) {

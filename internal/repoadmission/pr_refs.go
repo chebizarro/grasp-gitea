@@ -59,6 +59,17 @@ func (s *Service) HeldPRTip(ctx context.Context, c nostrauthz.RepositoryCoordina
 // ref pushed before its signed event is only provisional. Delete only the
 // exact old value and never follow symbolic refs.
 func discardMismatchedPRRef(ctx context.Context, path string, id nostr.ID, tip string) (bool, error) {
+	return repairPRRef(ctx, path, id, tip, false)
+}
+
+// RepairAdmittedPRRef installs the signed tip, including after a native push
+// committed concurrently with event admission. The caller owns placement.
+func RepairAdmittedPRRef(ctx context.Context, path string, id nostr.ID, tip string) error {
+	_, err := repairPRRef(ctx, path, id, tip, true)
+	return err
+}
+
+func repairPRRef(ctx context.Context, path string, id nostr.ID, tip string, install bool) (bool, error) {
 	ref := refsnostr.RefPrefix + id.Hex()
 	out, err := exec.CommandContext(ctx, "git", "--git-dir", path, "for-each-ref", "--format=%(refname) %(objectname) %(symref)", ref).Output()
 	if err != nil {
@@ -66,9 +77,22 @@ func discardMismatchedPRRef(ctx context.Context, path string, id nostr.ID, tip s
 	}
 	for _, line := range strings.Split(string(out), "\n") {
 		fields := strings.SplitN(line, " ", 3)
-		if len(fields) == 3 && fields[0] == ref && fields[2] == "" && validHydrationOID(fields[1]) && fields[1] != tip {
-			return true, exec.CommandContext(ctx, "git", "--git-dir", path, "update-ref", "--no-deref", "-d", ref, fields[1]).Run()
+		if len(fields) != 3 || fields[0] != ref {
+			continue
 		}
+		if fields[2] != "" || !validHydrationOID(fields[1]) {
+			return false, errors.New("ref is symbolic or malformed")
+		}
+		if fields[1] == tip {
+			return false, nil
+		}
+		if install {
+			return true, exec.CommandContext(ctx, "git", "--git-dir", path, "update-ref", "--no-deref", ref, tip, fields[1]).Run()
+		}
+		return true, exec.CommandContext(ctx, "git", "--git-dir", path, "update-ref", "--no-deref", "-d", ref, fields[1]).Run()
+	}
+	if install {
+		return false, exec.CommandContext(ctx, "git", "--git-dir", path, "update-ref", "--no-deref", ref, tip, strings.Repeat("0", len(tip))).Run()
 	}
 	return false, nil
 }

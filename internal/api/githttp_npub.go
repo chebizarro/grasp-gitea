@@ -35,7 +35,9 @@ const (
 // every remaining Gitea request.
 func (s *Server) rootHandler(w http.ResponseWriter, r *http.Request) {
 	if r.URL.Path == "/" && s.rootRelayHandler != nil {
-		setGitHTTPCORS(w.Header())
+		w.Header().Set("Access-Control-Allow-Origin", gitHTTPCORSAllowOrigin)
+		w.Header().Set("Access-Control-Allow-Methods", gitHTTPCORSAllowMethods)
+		w.Header().Set("Access-Control-Allow-Headers", "Content-Type")
 		if r.Method == http.MethodOptions {
 			w.WriteHeader(http.StatusNoContent)
 			return
@@ -278,7 +280,7 @@ func (s *Server) gitHTTPNpubProxy(w http.ResponseWriter, r *http.Request, npub, 
 	}
 	mapped := giteaproxy.MappedRepo{Owner: mapping.Owner, Name: mapping.RepoName, ExpectedID: mapping.GiteaRepoID, PrivateMember: s.private != nil}
 	if s.completeGitReceive != nil {
-		mapped.ReceiveComplete = func(ctx context.Context) error { return s.completeGitReceive(ctx, mapping) }
+		mapped.ReceiveComplete = func(ctx context.Context, refs ...string) error { return s.completeGitReceive(ctx, mapping, refs...) }
 	}
 	s.giteaProxy.ServeMappedGit(w, r, mapped, gitSubpath)
 }

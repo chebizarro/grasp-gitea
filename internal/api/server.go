@@ -57,7 +57,7 @@ type Server struct {
 	repositoryInspector     giteaproxy.RepositoryInspector
 	domainAffiliationMaxAge time.Duration
 	rootRelayHandler        http.Handler
-	completeGitReceive      func(context.Context, store.Mapping) error
+	completeGitReceive      func(context.Context, store.Mapping, ...string) error
 	heldPRTip               func(context.Context, nostrauthz.RepositoryCoordinate, nostr.ID) (string, error)
 	stateProposal           func(context.Context, nostrauthz.RepositoryCoordinate) (*nostr.Event, error)
 	signerAuthorizer        SignerAuthorizer
@@ -138,7 +138,7 @@ func (s *Server) SetPendingGit(fn func(http.ResponseWriter, *http.Request, strin
 	s.pendingGit = fn
 }
 
-func (s *Server) SetGitReceiveCompletion(fn func(context.Context, store.Mapping) error) {
+func (s *Server) SetGitReceiveCompletion(fn func(context.Context, store.Mapping, ...string) error) {
 	s.completeGitReceive = fn
 }
 
@@ -189,10 +189,12 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/outbound-events", method(http.MethodGet, s.requireAuth(s.outboundEvents)))
 	mux.HandleFunc("/signer/authorize", method(http.MethodPost, s.requireAuth(s.signerAuthorize)))
 	mux.HandleFunc("/repository-state/propose", method(http.MethodPost, s.requireAuth(s.proposeRepositoryState)))
-	mux.HandleFunc("/repository-state/proposed", method(http.MethodGet, s.requireAuth(s.proposedRepositoryState)))
-	if s.heldPRTip != nil {
-		mux.HandleFunc("/repository-state/held-pr-tip", method(http.MethodGet, s.heldPullRequestTip))
+	if s.stateProposal == nil {
+		mux.HandleFunc("/repository-state/proposed", method(http.MethodGet, s.requireAuth(s.proposedRepositoryState)))
+	} else {
+		mux.HandleFunc("/repository-state/proposed", http.NotFound)
 	}
+	mux.HandleFunc("/repository-state/held-pr-tip", http.NotFound)
 	if s.archivePlacementDir != "" {
 		mux.HandleFunc("/repository-state/push-access", method(http.MethodGet, s.requireAuth(s.repositoryPushAccess)))
 	}

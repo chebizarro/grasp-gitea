@@ -32,23 +32,10 @@ func (s *Service) ApplyGitFeed(ctx context.Context, admission *repoadmission.Ser
 		})
 	case nostr.KindGitPullRequest, nostr.KindGitPullRequestUpdate:
 		return admission.WithCurrentPR(ctx, item, func(path, oid string) error {
-			ref := "refs/nostr/" + item.Event.ID.Hex()
-			current, err := exec.CommandContext(ctx, "git", "--git-dir", path, "for-each-ref", "--format=%(objectname) %(symref)", ref).Output()
-			if err != nil {
+			if err := admission.TrackPRRef(ctx, item.Coordinate, item.Event.ID.Hex(), oid); err != nil {
 				return err
 			}
-			if len(current) == 0 || string(current) == oid+" \n" {
-				if err := admission.TrackPRRef(ctx, item.Coordinate, item.Event.ID.Hex(), oid); err != nil {
-					return err
-				}
-			}
-			if string(current) == oid+" \n" {
-				return nil
-			}
-			if len(current) != 0 {
-				return fmt.Errorf("ref %s already exists with a different tip", ref)
-			}
-			return exec.CommandContext(ctx, "git", "--git-dir", path, "update-ref", "--no-deref", ref, oid, strings.Repeat("0", len(oid))).Run()
+			return repoadmission.RepairAdmittedPRRef(ctx, path, item.Event.ID, oid)
 		})
 	}
 	return nil

@@ -59,20 +59,6 @@ func (s *Service) HeldStateScopes(ctx context.Context) ([]HeldStateScope, error)
 	return out, nil
 }
 
-// HeldMaintainerDiscovery checks eligible listed holds without exposing them.
-func (s *Service) HeldMaintainerDiscovery(ctx context.Context, ev nostr.Event, listed func(nostr.Event) bool) (bool, error) {
-	roots, err := s.HeldListedAnnouncements(ctx, ev.Tags.GetD(), listed)
-	if err != nil {
-		return false, err
-	}
-	for _, root := range roots {
-		if root.PubKey != ev.PubKey && discoveryLists(root, ev.PubKey) {
-			return true, nil
-		}
-	}
-	return false, nil
-}
-
 // HeldListedAnnouncements feeds only the internal Git authority and discovery
 // paths. It must not be used for relay reads, membership, or CI.
 func (s *Service) HeldListedAnnouncements(ctx context.Context, identifier string, listed func(nostr.Event) bool) ([]nostr.Event, error) {
@@ -379,7 +365,16 @@ type GitDemand struct {
 // coordinate. CurrentGitDemand revalidates the accepted-state resolver,
 // including signer membership and the current physical mapping.
 func (s *Service) ProposedState(ctx context.Context, c nostrauthz.RepositoryCoordinate) (*nostr.Event, error) {
-	rows, err := s.ledger.HydrationRecords(ctx, c.String())
+	return s.gitPushState(ctx, c, true)
+}
+
+// GitPushState selects both accepted and held state from one coordinate journal.
+func (s *Service) GitPushState(ctx context.Context, c nostrauthz.RepositoryCoordinate) (*nostr.Event, error) {
+	return s.gitPushState(ctx, c, false)
+}
+
+func (s *Service) gitPushState(ctx context.Context, c nostrauthz.RepositoryCoordinate, heldOnly bool) (*nostr.Event, error) {
+	rows, err := s.ledger.GitStateRecords(ctx, c.String())
 	if err != nil {
 		return nil, err
 	}
@@ -404,7 +399,7 @@ func (s *Service) ProposedState(ctx context.Context, c nostrauthz.RepositoryCoor
 		}
 		// Rows are newest first; never let an older proposal supersede a
 		// currently authorized accepted state.
-		if !d.Held {
+		if heldOnly && !d.Held {
 			return nil, sql.ErrNoRows
 		}
 		return &d.Event, nil

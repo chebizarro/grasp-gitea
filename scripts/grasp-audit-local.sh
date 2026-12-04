@@ -7,7 +7,7 @@ usage() { echo "Usage: $0 NGIT_GRASP_CHECKOUT [02,03,05,06,lifecycle|off] [PORT_
 reference=$(cd "$1" && pwd -P)
 profiles=${2:-02,06}
 base=${3:-24120}
-[[ $base =~ ^[0-9]{4,5}$ && $base -ge 1024 && $base -le 65533 ]] || usage
+[[ $base =~ ^[0-9]{4,5}$ && $base -ge 1024 && $base -le 65532 ]] || usage
 case "$profiles" in
  off) ;;
  *) [[ $profiles =~ ^(02|03|05|06|lifecycle)(,(02|03|05|06|lifecycle))*$ ]] || usage ;;
@@ -95,10 +95,10 @@ managed docker run --rm --name "$builder" --label "$label" --network none \
  -e GOMODCACHE=/gomod -e GOPROXY=off -e GOSUMDB=off -w /src golang:1.26-trixie \
  go build -tags netgo -ldflags '-linkmode external -extldflags -static' -o /out/hook ./cmd/grasp-pre-receive >&2
 
-public=$((base+1)); embedded=$((base+2)); origin="http://127.0.0.1:$public"
-python3 - "$base" "$public" "$embedded" <<'PY'
+public=$((base+1)); embedded=$((base+2)); hook_port=$((base+3)); origin="http://127.0.0.1:$public"
+python3 - "$base" "$public" "$embedded" "$hook_port" <<'PY'
 import socket, sys
-for address, port in zip(('127.0.0.1', '127.0.0.1', '0.0.0.0'), sys.argv[1:]):
+for address, port in zip(('127.0.0.1', '127.0.0.1', '0.0.0.0', '127.0.0.1'), sys.argv[1:]):
     with socket.socket() as s:
         s.bind((address, int(port)))
 PY
@@ -112,8 +112,8 @@ if has 02; then
  hook_token=$(openssl rand -hex 32)
  printf '%s\n' "$hook_token" >"$run/hook-token"
  chmod 644 "$run/hook-token" # Gitea's unprivileged hook user; parent is 0700.
- forge_flags=(-v "$run/hook-token:/run/secrets/grasp-admin-api-token:ro" -e "GRASP_HOOK_ADMIN_URL=http://host.docker.internal:$public")
- flags=("GIT_BACKEND_USER=auditadmin" "GIT_BACKEND_PASSWORD=$forge_password" "ADMIN_API_TOKEN=$hook_token")
+ forge_flags=(-v "$run/hook-token:/run/secrets/grasp-admin-api-token:ro" -e "GRASP_HOOK_ADMIN_URL=http://host.docker.internal:$public" -e "GRASP_HOOK_STATE_URL=http://host.docker.internal:$hook_port")
+ flags=("GIT_BACKEND_USER=auditadmin" "GIT_BACKEND_PASSWORD=$forge_password" "ADMIN_API_TOKEN=$hook_token" "GRASP_GIT_HOOK_LISTEN=127.0.0.1:$hook_port")
 fi
 managed docker run --rm -d --name "$forge" --label "$label" --add-host host.docker.internal:host-gateway \
  -p "127.0.0.1:$base:3000" -v "$run/gitea:/data" -v "$run/hook:/usr/local/bin/grasp-pre-receive:ro" \

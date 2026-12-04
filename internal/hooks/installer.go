@@ -132,7 +132,8 @@ func (i *Installer) renderHook(npub, repoID string, migrationAware bool) (string
 	}
 	if i.privateMode {
 		guard += "export GRASP_HOOK_PRIVATE_MODE=1\n"
-	} else if i.heldPRLookup {
+	}
+	if i.heldPRLookup {
 		guard += heldPRHookExport
 	}
 	return fmt.Sprintf("#!/bin/sh\n%sexport GRASP_HOOK_RELAY_URL='%s'\nexport GRASP_REPO_NPUB='%s'\nexport GRASP_REPO_ID='%s'\nexec '%s' \"$@\"\n", guard, hookRelayURL, npub, repoID, i.hookBinaryPath), nil

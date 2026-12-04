@@ -92,54 +92,76 @@ func (p Rules) listedMaintainer(ctx context.Context, ev nostr.Event) (bool, erro
 			return false, err
 		}
 	}
+	// A saved discovery is only a link in the graph, never an anchor.
+	// Traverse from currently eligible listed announcements so revoking the
+	// last invitation stops both self-replacement and downstream invitations.
 	f := nostr.Filter{Kinds: []nostr.Kind{nostr.KindRepositoryAnnouncement}, Tags: nostr.TagMap{"d": {ev.Tags.GetD()}}}
+	links := make(map[string][]string)
+	var queue []string
 	for root := range p.Query(ctx, f, 500) {
-		if !f.Matches(root) || (!p.Config.GRASP02Enabled && (root.PubKey == ev.PubKey || !p.Listed(root))) || nostrverify.ValidateEventIDAndSignature(&root) != nil {
+		if !f.Matches(root) || nostrverify.ValidateEventIDAndSignature(&root) != nil || p.restrict(coordinate(root.PubKey, root.Tags.GetD())) != nil {
 			continue
 		}
-		if p.restrict(coordinate(root.PubKey, root.Tags.GetD())) != nil {
+		if p.Listed(root) {
+			queue = append(queue, discoveryKeys(root)...)
 			continue
 		}
-		if !p.Listed(root) {
-			if p.Ledger == nil {
-				continue
-			}
-			_, visible, err := p.Ledger.AdmissionVisibility(ctx, root.ID.Hex())
-			if err != nil {
-				return false, err
-			}
-			if !visible {
-				continue
-			}
+		if !p.Config.GRASP02Enabled || p.Ledger == nil {
+			continue
 		}
-		if root.PubKey == ev.PubKey || discoveryLists(root, ev.PubKey) {
-			return true, nil
+		_, visible, err := p.Ledger.AdmissionVisibility(ctx, root.ID.Hex())
+		if err != nil {
+			return false, err
+		}
+		if visible && root.PubKey != ev.PubKey {
+			links[root.PubKey.Hex()] = discoveryKeys(root)
 		}
 	}
 	if p.Config.GRASP02Enabled && p.HeldDiscovery != nil {
-		return p.HeldDiscovery(ctx, ev, p.Listed)
+		holds, err := p.HeldDiscovery(ctx, ev.Tags.GetD(), p.Listed)
+		if err != nil {
+			return false, err
+		}
+		for _, root := range holds {
+			if root.PubKey != ev.PubKey {
+				queue = append(queue, discoveryKeys(root)...)
+			}
+		}
+	}
+	target := ev.PubKey.Hex()
+	seen := make(map[string]bool)
+	for len(queue) != 0 {
+		key := queue[0]
+		queue = queue[1:]
+		if key == target {
+			return true, nil
+		}
+		if !seen[key] {
+			seen[key] = true
+			queue = append(queue, links[key]...)
+		}
 	}
 	return false, nil
 }
 
-// Explicit role tags suppress legacy invitations. Ended and malformed role
-// histories and moderator tags do not create a discovery path.
-func discoveryLists(ev nostr.Event, author nostr.PubKey) bool {
-	hasRoles, legacy := false, false
+// Indexed roles suppress the legacy fallback.
+func discoveryKeys(ev nostr.Event) []string {
+	hasRoles := false
+	var roles, legacy []string
 	for _, tag := range ev.Tags {
 		if len(tag) == 0 {
 			continue
 		}
 		switch tag[0] {
 		case "maintainers":
-			legacy = legacy || slices.Contains(tag[1:], author.Hex())
+			legacy = append(legacy, tag[1:]...)
 		case "M", "m", "o":
 			hasRoles = true
-			if tag[0] == "o" || len(tag) < 2 || (len(tag) > 2 && len(tag)%2 == 0) {
+			if tag[0] == "o" || len(tag) < 2 || len(tag)%2 == 0 && len(tag) != 2 {
 				continue
 			}
-			key, err := nostr.PubKeyFromHex(tag[1])
-			if err != nil || key != author {
+			pk, err := nostr.PubKeyFromHex(tag[1])
+			if err != nil {
 				continue
 			}
 			valid := true
@@ -150,11 +172,14 @@ func discoveryLists(ev nostr.Event, author nostr.PubKey) bool {
 				}
 			}
 			if valid {
-				return true
+				roles = append(roles, pk.Hex())
 			}
 		}
 	}
-	return !hasRoles && legacy
+	if hasRoles {
+		return roles
+	}
+	return legacy
 }
 
 func (p Rules) currentListed(ctx context.Context, ev nostr.Event) bool {

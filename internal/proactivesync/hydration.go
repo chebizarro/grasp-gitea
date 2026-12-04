@@ -2,12 +2,14 @@ package proactivesync
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"net/http"
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -107,7 +109,7 @@ func (h *Hydrator) ObserveLocalPush(ctx context.Context, m store.Mapping, oid st
 
 // CompleteMappedReceive rechecks locally satisfied holds before the
 // canonical Git response is sent. This never fetches from other services.
-func (h *Hydrator) CompleteMappedReceive(ctx context.Context, m store.Mapping) error {
+func (h *Hydrator) CompleteMappedReceive(ctx context.Context, m store.Mapping, refs ...string) error {
 	ctx, cancel := context.WithTimeout(ctx, maxHydrationJobTime)
 	defer cancel()
 	c := nostrauthz.RepositoryCoordinate{OwnerPubkey: m.Pubkey, RepoID: m.RepoID}
@@ -118,21 +120,36 @@ func (h *Hydrator) CompleteMappedReceive(ctx context.Context, m store.Mapping) e
 	if current.Migrating || current.GiteaRepoID != m.GiteaRepoID || current.Owner != m.Owner || current.RepoName != m.RepoName {
 		return repoadmission.ErrRejected
 	}
-	rows, err := h.ledger.HydrationRecords(ctx, c.String())
-	if err != nil {
-		return err
-	}
-	var activeStateChecked bool
-	var mismatch bool
-	for _, row := range rows {
-		if row.Kind == int(nostr.KindRepositoryAnnouncement) {
+	// Ref status comes from the completed receive-pack report. Look up PRs
+	// by exact event ID rather than inspecting every row in the repository.
+	var stateTouched, mismatch bool
+	seen := make(map[string]bool)
+	for _, ref := range refs {
+		stateTouched = stateTouched || strings.HasPrefix(ref, "refs/heads/") || strings.HasPrefix(ref, "refs/tags/")
+		id, ok := strings.CutPrefix(ref, "refs/nostr/")
+		if !ok || seen[id] {
 			continue
 		}
-		if row.Phase == "active" && row.Kind == int(nostr.KindRepositoryState) {
-			if activeStateChecked {
-				continue
-			}
-			activeStateChecked = true
+		seen[id] = true
+		if _, err := nostr.IDFromHex(id); err != nil {
+			continue
+		}
+		row, err := h.ledger.Admission(ctx, id)
+		if errors.Is(err, sql.ErrNoRows) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		if row.Coordinate != c.String() || (row.Kind != int(nostr.KindGitPullRequest) && row.Kind != int(nostr.KindGitPullRequestUpdate)) {
+			continue
+		}
+		contributor, err := h.ledger.IsContributorAdmission(ctx, id)
+		if err != nil {
+			return err
+		}
+		if contributor {
+			continue
 		}
 		d, err := h.admission.CurrentGitDemand(ctx, row)
 		if errors.Is(err, repoadmission.ErrRejected) {
@@ -141,21 +158,27 @@ func (h *Hydrator) CompleteMappedReceive(ctx context.Context, m store.Mapping) e
 		if err != nil {
 			return err
 		}
-		if d.RepoPath == "" || d.PendingAnnouncement != "" {
+		removed, err := h.admission.CheckReceivedPR(ctx, d)
+		if errors.Is(err, repoadmission.ErrRejected) {
 			continue
 		}
-		if d.Event.Kind == nostr.KindGitPullRequest || d.Event.Kind == nostr.KindGitPullRequestUpdate {
-			removed, err := h.admission.CheckReceivedPR(ctx, d)
-			if errors.Is(err, repoadmission.ErrRejected) {
-				continue
-			}
-			if err != nil {
-				return err
-			}
-			mismatch = mismatch || removed
+		if err != nil {
+			return err
 		}
+		mismatch = mismatch || removed
 		if len(h.missing(ctx, d.RepoPath, purgatory.RequiredSHAs(&d.Event))) == 0 {
 			if err := h.releaseReceived(ctx, c, d.Event); err != nil && !errors.Is(err, repoadmission.ErrRejected) {
+				return err
+			}
+		}
+	}
+	if stateTouched {
+		ev, err := h.admission.GitPushState(ctx, c)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return err
+		}
+		if ev != nil {
+			if err := h.releaseReceived(ctx, c, *ev); err != nil && !errors.Is(err, repoadmission.ErrRejected) {
 				return err
 			}
 		}

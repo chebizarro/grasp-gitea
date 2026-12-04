@@ -38,7 +38,7 @@ func TestHeldPRTipCheck(t *testing.T) {
 		}
 	}))
 	defer server.Close()
-	t.Setenv("GRASP_HOOK_ADMIN_URL", server.URL)
+	t.Setenv("GRASP_HOOK_STATE_URL", server.URL)
 	if err := checkHeldPRTip(t.Context(), owner, "demo", id, tip); err != nil {
 		t.Fatalf("matching signed tip refused: %v", err)
 	}
@@ -99,6 +99,7 @@ func TestProposedStateHookValidatesCoordinateAndFullID(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Setenv("GRASP_HOOK_ADMIN_TOKEN_FILE", tokenFile)
+	t.Setenv("GRASP_HOOK_HELD_PR_LOOKUP", "1")
 	for _, tc := range []struct {
 		name, coordinate, oid string
 		want                  bool
@@ -117,7 +118,7 @@ func TestProposedStateHookValidatesCoordinateAndFullID(t *testing.T) {
 				_ = json.NewEncoder(w).Encode(map[string]any{"event": ev, "coordinate": tc.coordinate})
 			}))
 			defer server.Close()
-			t.Setenv("GRASP_HOOK_ADMIN_URL", server.URL)
+			t.Setenv("GRASP_HOOK_STATE_URL", server.URL)
 			state, err := fetchProposedRepositoryState(t.Context(), owner.Public().Hex(), "repo")
 			if tc.want && (err != nil || state.Branches["main"] != tc.oid) || !tc.want && err == nil {
 				t.Fatalf("wanted authorization %v, got %v %v", tc.want, state, err)

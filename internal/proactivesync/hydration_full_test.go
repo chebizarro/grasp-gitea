@@ -5,6 +5,7 @@ package proactivesync
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"iter"
 	"net/http"
@@ -60,6 +61,13 @@ func (b stalledReceive) Read([]byte) (int, error) {
 	close(b.reading)
 	<-b.release
 	return 0, io.ErrUnexpectedEOF
+}
+
+type unexpectedPackReader struct{ t *testing.T }
+
+func (r unexpectedPackReader) Read([]byte) (int, error) {
+	r.t.Error("denied receive read a pack byte")
+	return 0, io.EOF
 }
 
 func TestGRASP02PendingFirstPush(t *testing.T) {
@@ -193,7 +201,32 @@ func testPendingFirstPush(t *testing.T, failProvision bool) {
 	if _, err := os.Stat(admission.HydrationStage(ann.ID)); !os.IsNotExist(err) {
 		t.Fatalf("unsigned pending push created staging: %v", err)
 	}
-	state := hydrationEvent(t, nostr.KindRepositoryState, clock(), nostr.Tag{"d", "repo"}, nostr.Tag{"refs/heads/main", oid})
+	t.Run("unsigned preamble never spools", func(t *testing.T) {
+		t.Setenv("TMPDIR", filepath.Join(dir, "no-such-spool-directory"))
+		command := strings.Repeat("0", 40) + " " + oid + " refs/heads/main\x00report-status"
+		preamble := strings.NewReader(fmt.Sprintf("%04x%s0000", 4+len(command), command))
+		pack := unexpectedPackReader{t}
+		r := httptest.NewRequest(http.MethodPost, clone+"/git-receive-pack", io.MultiReader(preamble, pack))
+		r.Header.Set("Content-Type", "application/x-git-receive-pack-request")
+		w := httptest.NewRecorder()
+		if !h.ServePendingGit(w, r, mapping.Npub, "repo", "git-receive-pack") || w.Code != http.StatusOK || !strings.Contains(w.Body.String(), "ng refs/heads/main") {
+			t.Fatalf("unsigned receive did not reject from memory: %d %s", w.Code, w.Body.String())
+		}
+	})
+	partial := hydrationEvent(t, nostr.KindRepositoryState, clock(), nostr.Tag{"d", "repo"}, nostr.Tag{"refs/heads/main", oid}, nostr.Tag{"refs/heads/missing", strings.Repeat("a", 40)})
+	if ok, err := admission.Submit(ctx, repoadmission.Input{Event: partial}); ok || err != nil {
+		t.Fatalf("partial state should be held: %v %v", ok, err)
+	}
+	pushPartial := exec.CommandContext(ctx, "git", "push", clone, "HEAD:refs/heads/main")
+	pushPartial.Dir = local
+	if out, err := pushPartial.CombinedOutput(); err == nil || !strings.Contains(string(out), "[remote rejected]") {
+		t.Fatalf("receiver acknowledged an incomplete state: %v %s", err, out)
+	}
+	if got := fixtureGit(t, local, "ls-remote", clone); got != "" {
+		t.Fatalf("partial receive published ref(s): %s", got)
+	}
+	now.Add(time.Second.Milliseconds())
+	state := hydrationEvent(t, nostr.KindRepositoryState, clock(), nostr.Tag{"d", "repo"}, nostr.Tag{"HEAD", "refs/heads/main"}, nostr.Tag{"refs/heads/main", oid})
 	if accepted, err := admission.Submit(ctx, repoadmission.Input{Event: state}); accepted || err != nil {
 		t.Fatalf("expected state hold: %v %v", accepted, err)
 	}
@@ -367,22 +400,28 @@ func testPendingFirstPush(t *testing.T, failProvision bool) {
 	}
 	// Model the ref transaction winning a race after event admission.
 	fixtureGit(t, path, "update-ref", ref, oid)
-	if err := h.CompleteMappedReceive(ctx, mapping); err == nil || !strings.Contains(err.Error(), "conflicts with its signed tip") {
+	if err := h.CompleteMappedReceive(ctx, mapping, ref); err == nil || !strings.Contains(err.Error(), "conflicts with its signed tip") {
 		t.Fatalf("late mismatched ref acknowledged: %v", err)
 	}
 	if got := fixtureGit(t, path, "for-each-ref", "--format=%(objectname)", ref); got != "" {
 		t.Fatalf("late mismatched PR ref remains: %s", got)
 	}
 	fixtureGit(t, path, "fetch", local, prOID)
-	if err := h.CompleteMappedReceive(ctx, mapping); err != nil {
+	if err := h.CompleteMappedReceive(ctx, mapping, ref); err != nil {
 		t.Fatal(err)
 	}
 	if _, visible, err := admission.Visible(ctx, pr); err != nil || !visible {
 		t.Fatalf("completed mapped receive did not release PR: %v %v", visible, err)
 	}
-	// Model an interrupted application after admission became durable.
-	fixtureGit(t, path, "update-ref", "-d", ref, prOID)
-	if err := h.CompleteMappedReceive(ctx, mapping); err != nil {
+	// Native Git committed a wrong tip but its receive request was canceled
+	// before completion. Durable Git feed replay, not the request, repairs it.
+	fixtureGit(t, path, "update-ref", ref, oid, prOID)
+	interrupted, cancel := context.WithCancel(ctx)
+	cancel()
+	if err := h.CompleteMappedReceive(interrupted, mapping, ref); err == nil {
+		t.Fatal("canceled receive unexpectedly completed")
+	}
+	if err := h.sync.ApplyGitFeed(ctx, admission, repoadmission.FeedItem{Event: pr, Coordinate: coord, Visible: true}); err != nil {
 		t.Fatal(err)
 	}
 	if got := fixtureGit(t, path, "rev-parse", ref); got != prOID {

@@ -8,13 +8,17 @@ import (
 // receiveReportCommitted recognizes report-status and report-status-v2,
 // including when their packet stream is sent on sideband channel 1. Channel
 // 2 progress and channel 3 errors cannot be mistaken for committed updates.
-func receiveReportCommitted(report []byte) bool {
+func receiveReportCommitted(report []byte) bool { return len(receivedRefs(report)) > 0 }
+
+func receivedRefs(report []byte) []string {
+	var refs []string
 	var band []byte
 	if len(report) >= 5 && report[4] >= 1 && report[4] <= 3 {
+		band = make([]byte, 0, len(report))
 		for len(report) != 0 {
 			packet, rest, ok := receivePacket(report)
 			if !ok {
-				return false
+				return nil
 			}
 			if len(packet) > 0 && packet[0] == 1 {
 				band = append(band, packet[1:]...)
@@ -25,19 +29,26 @@ func receiveReportCommitted(report []byte) bool {
 	}
 	unpack, report, ok := receivePacket(report)
 	if !ok || !bytes.Equal(bytes.TrimSuffix(unpack, []byte("\n")), []byte("unpack ok")) {
-		return false
+		return nil
 	}
 	for len(report) != 0 {
 		packet, rest, ok := receivePacket(report)
-		if !ok || len(packet) == 0 {
-			return false
+		if !ok {
+			return nil
+		}
+		if len(packet) == 0 {
+			return refs
 		}
 		if bytes.HasPrefix(packet, []byte("ok refs/")) {
-			return true
+			ref := bytes.TrimSuffix(packet[3:], []byte("\n"))
+			if len(refs) >= 128 || len(ref) > 1024 {
+				return nil
+			}
+			refs = append(refs, string(ref))
 		}
 		report = rest
 	}
-	return false
+	return refs
 }
 
 func receivePacket(input []byte) (packet, rest []byte, ok bool) {

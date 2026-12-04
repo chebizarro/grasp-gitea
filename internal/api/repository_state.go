@@ -73,6 +73,18 @@ func (s *Server) heldPullRequestTip(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]string{"commit": tip})
 }
 
+// GitHookHandler is served only on the dedicated internal hook listener.
+func (s *Server) GitHookHandler() http.Handler {
+	mux := http.NewServeMux()
+	if s.stateProposal != nil {
+		mux.HandleFunc("/repository-state/proposed", method(http.MethodGet, s.requireAuth(s.proposedRepositoryState)))
+	}
+	if s.heldPRTip != nil {
+		mux.HandleFunc("/repository-state/held-pr-tip", method(http.MethodGet, s.heldPullRequestTip))
+	}
+	return mux
+}
+
 func (s *Server) SetStateProposal(fn func(context.Context, nostrauthz.RepositoryCoordinate) (*nostr.Event, error)) {
 	s.stateProposal = fn
 }

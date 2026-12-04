@@ -14,6 +14,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/sharegap/grasp-gitea/internal/auth"
 	"github.com/sharegap/grasp-gitea/internal/gitea"
@@ -184,7 +185,10 @@ func TestMappedGitCompletesBeforeSendingReceiveReport(t *testing.T) {
 	w := httptest.NewRecorder()
 	m := mapped(7)
 	called := false
-	m.ReceiveComplete = func(ctx context.Context) error {
+	m.ReceiveComplete = func(ctx context.Context, refs ...string) error {
+		if len(refs) != 1 || refs[0] != "refs/heads/main" {
+			t.Errorf("completion refs = %q", refs)
+		}
 		select {
 		case <-finished:
 		default:
@@ -200,6 +204,58 @@ func TestMappedGitCompletesBeforeSendingReceiveReport(t *testing.T) {
 	proxy.ServeMappedGit(w, r, m, "git-receive-pack")
 	if !called || w.Code != http.StatusOK || w.Body.String() != unpack+refs {
 		t.Fatalf("receive response: called=%v status=%d body=%q", called, w.Code, w.Body.String())
+	}
+}
+
+func TestMappedGitReceiveBoundsConcurrencyAndStalledReport(t *testing.T) {
+	started := make(chan struct{}, 1)
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/x-git-receive-pack-result")
+		started <- struct{}{}
+		w.(http.Flusher).Flush()
+		<-r.Context().Done()
+	}))
+	defer backend.Close()
+	proxy, err := New(Config{GiteaURL: backend.URL}, nil, stubInspector{id: 7}, nil, discardLogger())
+	if err != nil {
+		t.Fatal(err)
+	}
+	proxy.receiveReportTimeout = 30 * time.Millisecond
+	m := mapped(7)
+	m.ReceiveComplete = func(context.Context, ...string) error {
+		t.Error("incomplete report reached completion")
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	call := func() int {
+		w := httptest.NewRecorder()
+		r := httptest.NewRequestWithContext(ctx, http.MethodPost, "/npub1owner/repo.git/git-receive-pack", nil)
+		proxy.ServeMappedGit(w, r, m, "git-receive-pack")
+		return w.Code
+	}
+	for range cap(proxy.receiveSlots) {
+		proxy.receiveSlots <- struct{}{}
+	}
+	if code := call(); code != http.StatusServiceUnavailable {
+		t.Fatalf("saturated mapped receive returned %d", code)
+	}
+	select {
+	case <-started:
+		t.Fatal("saturated receive reached upstream")
+	default:
+	}
+	<-proxy.receiveSlots
+	if code := call(); code != http.StatusBadGateway || ctx.Err() != nil {
+		t.Fatalf("stalled report returned %d, enclosing context: %v", code, ctx.Err())
+	}
+	select {
+	case <-started:
+	default:
+		t.Fatal("stalled receive never reached upstream")
+	}
+	if got := len(proxy.receiveSlots); got != cap(proxy.receiveSlots)-1 {
+		t.Fatalf("stalled receive leaked a slot: %d reserved", got)
 	}
 }
 

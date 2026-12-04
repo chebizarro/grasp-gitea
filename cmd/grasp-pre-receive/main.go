@@ -80,8 +80,17 @@ func main() {
 	}
 
 	privateMode := os.Getenv("GRASP_HOOK_PRIVATE_MODE") == "1"
+	coordinateState := os.Getenv("GRASP_HOOK_HELD_PR_LOOKUP") == "1"
+	if coordinateState && len(updates) > 128 {
+		reject("too many Git ref updates in one receive")
+	}
 	var state *nip34.RepositoryState
-	if requiresStateCheck(updates) {
+	if requiresStateCheck(updates) && coordinateState {
+		state, err = fetchProposedRepositoryState(ctx, pubkey, repoID)
+		if err != nil {
+			reject("no authorized repository state at this coordinate")
+		}
+	} else if requiresStateCheck(updates) {
 		if privateMode {
 			state, err = privateHookState(ctx, relayURL, "/repository-state/accepted", pubkey, repoID)
 		} else {
@@ -134,7 +143,7 @@ func checkHeldPRTip(ctx context.Context, pubkey, repoID, eventID, tip string) er
 	if err != nil || strings.TrimSpace(string(token)) == "" {
 		return errors.New("cannot read PR hook credential")
 	}
-	admin := strings.TrimRight(envOrDefault("GRASP_HOOK_ADMIN_URL", "http://grasp-bridge:8090"), "/")
+	admin := strings.TrimRight(envOrDefault("GRASP_HOOK_STATE_URL", "http://127.0.0.1:8091"), "/")
 	q := url.Values{"pubkey": {pubkey}, "repo_id": {repoID}, "id": {eventID}}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, admin+"/repository-state/held-pr-tip?"+q.Encode(), nil)
 	if err != nil {
@@ -160,7 +169,7 @@ func checkHeldPRTip(ctx context.Context, pubkey, repoID, eventID, tip string) er
 		return errors.New("invalid PR tip proof")
 	}
 	if *proof.Commit != "" && *proof.Commit != tip {
-		return fmt.Errorf("push rejected: refs/nostr/%s conflicts with the held PR's declared tip", eventID)
+		return fmt.Errorf("push rejected: refs/nostr/%s conflicts with the relay event's declared tip", eventID)
 	}
 	return nil
 }
@@ -171,7 +180,11 @@ func fetchProposedRepositoryState(ctx context.Context, pubkey string, repoID str
 	if err != nil {
 		return nil, fmt.Errorf("read hook credential: %w", err)
 	}
+	coordinateState := os.Getenv("GRASP_HOOK_HELD_PR_LOOKUP") == "1"
 	adminURL := strings.TrimRight(envOrDefault("GRASP_HOOK_ADMIN_URL", "http://grasp-bridge:8090"), "/")
+	if coordinateState {
+		adminURL = strings.TrimRight(envOrDefault("GRASP_HOOK_STATE_URL", "http://127.0.0.1:8091"), "/")
+	}
 	endpoint, err := url.Parse(adminURL + "/repository-state/proposed")
 	if err != nil {
 		return nil, fmt.Errorf("parse admin url: %w", err)
@@ -203,6 +216,9 @@ func fetchProposedRepositoryState(ctx context.Context, pubkey string, repoID str
 	}
 	if err := json.NewDecoder(io.LimitReader(response.Body, 1<<20)).Decode(&payload); err != nil {
 		return nil, fmt.Errorf("decode proposed state: %w", err)
+	}
+	if coordinateState && payload.Coordinate == "" {
+		return nil, errors.New("missing coordinate-bound state proof")
 	}
 	if payload.Event.Kind != nostr.KindRepositoryState ||
 		(payload.Coordinate == "" && payload.Event.PubKey.Hex() != pubkey) ||
