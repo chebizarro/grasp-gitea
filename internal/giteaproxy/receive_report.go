@@ -15,12 +15,18 @@ func receivedRefs(report []byte) []string {
 	var band []byte
 	if len(report) >= 5 && report[4] >= 1 && report[4] <= 3 {
 		band = make([]byte, 0, len(report))
-		for len(report) != 0 {
+		for {
 			packet, rest, ok := receivePacket(report)
 			if !ok {
 				return nil
 			}
-			if len(packet) > 0 && packet[0] == 1 {
+			if len(packet) == 0 {
+				if len(rest) != 0 {
+					return nil
+				}
+				break
+			}
+			if packet[0] == 1 {
 				band = append(band, packet[1:]...)
 			}
 			report = rest
@@ -37,6 +43,9 @@ func receivedRefs(report []byte) []string {
 			return nil
 		}
 		if len(packet) == 0 {
+			if len(rest) != 0 {
+				return nil
+			}
 			return refs
 		}
 		if bytes.HasPrefix(packet, []byte("ok refs/")) {
@@ -48,7 +57,7 @@ func receivedRefs(report []byte) []string {
 		}
 		report = rest
 	}
-	return refs
+	return nil
 }
 
 func receivePacket(input []byte) (packet, rest []byte, ok bool) {

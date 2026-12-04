@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -138,19 +139,34 @@ func main() {
 	}
 }
 
+// hookHTTPClient never forwards proof credentials on redirects. The shared
+// Unix socket takes precedence over the parity loopback URL when configured.
+func hookHTTPClient(coordinateState bool) (string, *http.Client) {
+	client := &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	if !coordinateState {
+		return strings.TrimRight(envOrDefault("GRASP_HOOK_ADMIN_URL", "http://grasp-bridge:8090"), "/"), client
+	}
+	if socket := os.Getenv("GRASP_GIT_HOOK_SOCKET"); socket != "" {
+		client.Transport = &http.Transport{DisableKeepAlives: true, DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+			return (&net.Dialer{}).DialContext(ctx, "unix", socket)
+		}}
+		return "http://git-hook.internal", client
+	}
+	return strings.TrimRight(envOrDefault("GRASP_HOOK_STATE_URL", "http://127.0.0.1:8091"), "/"), client
+}
+
 func checkHeldPRTip(ctx context.Context, pubkey, repoID, eventID, tip string) error {
 	token, err := os.ReadFile(envOrDefault("GRASP_HOOK_ADMIN_TOKEN_FILE", "/run/secrets/grasp-admin-api-token"))
 	if err != nil || strings.TrimSpace(string(token)) == "" {
 		return errors.New("cannot read PR hook credential")
 	}
-	admin := strings.TrimRight(envOrDefault("GRASP_HOOK_STATE_URL", "http://127.0.0.1:8091"), "/")
+	admin, client := hookHTTPClient(true)
 	q := url.Values{"pubkey": {pubkey}, "repo_id": {repoID}, "id": {eventID}}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, admin+"/repository-state/held-pr-tip?"+q.Encode(), nil)
 	if err != nil {
 		return err
 	}
 	req.Header.Set("Authorization", "Bearer "+auth.HeldPRHookToken(strings.TrimSpace(string(token))))
-	client := http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	res, err := client.Do(req)
 	if err != nil {
 		return err
@@ -181,10 +197,7 @@ func fetchProposedRepositoryState(ctx context.Context, pubkey string, repoID str
 		return nil, fmt.Errorf("read hook credential: %w", err)
 	}
 	coordinateState := os.Getenv("GRASP_HOOK_HELD_PR_LOOKUP") == "1"
-	adminURL := strings.TrimRight(envOrDefault("GRASP_HOOK_ADMIN_URL", "http://grasp-bridge:8090"), "/")
-	if coordinateState {
-		adminURL = strings.TrimRight(envOrDefault("GRASP_HOOK_STATE_URL", "http://127.0.0.1:8091"), "/")
-	}
+	adminURL, client := hookHTTPClient(coordinateState)
 	endpoint, err := url.Parse(adminURL + "/repository-state/proposed")
 	if err != nil {
 		return nil, fmt.Errorf("parse admin url: %w", err)
@@ -201,7 +214,6 @@ func fetchProposedRepositoryState(ctx context.Context, pubkey string, repoID str
 		return nil, fmt.Errorf("build proposed-state request: %w", err)
 	}
 	req.Header.Set("Authorization", "Bearer "+strings.TrimSpace(string(token)))
-	client := http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	response, err := client.Do(req)
 	if err != nil {
 		return nil, fmt.Errorf("fetch proposed state: %w", err)

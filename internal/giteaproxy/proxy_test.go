@@ -269,6 +269,9 @@ func TestReceiveReportCommitDetection(t *testing.T) {
 		want bool
 	}{
 		{pkt(unpack) + pkt(ngRef) + "0000", false},
+		{pkt(unpack) + pkt(okRef), false},
+		{pkt("\x01" + pkt(unpack) + pkt(okRef) + "0000"), false},
+		{pkt("\x01"+pkt(unpack)+pkt(okRef)) + "0000", false},
 		{pkt(unpack) + pkt(ngRef) + pkt(okRef) + "0000", true},
 		{pkt("\x02"+pkt(okRef)) + pkt("\x01"+pkt(unpack)+pkt(ngRef)+"0000") + "0000", false},
 		{pkt("\x01"+pkt(unpack)) + pkt("\x01"+pkt(okRef)+"0000") + "0000", true},

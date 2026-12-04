@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -1267,16 +1266,7 @@ func main() {
 
 	var hookServer *http.Server
 	if hydrator != nil {
-		addr := strings.TrimSpace(os.Getenv("GRASP_GIT_HOOK_LISTEN"))
-		if addr == "" {
-			addr = "127.0.0.1:8091"
-		}
-		host, _, err := net.SplitHostPort(addr)
-		if err != nil || !net.ParseIP(host).IsLoopback() {
-			logger.Error("GRASP_GIT_HOOK_LISTEN must use a loopback IP and port")
-			os.Exit(1)
-		}
-		listener, err := net.Listen("tcp", addr)
+		listener, err := listenGitHooks(os.Getenv("GRASP_GIT_HOOK_SOCKET"), os.Getenv("GRASP_GIT_HOOK_LISTEN"))
 		if err != nil {
 			logger.Error("cannot bind internal Git hook listener", "error", err)
 			os.Exit(1)
