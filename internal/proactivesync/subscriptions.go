@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"log/slog"
+	"maps"
 	"slices"
 	"strings"
 	"sync"
@@ -18,6 +19,9 @@ import (
 	"github.com/sharegap/grasp-gitea/internal/relay"
 	"github.com/sharegap/grasp-gitea/internal/repoadmission"
 )
+
+const maxActiveRelayPeers = 16
+const maxActiveFiltersPerPeer = 16
 
 const plannerConsumer = "relay-subscriptions-v1"
 const filterChunk = 32
@@ -240,6 +244,7 @@ func (p *subscriptionPlanner) run(ctx context.Context, self []string) error {
 		})
 	}()
 	peers := make(map[string]*relayPeer)
+	var lastDeferred scopeDeferral
 	defer func() {
 		cancel()
 		for _, peer := range peers {
@@ -251,6 +256,15 @@ func (p *subscriptionPlanner) run(ctx context.Context, self []string) error {
 		mu.Lock()
 		desired := planSubscriptions(index, excluded)
 		mu.Unlock()
+		desired, deferred := admitScopes(desired)
+		if deferred != lastDeferred {
+			if deferred.count > 0 {
+				p.logger.Warn("parity relay scopes uncovered until capacity is available", "deferred", deferred.count, "sample_filters", deferred.sample[:min(deferred.count, len(deferred.sample))])
+			} else {
+				p.logger.Info("parity relay scope capacity restored")
+			}
+			lastDeferred = deferred
+		}
 		for endpoint, peer := range peers {
 			if _, ok := desired[endpoint]; !ok {
 				peer.stop()
@@ -276,6 +290,52 @@ func (p *subscriptionPlanner) run(ctx context.Context, self []string) error {
 		case <-changes:
 		}
 	}
+}
+
+type scopeDeferral struct {
+	count  int
+	sample [8]string
+}
+
+func (d *scopeDeferral) add(keys []string) {
+	if d.count < len(d.sample) {
+		copy(d.sample[d.count:], keys)
+	}
+	d.count += len(keys)
+}
+
+// Bound owned sessions and workers. Uncovered scopes remain eligible when
+// accepted topology frees capacity; we don't rotate healthy live REQs on a
+// timer. Report a bounded sample of uncovered filter fingerprints.
+func admitScopes(all map[string]filtersByKey) (map[string]filtersByKey, scopeDeferral) {
+	endpoints := slices.Sorted(maps.Keys(all))
+	selected := make(map[string]filtersByKey, min(len(endpoints), maxActiveRelayPeers))
+	var deferred scopeDeferral
+	for i, endpoint := range endpoints {
+		filters := all[endpoint]
+		if i >= maxActiveRelayPeers {
+			deferred.add(slices.Sorted(maps.Keys(filters)))
+			continue
+		}
+		keys := slices.SortedFunc(maps.Keys(filters), func(a, b string) int {
+			// Retain owner/state/list filters ahead of hot collaboration fan-out.
+			aa, bb := len(filters[a].Authors) > 0, len(filters[b].Authors) > 0
+			if aa != bb {
+				if aa {
+					return -1
+				}
+				return 1
+			}
+			return cmp.Compare(a, b)
+		})
+		active := make(filtersByKey, min(len(keys), maxActiveFiltersPerPeer))
+		for _, key := range keys[:min(len(keys), maxActiveFiltersPerPeer)] {
+			active[key] = filters[key]
+		}
+		deferred.add(keys[len(active):])
+		selected[endpoint] = active
+	}
+	return selected, deferred
 }
 
 type relayPeer struct {
@@ -460,103 +520,188 @@ func (p *subscriptionPlanner) runSession(ctx context.Context, peer *relayPeer, s
 }
 
 func (p *subscriptionPlanner) runFilter(ctx context.Context, endpoint, key string, filter nostr.Filter, session *relay.Session, caps relay.Capabilities, peerHistory chan struct{}) error {
-	frontier, err := p.store.LoadRelayFrontier(ctx, endpoint, key)
-	if err != nil {
+	save := func(ctx context.Context, f relay.Frontier) error {
+		return p.store.SaveRelayFrontier(ctx, endpoint, key, f)
+	}
+	invalidate := func() error {
+		prev, err := p.store.LoadRelayFrontier(ctx, endpoint, key)
+		if err != nil {
+			return err
+		}
+		prev.HistoryComplete = false
+		prev.Since = 0
+		return save(ctx, prev)
+	}
+	if err := invalidate(); err != nil {
 		return err
 	}
-	cutoff := nostr.Timestamp(p.clock.now().Unix())
 	process := func(ctx context.Context, ev nostr.Event) error { return p.process(ctx, endpoint, ev) }
+	pending := liveDeferrals{changes: p.admission.SyncPrerequisiteChanges, process: process}
 	live := filter.Clone()
 	live.LimitZero = true
 	openCtx, stopOpen := context.WithTimeout(ctx, 20*time.Second)
+	defer stopOpen()
 	sub, err := session.Subscribe(openCtx, live)
 	if err != nil {
-		stopOpen()
 		return err
 	}
 	defer func() { sub.Close() }()
-	usedOverlap := false
+	fallback := false
 	for {
-		frame, err := sub.Next(openCtx)
+		frame, err := pending.next(openCtx, sub)
 		if err != nil {
-			stopOpen()
 			return err
 		}
-		if frame.Type == "EOSE" {
-			break
-		}
-		if frame.Type == "CLOSED" {
-			if !usedOverlap && (strings.HasPrefix(frame.Reason, "invalid:") || strings.HasPrefix(frame.Reason, "unsupported:")) {
-				usedOverlap = true
-				live.LimitZero = false
-				live.Since = max(1, cutoff-nostr.Timestamp(relay.Overlap/time.Second))
-				live.Limit = 64
-				sub.Close()
-				replacement, err := session.Subscribe(openCtx, live)
-				if err != nil {
-					stopOpen()
-					return err
-				}
-				sub = replacement
-			} else if err = sub.RetryAuth(openCtx, frame.Reason); err != nil {
-				stopOpen()
+		switch frame.Type {
+		case "EVENT":
+			if err = pending.handle(openCtx, frame); err != nil {
 				return err
 			}
-		}
-		if frame.Type == "EVENT" {
-			if err = process(openCtx, frame.Event); err != nil {
-				stopOpen()
+		case "CLOSED":
+			if !fallback && (strings.HasPrefix(frame.Reason, "invalid:") || strings.HasPrefix(frame.Reason, "unsupported:")) {
+				fallback = true
+				live.LimitZero = false
+				live.Limit = 64 // never exclude backdated live deliveries with a since filter
+				sub.Close()
+				next, err := session.Subscribe(openCtx, live)
+				if err != nil {
+					return err
+				}
+				sub = next
+			} else if err = sub.RetryAuth(openCtx, frame.Reason); err != nil {
+				return err
+			}
+		case "EOSE":
+			stopOpen()
+			reason, err := p.liveGeneration(ctx, sub, session, filter, caps, peerHistory, &pending, save, key)
+			if err != nil {
+				return err
+			}
+			if err = invalidate(); err != nil {
+				return err
+			}
+			openCtx, stopOpen = context.WithTimeout(ctx, 20*time.Second)
+			defer stopOpen()
+			if err = sub.RetryAuth(openCtx, reason); err != nil {
 				return err
 			}
 		}
 	}
-	stopOpen()
-	// Take the retained cutoff after the live registration is evidenced by
-	// EOSE. Using the pre-REQ clock leaves a gap during registration.
-	cutoff = max(cutoff, nostr.Timestamp(p.clock.now().Unix()))
+}
+
+// Each EOSE establishes a new live generation. A CLOSED ends that
+// generation, joins its history worker, and requires a new retained pass
+// after an authenticated REQ reestablishes live coverage.
+func (p *subscriptionPlanner) liveGeneration(ctx context.Context, sub *relay.Subscription, session *relay.Session, filter nostr.Filter, caps relay.Capabilities, peerHistory chan struct{}, pending *liveDeferrals, save func(context.Context, relay.Frontier) error, key string) (string, error) {
 	ctx, cancel := context.WithCancelCause(ctx)
 	done := make(chan struct{})
 	defer func() { cancel(context.Canceled); <-done }()
 	go func() {
 		defer close(done)
-		if permit(ctx, peerHistory) != nil {
+		for ctx.Err() == nil {
+			changed := p.admission.SyncPrerequisiteChanges()
+			err := p.retainedPass(ctx, session, filter, caps, peerHistory, pending.process, save)
+			switch {
+			case errors.Is(err, relay.ErrEventDeferred):
+				p.logger.Warn("parity relay history waiting on admission prerequisites", "filter", key)
+				select {
+				case <-ctx.Done():
+					return
+				case <-changed:
+					continue
+				}
+			case errors.Is(err, relay.ErrHistoryIncomplete):
+				p.logger.Warn("parity relay history incomplete", "filter", key)
+			case err != nil:
+				cancel(err)
+			}
 			return
-		}
-		defer func() { <-peerHistory }()
-		if permit(ctx, p.history) != nil {
-			return
-		}
-		defer func() { <-p.history }()
-		err := session.CatchUp(ctx, filter, cutoff, caps, frontier, p.admission.WalkVisible, process, func(ctx context.Context, f relay.Frontier) error {
-			return p.store.SaveRelayFrontier(ctx, endpoint, key, f)
-		})
-		if errors.Is(err, relay.ErrHistoryIncomplete) {
-			p.logger.Warn("parity relay history incomplete at tied timestamp", "filter", key)
-			return
-		}
-		if err != nil {
-			cancel(err)
 		}
 	}()
 	for {
-		frame, err := sub.Next(ctx)
+		frame, err := pending.next(ctx, sub)
 		if err != nil {
 			if cause := context.Cause(ctx); cause != nil {
-				return cause
+				return "", cause
 			}
-			return err
+			return "", err
 		}
 		switch frame.Type {
 		case "EVENT":
-			if err = process(ctx, frame.Event); err != nil {
-				return err
+			if err = pending.handle(ctx, frame); err != nil {
+				return "", err
 			}
 		case "CLOSED":
-			if err = sub.RetryAuth(ctx, frame.Reason); err != nil {
-				return err
-			}
+			return frame.Reason, nil
 		}
 	}
+}
+
+// Live deferrals remain owned by the subscription across AUTH generations.
+// Bound memory; an overflow is a delivery fault and forces a scope replay.
+type liveDeferrals struct {
+	changes func() <-chan struct{}
+	process relay.ProcessEvent
+	pending map[nostr.ID]relay.Frame
+	wake    <-chan struct{}
+	bytes   int
+}
+
+func (d *liveDeferrals) handle(ctx context.Context, frame relay.Frame) error {
+	wake := d.changes()
+	err := d.process(ctx, frame.Event)
+	if !errors.Is(err, relay.ErrEventDeferred) {
+		return err
+	}
+	if _, ok := d.pending[frame.Event.ID]; ok {
+		return nil
+	}
+	if len(d.pending) >= 32 || d.bytes+frame.WireSize() > 512<<10 {
+		return errors.New("relay live prerequisite buffer exhausted")
+	}
+	if len(d.pending) == 0 {
+		d.pending = make(map[nostr.ID]relay.Frame)
+		d.wake = wake
+	}
+	d.pending[frame.Event.ID] = frame
+	d.bytes += frame.WireSize()
+	return nil
+}
+
+func (d *liveDeferrals) next(ctx context.Context, sub *relay.Subscription) (relay.Frame, error) {
+	for {
+		frame, woke, err := sub.NextOrWake(ctx, d.wake)
+		if err != nil || !woke {
+			return frame, err
+		}
+		d.wake = d.changes()
+		for id, frame := range d.pending {
+			err = d.process(ctx, frame.Event)
+			if errors.Is(err, relay.ErrEventDeferred) {
+				continue
+			}
+			if err != nil {
+				return relay.Frame{}, err
+			}
+			delete(d.pending, id)
+			d.bytes -= frame.WireSize()
+		}
+		if len(d.pending) == 0 {
+			d.wake = nil
+		}
+	}
+}
+
+func (p *subscriptionPlanner) retainedPass(ctx context.Context, session *relay.Session, filter nostr.Filter, caps relay.Capabilities, peerHistory chan struct{}, process relay.ProcessEvent, save func(context.Context, relay.Frontier) error) error {
+	if err := permit(ctx, peerHistory); err != nil {
+		return err
+	}
+	defer func() { <-peerHistory }()
+	if err := permit(ctx, p.history); err != nil {
+		return err
+	}
+	defer func() { <-p.history }()
+	return session.CatchUp(ctx, filter, caps, p.admission.WalkVisible, process, save)
 }
 
 func (p *subscriptionPlanner) process(ctx context.Context, endpoint string, event nostr.Event) error {
@@ -567,6 +712,9 @@ func (p *subscriptionPlanner) process(ctx context.Context, endpoint string, even
 		return nil
 	}
 	if err := p.admission.IngestSync(ctx, event, endpoint); err != nil {
+		if errors.Is(err, repoadmission.ErrPrerequisite) {
+			return relay.ErrEventDeferred
+		}
 		if errors.Is(err, repoadmission.ErrRejected) {
 			return nil
 		}

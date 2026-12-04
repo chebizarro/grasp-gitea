@@ -172,6 +172,15 @@ func TestSessionKhatruNegentropyAndFallback(t *testing.T) {
 			slices.SortStableFunc(events, func(a, b nostr.Event) int { return int(b.CreatedAt - a.CreatedAt) })
 			r := khatru.NewRelay()
 			r.Negentropy = true
+			r.Count = func(_ context.Context, f nostr.Filter) (uint32, error) {
+				var n uint32
+				for _, e := range events {
+					if f.Matches(e) {
+						n++
+					}
+				}
+				return n, nil
+			}
 			var negCount, exactCount atomic.Int32
 			r.OnRequest = func(ctx context.Context, f nostr.Filter) (bool, string) {
 				if khatru.IsNegentropySession(ctx) {
@@ -206,11 +215,10 @@ func TestSessionKhatruNegentropyAndFallback(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			caps.NIPs = []int{45}
 			caps.Limitation.MaxLimit = 64
 			if mode == "negentropy" || mode == "rejected-negentropy" {
 				caps.NIPs = append(caps.NIPs, 77)
-			} else {
-				caps.NIPs = nil
 			}
 			if mode == "widen" {
 				caps.Limitation.MaxLimit = 128
@@ -229,17 +237,17 @@ func TestSessionKhatruNegentropyAndFallback(t *testing.T) {
 			}
 			received := map[nostr.ID]bool{local.ID: true}
 			var saved Frontier
-			err = s.CatchUp(ctx, filter, 201, caps, Frontier{}, func(_ context.Context, f nostr.Filter, yield func(nostr.Event) bool) error {
+			err = s.CatchUp(ctx, filter, caps, func(_ context.Context, f nostr.Filter, yield func(nostr.Event) bool) error {
 				if f.Matches(local) {
 					yield(local)
 				}
 				return nil
 			}, func(_ context.Context, e nostr.Event) error { received[e.ID] = true; return nil }, func(_ context.Context, f Frontier) error { saved = f; return nil })
 			if mode == "saturation" {
-				if !errors.Is(err, ErrHistoryIncomplete) || saved.HistoryComplete || saved.Since != 201 || saved.Until == nil || *saved.Until != 201 || len(saved.BoundaryIDs) != 64 || received[older.ID] {
+				if !errors.Is(err, ErrHistoryIncomplete) || saved.HistoryComplete || saved.Since != 0 || saved.Until == nil || *saved.Until != 201 || len(saved.BoundaryIDs) != 64 || received[older.ID] {
 					t.Fatalf("skipped saturated second: %+v, %v", saved, err)
 				}
-			} else if err != nil || !saved.HistoryComplete || saved.Since != 201 || len(received) != len(events) {
+			} else if err != nil || !saved.HistoryComplete || saved.Since != 0 || len(received) != len(events) {
 				t.Fatalf("catch-up: %v frontier=%+v have=%d need=%d", err, saved, len(received), len(events))
 			}
 			if mode == "negentropy" && (negCount.Load() != 1 || exactCount.Load() == 0) {
@@ -249,66 +257,6 @@ func TestSessionKhatruNegentropyAndFallback(t *testing.T) {
 				t.Fatal("did not fall back to scoped REQ")
 			}
 		})
-	}
-}
-
-func TestSessionReconnectReissuesRetainedOverlap(t *testing.T) {
-	key := nostr.Generate()
-	old := testEvent(t, key, 80, 0)
-	tie := testEvent(t, key, 190, 1)
-	late := testEvent(t, key, 195, 2)
-	var reconnect atomic.Bool
-	r := khatru.NewRelay()
-	r.QueryStored = func(_ context.Context, f nostr.Filter) iter.Seq[nostr.Event] {
-		return func(yield func(nostr.Event) bool) {
-			if f.LimitZero {
-				return
-			}
-			if reconnect.Load() && f.Matches(late) && !yield(late) {
-				return
-			}
-			for _, ev := range []nostr.Event{tie, old} {
-				if f.Matches(ev) && !yield(ev) {
-					return
-				}
-			}
-		}
-	}
-	ctx, first, client, endpoint := testConnect(t, r, nil)
-	f := nostr.Filter{Kinds: []nostr.Kind{old.Kind}, Authors: []nostr.PubKey{old.PubKey}}
-	var saved Frontier
-	syncHistory := func(s *Session, cut nostr.Timestamp) []nostr.ID {
-		t.Helper()
-		live := f.Clone()
-		live.LimitZero = true
-		sub, err := s.Subscribe(ctx, live)
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer sub.Close()
-		frame, err := sub.Next(ctx)
-		if err != nil || frame.Type != "EOSE" {
-			t.Fatalf("live EOSE: %v / %v", frame, err)
-		}
-		var ids []nostr.ID
-		err = s.CatchUp(ctx, f, cut, Capabilities{}, saved, nil, func(_ context.Context, ev nostr.Event) error { ids = append(ids, ev.ID); return nil }, func(_ context.Context, v Frontier) error { saved = v; return nil })
-		if err != nil {
-			t.Fatal(err)
-		}
-		return ids
-	}
-	if ids := syncHistory(first, 200); !slices.Equal(ids, []nostr.ID{tie.ID, old.ID}) {
-		t.Fatalf("initial history %v", ids)
-	}
-	first.Close()
-	reconnect.Store(true)
-	second, err := client.Connect(ctx, endpoint)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer second.Close()
-	if ids := syncHistory(second, 220); !slices.Equal(ids, []nostr.ID{late.ID, tie.ID}) || saved.Since != 220 || !saved.HistoryComplete {
-		t.Fatalf("resume %v, frontier %+v", ids, saved)
 	}
 }
 
@@ -327,5 +275,40 @@ func TestSessionGuardRejectsLoopback(t *testing.T) {
 	}
 	if called.Load() {
 		t.Fatal("request reached loopback listener")
+	}
+}
+
+func TestSessionRouteBudget(t *testing.T) {
+	s := &Session{ctx: t.Context(), routes: make(map[string]chan Frame)}
+	var release []func()
+	for range MaxSessionRoutes {
+		_, _, remove, err := s.register("req", "", 1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		release = append(release, remove)
+	}
+	if _, _, _, err := s.register("req", "", 1); !errors.Is(err, ErrRouteCapacity) {
+		t.Fatalf("route cap: %v", err)
+	}
+	release[0]()
+	if _, _, remove, err := s.register("req", "", 1); err != nil {
+		t.Fatal(err)
+	} else {
+		remove()
+	}
+}
+
+func TestAuthResultVisibleBeforeReaderCancellation(t *testing.T) {
+	s := &Session{ctx: t.Context(), authID: "auth-event", auth: &authExchange{done: make(chan struct{})}}
+	const ack = `["OK","auth-event",false,"rate-limited: wait"]`
+	if err := s.route([]byte(ack)); !RateLimited(err) {
+		t.Fatalf("reader result %v", err)
+	}
+	// Deliberately do not cancel the reader: awaitAuth has to be correct as
+	// soon as authDone closes, independent of cancellation scheduling.
+	var refusal *Refusal
+	if err := s.awaitAuth(t.Context()); !RateLimited(err) || !errors.As(err, &refusal) || refusal.Reason != "rate-limited: wait" {
+		t.Fatalf("waiter lost exact AUTH result: %v", err)
 	}
 }

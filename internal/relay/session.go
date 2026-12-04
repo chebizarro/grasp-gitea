@@ -22,6 +22,7 @@ import (
 )
 
 const operationTimeout = 20 * time.Second
+const maxAUTHExchanges = 2 // initial authentication plus one renewal
 
 func NormalizeEndpoint(raw string) (string, error) {
 	u, err := url.Parse(raw)
@@ -60,9 +61,10 @@ func NormalizeEndpoint(raw string) (string, error) {
 type AuthSigner func(*nostr.Event) error
 
 type Client struct {
-	http *http.Client
-	sign AuthSigner
-	now  func() time.Time
+	http     *http.Client
+	endpoint string
+	sign     AuthSigner
+	now      func() time.Time
 }
 
 // NewClient guards the actual dial, with neither a proxy nor redirects.
@@ -86,6 +88,9 @@ func (c *Client) Probe(ctx context.Context, endpoint string) (Capabilities, erro
 	endpoint, err := NormalizeEndpoint(endpoint)
 	if err != nil {
 		return caps, err
+	}
+	if c.endpoint != "" && c.endpoint != endpoint {
+		return caps, errors.New("relay endpoint not trusted by this transport")
 	}
 	u, _ := url.Parse(endpoint)
 	if u.Scheme == "wss" {
@@ -131,6 +136,12 @@ func ParkPeer(err error) bool {
 	return errors.As(err, &r) && (strings.HasPrefix(r.Reason, "restricted:") || strings.HasPrefix(r.Reason, "auth-required:") || strings.HasPrefix(r.Reason, "blocked:"))
 }
 
+type authExchange struct {
+	challenge string
+	done      chan struct{}
+	result    error // published before done closes
+}
+
 type Frame struct {
 	Type    string
 	Event   nostr.Event
@@ -138,30 +149,46 @@ type Frame struct {
 	message string
 	OK      bool
 	bytes   int
+	count   uint64
+	auth    *authExchange
 }
 
 type Session struct {
-	ctx         context.Context
-	cancel      context.CancelCauseFunc
-	conn        *websocket.Conn
-	endpoint    string
-	client      *Client
-	mu          sync.Mutex
-	routes      map[string]chan Frame
-	queuedBytes int
-	seq         uint64
-	challenges  chan string
-	authDone    chan struct{}
-	authID      string
-	authOK      bool
-	authStarted bool
-	done        chan struct{}
+	ctx          context.Context
+	cancel       context.CancelCauseFunc
+	conn         *websocket.Conn
+	endpoint     string
+	client       *Client
+	mu           sync.Mutex
+	routes       map[string]chan Frame
+	queuedBytes  int
+	seq          uint64
+	challenges   chan string
+	authChanged  chan struct{}
+	auth         *authExchange
+	authID       string
+	authAttempts int
+	done         chan struct{}
+}
+
+// NewClientForEndpoint uses an explicitly trusted transport for one endpoint.
+// The caller owns address policy and TLS trust for this endpoint. Redirects
+// and attempts to reuse the transport at another endpoint are forbidden.
+func NewClientForEndpoint(endpoint string, transport http.RoundTripper, sign AuthSigner) (*Client, error) {
+	endpoint, err := NormalizeEndpoint(endpoint)
+	if err != nil || transport == nil {
+		return nil, errors.New("trusted relay endpoint and transport required")
+	}
+	return &Client{endpoint: endpoint, http: &http.Client{Transport: transport, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}, sign: sign, now: time.Now}, nil
 }
 
 func (c *Client) Connect(ctx context.Context, endpoint string) (*Session, error) {
 	endpoint, err := NormalizeEndpoint(endpoint)
 	if err != nil {
 		return nil, err
+	}
+	if c.endpoint != "" && c.endpoint != endpoint {
+		return nil, errors.New("relay endpoint not trusted by this transport")
 	}
 	dialCtx, stop := context.WithTimeout(ctx, operationTimeout)
 	defer stop()
@@ -178,7 +205,7 @@ func (c *Client) Connect(ctx context.Context, endpoint string) (*Session, error)
 		return nil, err
 	}
 	ctx, cancel := context.WithCancelCause(ctx)
-	s := &Session{ctx: ctx, cancel: cancel, conn: conn, endpoint: endpoint, client: c, routes: make(map[string]chan Frame), challenges: make(chan string, 1), authDone: make(chan struct{}), done: make(chan struct{})}
+	s := &Session{ctx: ctx, cancel: cancel, conn: conn, endpoint: endpoint, client: c, routes: make(map[string]chan Frame), challenges: make(chan string, maxAUTHExchanges), authChanged: make(chan struct{}), done: make(chan struct{})}
 	conn.SetReadLimit(2 << 20)
 	go s.read()
 	return s, nil
@@ -190,6 +217,9 @@ func (s *Session) Err() error                { return context.Cause(s.ctx) }
 func (s *Session) Challenges() <-chan string { return s.challenges }
 
 func (s *Session) write(ctx context.Context, values ...any) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	ctx, stop := context.WithTimeout(ctx, operationTimeout)
 	defer stop()
 	raw, err := json.Marshal(values)
@@ -243,11 +273,14 @@ func (s *Session) route(raw []byte) error {
 		s.mu.Lock()
 		if key == s.authID && s.authID != "" {
 			s.authID = ""
-			s.authOK = f.OK
-			close(s.authDone)
+			if !f.OK {
+				s.auth.result = &Refusal{Reason: f.Reason}
+			}
+			result := s.auth.result
+			close(s.auth.done)
 			s.mu.Unlock()
-			if !f.OK && RateLimited(&Refusal{Reason: f.Reason}) {
-				return &Refusal{Reason: f.Reason}
+			if RateLimited(result) {
+				return result
 			}
 			return nil
 		}
@@ -276,6 +309,17 @@ func (s *Session) route(raw []byte) error {
 		if len(v) != 3 || json.Unmarshal(v[2], &f.Reason) != nil {
 			return errors.New("malformed relay refusal")
 		}
+	case "COUNT":
+		key = "count:" + key
+		var count struct {
+			Count       *uint64
+			Approximate bool
+		}
+		if len(v) != 3 || json.Unmarshal(v[2], &count) != nil || count.Count == nil || count.Approximate {
+			f.Type = "COUNT-INEXACT"
+		} else {
+			f.count = *count.Count
+		}
 	case "NEG-MSG":
 		key = "neg:" + key
 		if len(v) != 3 || json.Unmarshal(v[2], &f.message) != nil {
@@ -286,9 +330,20 @@ func (s *Session) route(raw []byte) error {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if typ == "EOSE" && s.auth != nil {
+		select {
+		case <-s.auth.done:
+			f.auth = s.auth
+		default:
+		}
+	}
 	ch := s.routes[key]
 	if ch == nil && typ == "CLOSED" {
-		ch = s.routes["neg:"+strings.TrimPrefix(key, "req:")]
+		id := strings.TrimPrefix(key, "req:")
+		ch = s.routes["neg:"+id]
+		if ch == nil {
+			ch = s.routes["count:"+id]
+		}
 	}
 	if ch != nil {
 		if s.queuedBytes+f.bytes > 16<<20 {
@@ -305,13 +360,28 @@ func (s *Session) route(raw []byte) error {
 }
 
 func (s *Session) authenticate(challenge string) error {
-	if s.authStarted {
+	s.mu.Lock()
+	if s.auth != nil && (s.auth.challenge == challenge || s.authID != "") {
+		s.mu.Unlock()
 		return nil
 	}
-	s.authStarted = true
-	s.challenges <- challenge
+	if s.authAttempts >= maxAUTHExchanges {
+		s.mu.Unlock()
+		return errors.New("relay AUTH renewal requires a new connection")
+	}
+	exchange := &authExchange{challenge: challenge, done: make(chan struct{})}
+	s.auth = exchange
+	s.authAttempts++
+	close(s.authChanged)
+	s.authChanged = make(chan struct{})
+	s.mu.Unlock()
+	select {
+	case s.challenges <- challenge:
+	default:
+	} // observer is optional
 	if s.client.sign == nil || !strings.HasPrefix(s.endpoint, "wss:") {
-		close(s.authDone)
+		exchange.result = &Refusal{Reason: "auth-required: no secure service signer"}
+		close(exchange.done)
 		return nil
 	}
 	ev := nostr.Event{Kind: nostr.KindClientAuthentication, CreatedAt: nostr.Timestamp(s.client.now().Unix()), Tags: nostr.Tags{{"relay", s.endpoint}, {"challenge", challenge}}}
@@ -324,29 +394,53 @@ func (s *Session) authenticate(challenge string) error {
 	return s.write(s.ctx, "AUTH", ev)
 }
 
-func (s *Session) awaitAuth(ctx context.Context) error {
+func (s *Session) awaitAuth(ctx context.Context) error { return s.awaitAuthAfter(ctx, nil) }
+func (s *Session) awaitAuthAfter(ctx context.Context, previous *authExchange) error {
 	ctx, stop := context.WithTimeout(ctx, operationTimeout)
 	defer stop()
-	select {
-	case <-s.authDone:
-		if s.authOK {
-			return nil
+	for {
+		s.mu.Lock()
+		auth, changed := s.auth, s.authChanged
+		s.mu.Unlock()
+		var ready <-chan struct{}
+		if auth != nil && auth != previous {
+			ready = auth.done
 		}
-	case <-s.ctx.Done():
-		return s.Err()
-	case <-ctx.Done():
-		if errors.Is(ctx.Err(), context.Canceled) {
-			return ctx.Err()
+		// A completed exchange owns the result even when session cancellation
+		// races with its negative ACK.
+		select {
+		case <-ready:
+			return auth.result
+		default:
+		}
+		select {
+		case <-ready:
+			return auth.result
+		case <-changed:
+			continue
+		case <-s.ctx.Done():
+			return s.Err()
+		case <-ctx.Done():
+			if errors.Is(ctx.Err(), context.Canceled) {
+				return ctx.Err()
+			}
+			return &Refusal{Reason: "auth-required: no successful AUTH"}
 		}
 	}
-	return &Refusal{Reason: "auth-required: no successful AUTH"}
 }
+
+const MaxSessionRoutes = 32
+
+var ErrRouteCapacity = errors.New("relay route capacity exhausted")
 
 func (s *Session) register(namespace, id string, depth int) (string, chan Frame, func(), error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.ctx.Err() != nil {
 		return "", nil, nil, s.Err()
+	}
+	if len(s.routes) >= MaxSessionRoutes {
+		return "", nil, nil, ErrRouteCapacity
 	}
 	if id == "" {
 		s.seq++
@@ -374,16 +468,23 @@ func (s *Session) register(namespace, id string, depth int) (string, chan Frame,
 }
 
 func (s *Session) next(ctx context.Context, ch <-chan Frame) (Frame, error) {
+	f, _, err := s.nextOrWake(ctx, ch, nil)
+	return f, err
+}
+
+func (s *Session) nextOrWake(ctx context.Context, ch <-chan Frame, wake <-chan struct{}) (Frame, bool, error) {
 	select {
 	case <-s.ctx.Done():
-		return Frame{}, s.Err()
+		return Frame{}, false, s.Err()
 	case <-ctx.Done():
-		return Frame{}, ctx.Err()
+		return Frame{}, false, ctx.Err()
+	case <-wake:
+		return Frame{}, true, nil
 	case f := <-ch:
 		s.mu.Lock()
 		s.queuedBytes -= f.bytes
 		s.mu.Unlock()
-		return f, nil
+		return f, false, nil
 	}
 }
 
@@ -403,13 +504,14 @@ func Scoped(f nostr.Filter) bool {
 // Subscription owns one REQ and exposes EVENT, EOSE and CLOSED. The owner
 // must close it when finished, even after a deadline or negative response.
 type Subscription struct {
-	s       *Session
-	id      string
-	filter  nostr.Filter
-	frames  <-chan Frame
-	remove  func()
-	close   sync.Once
-	retried bool
+	s          *Session
+	id         string
+	filter     nostr.Filter
+	frames     <-chan Frame
+	remove     func()
+	close      sync.Once
+	retried    bool
+	authAtEOSE *authExchange
 }
 
 func (s *Session) Subscribe(ctx context.Context, f nostr.Filter) (*Subscription, error) {
@@ -428,20 +530,33 @@ func (s *Session) Subscribe(ctx context.Context, f nostr.Filter) (*Subscription,
 }
 
 func (r *Subscription) Next(ctx context.Context) (Frame, error) {
-	f, err := r.s.next(ctx, r.frames)
-	if err != nil {
-		return f, err
+	f, _, err := r.NextOrWake(ctx, nil)
+	return f, err
+}
+
+// NextOrWake waits for a frame or an admission-change notification without a
+// polling timer or a separate reader goroutine.
+func (r *Subscription) NextOrWake(ctx context.Context, wake <-chan struct{}) (Frame, bool, error) {
+	f, woke, err := r.s.nextOrWake(ctx, r.frames, wake)
+	if err != nil || woke {
+		return f, woke, err
 	}
-	if f.Type == "EVENT" {
+	switch f.Type {
+	case "EVENT":
 		if !r.filter.Matches(f.Event) {
-			return Frame{}, errors.New("relay delivered event outside subscription scope")
+			return Frame{}, false, errors.New("relay delivered event outside subscription scope")
 		}
 		if err = nostrverify.ValidateEventIDAndSignature(&f.Event); err != nil {
-			return Frame{}, errors.New("relay delivered invalid event")
+			return Frame{}, false, errors.New("relay delivered invalid event")
 		}
+	case "EOSE":
+		r.authAtEOSE = f.auth
+		r.retried = false
 	}
-	return f, nil
+	return f, false, nil
 }
+
+func (f Frame) WireSize() int { return f.bytes }
 
 // RetryAuth reissues this REQ at most once, after the matching AUTH OK.
 func (r *Subscription) RetryAuth(ctx context.Context, reason string) error {
@@ -449,7 +564,7 @@ func (r *Subscription) RetryAuth(ctx context.Context, reason string) error {
 		return &Refusal{Reason: reason}
 	}
 	r.retried = true
-	if err := r.s.awaitAuth(ctx); err != nil {
+	if err := r.s.awaitAuthAfter(ctx, r.authAtEOSE); err != nil {
 		return err
 	}
 	return r.s.write(ctx, "REQ", r.id, r.filter)

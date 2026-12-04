@@ -3,6 +3,7 @@ package proactivesync
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"slices"
@@ -155,5 +156,29 @@ func TestFilterFingerprintStableAcrossValueOrder(t *testing.T) {
 	b := nostr.Filter{Kinds: []nostr.Kind{relay.KindPROpen, relay.KindIssue}, Tags: nostr.TagMap{"q": {"b", "a"}}}
 	if fingerprint(a) != fingerprint(b) || strings.TrimSpace(fingerprint(a)) == "" {
 		t.Fatal("unstable fingerprint")
+	}
+}
+
+func TestPlannerCapsPeersAndWorkersWithoutDroppingDeferredCount(t *testing.T) {
+	plan := make(map[string]filtersByKey)
+	for i := 0; i < maxActiveRelayPeers+3; i++ {
+		scopes := make(filtersByKey)
+		for j := 0; j < maxActiveFiltersPerPeer+5; j++ {
+			scopes[fmt.Sprintf("anchor-%03d", j)] = nostr.Filter{Kinds: anchorKinds, Tags: nostr.TagMap{"e": {fmt.Sprint(j)}}}
+		}
+		scopes["owner"] = nostr.Filter{Kinds: []nostr.Kind{relay.KindRepositoryState}, Authors: []nostr.PubKey{{1}}}
+		plan[fmt.Sprintf("wss://peer-%03d.example/", i)] = scopes
+	}
+	active, deferred := admitScopes(plan)
+	if len(active) != maxActiveRelayPeers || deferred.count != (maxActiveRelayPeers+3)*(maxActiveFiltersPerPeer+6)-maxActiveRelayPeers*maxActiveFiltersPerPeer {
+		t.Fatalf("peers=%d deferred=%+v", len(active), deferred)
+	}
+	if deferred.sample[0] == "" {
+		t.Fatal("deferred scopes were not identified")
+	}
+	for endpoint, filters := range active {
+		if len(filters) != maxActiveFiltersPerPeer || len(filters["owner"].Authors) != 1 {
+			t.Fatalf("wrong scope allocation for %s: %v", endpoint, filters)
+		}
 	}
 }

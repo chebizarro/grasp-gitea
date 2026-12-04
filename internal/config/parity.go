@@ -427,9 +427,9 @@ func (c *Config) validateParityCredentials() error {
 		if !x.signer {
 			continue
 		}
-		sk, err := readParitySigner(x.path, info)
+		sk, err := readParitySigner(x.key, x.path, info)
 		if err != nil {
-			return fmt.Errorf("%s: %w", x.key, err)
+			return err
 		}
 		pub := sk.Public()
 		if previous, ok := pubkeys[pub]; ok {
@@ -451,7 +451,7 @@ func (p ParityConfig) OpenServiceSigner() (nostr.SecretKey, error) {
 	if err != nil || !info.Mode().IsRegular() || info.Mode().Perm()&0o077 != 0 {
 		return nostr.SecretKey{}, fmt.Errorf("invalid GRASP_SERVICE_SIGNER_FILE")
 	}
-	sk, err := readParitySigner(p.GRASPServiceSignerFile, info)
+	sk, err := readParitySigner("GRASP_SERVICE_SIGNER_FILE", p.GRASPServiceSignerFile, info)
 	if err != nil {
 		return nostr.SecretKey{}, err
 	}
@@ -461,20 +461,20 @@ func (p ParityConfig) OpenServiceSigner() (nostr.SecretKey, error) {
 	return sk, nil
 }
 
-func readParitySigner(path string, expected os.FileInfo) (nostr.SecretKey, error) {
+func readParitySigner(key, path string, expected os.FileInfo) (nostr.SecretKey, error) {
 	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
 	if err != nil {
-		return nostr.SecretKey{}, fmt.Errorf("cannot open signer")
+		return nostr.SecretKey{}, fmt.Errorf("cannot open %s", key)
 	}
 	defer f.Close()
 	actual, err := f.Stat()
 	if err != nil || !os.SameFile(expected, actual) || actual.Mode().Perm()&0o077 != 0 {
-		return nostr.SecretKey{}, fmt.Errorf("signer changed during validation")
+		return nostr.SecretKey{}, fmt.Errorf("%s changed during validation", key)
 	}
 	data, err := io.ReadAll(io.LimitReader(f, 257))
 	defer clear(data)
 	if err != nil || len(data) > 256 {
-		return nostr.SecretKey{}, fmt.Errorf("cannot read signer")
+		return nostr.SecretKey{}, fmt.Errorf("cannot read %s", key)
 	}
 	typ, v, err := nip19.Decode(strings.TrimSpace(string(data)))
 	sk, ok := v.(nostr.SecretKey)
@@ -482,7 +482,7 @@ func readParitySigner(path string, expected os.FileInfo) (nostr.SecretKey, error
 	invalid := scalar.SetBytes((*[32]byte)(&sk)) != 0 || scalar.IsZero()
 	scalar.Zero()
 	if err != nil || typ != "nsec" || !ok || invalid {
-		return nostr.SecretKey{}, fmt.Errorf("signer must contain a valid nsec")
+		return nostr.SecretKey{}, fmt.Errorf("%s must contain a valid nsec", key)
 	}
 	return sk, nil
 }

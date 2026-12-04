@@ -140,3 +140,15 @@ func TestParitySignerSeparation(t *testing.T) {
 		t.Fatalf("expected bridge signer separation, got %v", err)
 	}
 }
+
+func TestParityDisabledPreservesMalformedSignerDiagnostic(t *testing.T) {
+	parityTestEnv(t)
+	path := filepath.Join(t.TempDir(), "malformed")
+	if err := os.WriteFile(path, []byte("not an nsec"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("GRASP_SERVICE_SIGNER_FILE", path)
+	if _, err := Load(); err == nil || err.Error() != "GRASP_SERVICE_SIGNER_FILE must contain a valid nsec" {
+		t.Fatalf("startup diagnostic = %v", err)
+	}
+}

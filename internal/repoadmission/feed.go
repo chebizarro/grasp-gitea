@@ -65,6 +65,15 @@ func (s *Service) BootstrapConsumer(ctx context.Context, name string, f nostr.Fi
 	return s.ledger.AckAdmissionFeed(ctx, name, seq)
 }
 
+// SyncPrerequisiteChanges returns a notification closed when admission or
+// repository provisioning may have satisfied a pending sync prerequisite.
+// Subscribe before evaluating the event or retained page to avoid a lost wake.
+func (s *Service) SyncPrerequisiteChanges() <-chan struct{} { return s.feedWake() }
+
+// NotifySyncPrerequisiteChange wakes consumers after a mapping becomes usable
+// outside the admission transaction. It does not acknowledge any feed item.
+func (s *Service) NotifySyncPrerequisiteChange() { s.signalFeed() }
+
 var errFeedEmpty = errors.New("accepted feed caught up")
 
 func (s *Service) RunConsumer(ctx context.Context, name string, logger *slog.Logger, handle func(context.Context, FeedItem) error) {

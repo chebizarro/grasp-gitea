@@ -827,7 +827,13 @@ func main() {
 				if !provisionerSvc.IsListedAnnouncement(item.Event) {
 					return nil
 				}
-				return provisionerSvc.HandleAnnouncementEvent(ctx, &item.Event, item.SourceRelay)
+				if err := provisionerSvc.HandleAnnouncementEvent(ctx, &item.Event, item.SourceRelay); err != nil {
+					return err
+				}
+				if parityRelayClient != nil {
+					admission.NotifySyncPrerequisiteChange()
+				}
+				return nil
 			case relay.KindRepositoryState:
 				return admission.WithCurrentState(ctx, item, func(path string) error {
 					return proactiveSyncSvc.ApplyAdmittedState(ctx, path, item.Event)

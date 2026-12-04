@@ -4,14 +4,14 @@ import (
 	"context"
 	"errors"
 	"slices"
-	"time"
+	"strings"
 
 	"fiatjaf.com/nostr"
 )
 
-// Frontier stores the upper timestamp of durable retained coverage. While
-// history is incomplete, Until is the inclusive lower edge of that coverage,
-// whose entire second must be replayed. Since alone does not prove completion.
+// Frontier reports the retained pass result. Until and BoundaryIDs record an
+// inclusive unresolved boundary, not a recovery floor. Since is retained for
+// the persisted schema, but is not a relay delivery watermark.
 type Frontier struct {
 	Since           nostr.Timestamp
 	Until           *nostr.Timestamp
@@ -28,7 +28,10 @@ type ProcessEvent func(context.Context, nostr.Event) error
 
 type Snapshot func(context.Context, nostr.Filter, func(nostr.Event) bool) error
 
-const Overlap = 30 * time.Second
+// ErrEventDeferred means the event was not durably handled because an
+// admission prerequisite is missing. A pass may collect its older parents but
+// must not commit coverage over it.
+var ErrEventDeferred = errors.New("relay event has a missing admission prerequisite")
 
 var ErrHistoryIncomplete = errors.New("relay history incomplete at inclusive timestamp boundary")
 
@@ -81,35 +84,43 @@ func (s *Session) readPage(ctx context.Context, f nostr.Filter, process ProcessE
 	}
 }
 
-// CatchUp reconciles only the retained side of the connection boundary. The
-// caller must open and drain a live REQ before beginning this operation.
-func (s *Session) CatchUp(ctx context.Context, base nostr.Filter, cutoff nostr.Timestamp, caps Capabilities, prev Frontier, snapshot Snapshot, process ProcessEvent, save func(context.Context, Frontier) error) error {
-	if cutoff <= 0 || !Scoped(base) {
+// CatchUp reconciles the original scope after live registration. Signed times
+// order retained pages; neither a receipt clock nor a previous history pass
+// can bound the events missed while disconnected or while reauthenticating.
+func (s *Session) CatchUp(ctx context.Context, base nostr.Filter, caps Capabilities, snapshot Snapshot, process ProcessEvent, save func(context.Context, Frontier) error) error {
+	if !Scoped(base) {
 		return errors.New("invalid catch-up scope")
 	}
 	f := base.Clone()
-	f.Until = cutoff
-	if base.Until != 0 {
-		f.Until = min(base.Until, cutoff)
-	}
-	anchor := max(prev.Since, cutoff)
-	complete := func() error { return save(ctx, Frontier{Since: anchor, HistoryComplete: true}) }
 	f.Limit = 0
 	f.LimitZero = false
 	maxPage := 500
 	if caps.Limitation.MaxLimit > 0 {
 		maxPage = min(maxPage, caps.Limitation.MaxLimit)
 	}
-	recent := f
-	if prev.Since > 0 {
-		recent.Since = max(f.Since, prev.Since-nostr.Timestamp(Overlap/time.Second))
+	var unresolved bool
+	handle := func(ctx context.Context, ev nostr.Event) error {
+		err := process(ctx, ev)
+		if errors.Is(err, ErrEventDeferred) {
+			unresolved = true
+			return nil
+		}
+		return err
+	}
+	checkpoint := func(ctx context.Context, frontier Frontier) error {
+		if unresolved {
+			return nil
+		}
+		return save(ctx, frontier)
+	}
+	complete := func() error {
+		if unresolved {
+			return ErrEventDeferred
+		}
+		return save(ctx, Frontier{HistoryComplete: true})
 	}
 	if slices.Contains(caps.NIPs, 77) && snapshot != nil {
-		negScope := recent
-		if prev.Until != nil {
-			negScope = f
-		} // reconcile the unfinished older range too
-		err := s.reconcile(ctx, negScope, maxPage, snapshot, process)
+		err := s.reconcile(ctx, f, maxPage, snapshot, handle)
 		if err == nil {
 			return complete()
 		}
@@ -117,66 +128,150 @@ func (s *Session) CatchUp(ctx context.Context, base nostr.Filter, cutoff nostr.T
 			return err
 		}
 	}
-	if prev.Until == nil || prev.Since == 0 {
-		if err := s.pageHistory(ctx, recent, maxPage, anchor, process, save); err != nil {
-			return err
-		}
-		return complete()
+	err := s.pageHistory(ctx, f, maxPage, slices.Contains(caps.NIPs, 45), handle, checkpoint)
+	if unresolved && (err == nil || errors.Is(err, ErrHistoryIncomplete)) {
+		return ErrEventDeferred
 	}
-	// Bridge the reconnect gap before resuming an older page. Do not publish
-	// a newer cursor while the gap is incomplete: that would strand the
-	// disconnected interval during another restart.
-	if err := s.pageHistory(ctx, recent, maxPage, anchor, process, func(context.Context, Frontier) error { return nil }); err != nil {
-		return err
-	}
-	f.Until = min(f.Until, *prev.Until)
-	if f.Until <= 0 {
-		return ErrHistoryIncomplete
-	}
-	if err := s.pageHistory(ctx, f, maxPage, anchor, process, save); err != nil {
+	if err != nil {
 		return err
 	}
 	return complete()
 }
 
-func (s *Session) pageHistory(ctx context.Context, f nostr.Filter, maxPage int, anchor nostr.Timestamp, process ProcessEvent, save func(context.Context, Frontier) error) error {
-	if f.Since != 0 && f.Since > f.Until {
-		return nil
-	}
+func (s *Session) pageHistory(ctx context.Context, f nostr.Filter, maxPage int, supportsCount bool, process ProcessEvent, save func(context.Context, Frontier) error) error {
 	limit := min(64, maxPage)
+	boundary := make(map[nostr.ID]bool)
 	for {
 		f.Limit = limit
 		events, err := s.readPage(ctx, f, process)
 		if err != nil {
 			return err
 		}
-		if len(events) < limit || len(events) >= f.GetTheoreticalLimit() && f.IDs != nil {
+		if f.IDs != nil && len(events) == len(f.IDs) {
 			return nil
 		}
-		oldest := events[0].ts
-		for _, ev := range events[1:] {
-			oldest = min(oldest, ev.ts)
+		if len(events) == 0 {
+			// An empty short response also needs independent evidence.
+			if !supportsCount {
+				return ErrHistoryIncomplete
+			}
+			remaining := f.Clone()
+			remaining.Limit = 0
+			count, err := s.retainedCount(ctx, remaining)
+			if err != nil {
+				return err
+			}
+			if count != 0 {
+				return ErrHistoryIncomplete
+			}
+			return nil
 		}
-		ids := make([]nostr.ID, 0, len(events))
-		for _, ev := range events {
-			if ev.ts == oldest {
-				ids = append(ids, ev.id)
+		oldest := events[len(events)-1].ts
+		for i := 1; i < len(events); i++ {
+			if events[i].ts > events[i-1].ts {
+				return ErrHistoryIncomplete
 			}
 		}
-		if err = save(ctx, Frontier{Since: anchor, Until: &oldest, BoundaryIDs: ids}); err != nil {
+		if oldest != f.Until {
+			clear(boundary)
+		}
+		if len(boundary) < maxPage {
+			for _, event := range events {
+				if event.ts == oldest && len(boundary) < maxPage {
+					boundary[event.id] = true
+				}
+			}
+		}
+		ids := make([]nostr.ID, 0, len(boundary))
+		for id := range boundary {
+			ids = append(ids, id)
+		}
+		if err = save(ctx, Frontier{Until: &oldest, BoundaryIDs: ids}); err != nil {
 			return err
 		}
 		if oldest <= 0 {
 			return ErrHistoryIncomplete
-		} // wire zero means no `until`
-		if oldest == f.Until {
-			if limit == maxPage {
-				return ErrHistoryIncomplete
-			}
-			limit = min(limit*2, maxPage)
-		} else {
-			f.Until = oldest // always inclusive; never skip the possibly saturated second
+		} // wire zero means no until
+		if oldest != f.Until {
+			f.Until = oldest // even a short page can have a truncated oldest second
 			limit = min(64, maxPage)
+			continue
 		}
+		if limit < maxPage {
+			limit = min(limit*2, maxPage)
+			continue
+		}
+		// Another short EOSE at the same second is not proof: relays may clamp.
+		// An exact count can establish coverage independently of the page limit.
+		if !supportsCount {
+			return ErrHistoryIncomplete
+		}
+		second := f.Clone()
+		second.Since = oldest
+		second.Limit = 0
+		count, err := s.retainedCount(ctx, second)
+		if err != nil {
+			return err
+		}
+		if count != uint64(len(events)) {
+			return ErrHistoryIncomplete
+		}
+		if f.Since == oldest {
+			return nil
+		}
+		if oldest == 1 {
+			return ErrHistoryIncomplete
+		} // cannot express an upper bound of zero
+
+		f.Until = oldest - 1
+		clear(boundary)
+		limit = min(64, maxPage)
 	}
+}
+
+// retainedCount supplies independent exact evidence at a stalled second.
+// Absence, approximate counts, and rejection do not prove exhaustion.
+func (s *Session) retainedCount(ctx context.Context, f nostr.Filter) (uint64, error) {
+	ctx, cancel := context.WithTimeout(ctx, operationTimeout)
+	defer cancel()
+	id, ch, remove, err := s.register("count", "", 2)
+	if err != nil {
+		return 0, err
+	}
+	defer remove()
+	if err = s.write(ctx, "COUNT", id, f); err != nil {
+		return 0, err
+	}
+	for attempt := 0; attempt < 2; attempt++ {
+		response, err := s.next(ctx, ch)
+		if err != nil {
+			if s.Err() != nil {
+				return 0, s.Err()
+			}
+			if errors.Is(err, context.Canceled) {
+				return 0, err
+			}
+			return 0, ErrHistoryIncomplete
+		}
+		if response.Type == "COUNT" {
+			return response.count, nil
+		}
+		if response.Type == "CLOSED" {
+			refused := &Refusal{Reason: response.Reason}
+			if RateLimited(refused) {
+				return 0, refused
+			}
+			if attempt == 0 && strings.HasPrefix(response.Reason, "auth-required:") {
+				if err = s.awaitAuth(ctx); err != nil {
+					return 0, err
+				}
+				if err = s.write(ctx, "COUNT", id, f); err != nil {
+					return 0, err
+				}
+				continue
+			}
+		}
+		return 0, ErrHistoryIncomplete
+	}
+	return 0, ErrHistoryIncomplete
 }

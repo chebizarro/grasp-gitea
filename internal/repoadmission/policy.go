@@ -131,6 +131,9 @@ func (p Rules) Evaluate(ctx context.Context, in Input) (d Decision, err error) {
 		}
 		m, err := p.ResolveState(ctx, &ev)
 		if err != nil {
+			if parity && in.Origin == Sync && errors.Is(err, nostrauthz.ErrAuthorityUnavailable) {
+				return d, prerequisite("blocked: repository state authority unavailable")
+			}
 			if errors.Is(err, nostrauthz.ErrUnauthorized) || errors.Is(err, nostrauthz.ErrAmbiguousRepository) || errors.Is(err, nostrauthz.ErrAuthorityUnavailable) {
 				return d, rejected("blocked: repository state signer is not authorized for a hosted repository")
 			}
@@ -168,6 +171,7 @@ func (p Rules) Evaluate(ctx context.Context, in Input) (d Decision, err error) {
 		}
 	}
 	direct := false
+	missingReference := false
 	for _, tag := range ev.Tags {
 		if len(tag) < 2 {
 			continue
@@ -185,35 +189,49 @@ func (p Rules) Evaluate(ctx context.Context, in Input) (d Decision, err error) {
 					if e != nil {
 						return d, e
 					}
-					if visible && !direct && (!parity || collaboration || p.visibleAnnouncement(ctx, c)) {
-						d.Coordinate = c
-						direct = true
+					if visible && (!parity || collaboration || p.visibleAnnouncement(ctx, c)) {
+						if !direct {
+							d.Coordinate = c
+							direct = true
+						}
+					} else {
+						missingReference = true
 					}
 				} else if !errors.Is(e, sql.ErrNoRows) {
 					return d, e
+				} else {
+					missingReference = true
 				}
 			}
 			if parity && !collaboration {
 				if k, pk, identifier, ok := parseAddress(value); ok {
+					found := false
 					for parent := range p.Query(ctx, nostr.Filter{Kinds: []nostr.Kind{k}, Authors: []nostr.PubKey{pk}, Tags: nostr.TagMap{"d": []string{identifier}}}, 1) {
 						if parent.Kind == k && parent.PubKey == pk && parent.Tags.GetD() == identifier {
+							found = true
 							if err := p.parent(ctx, &d, parent, parity, direct); err != nil {
 								return d, err
 							}
 						}
 					}
+					missingReference = missingReference || !found
 				}
 			}
 		}
 		if name == "e" || name == "E" || (parity && name == "q") {
 			if id, err := nostr.IDFromHex(value); err == nil {
+				found := false
 				for parent := range p.Query(ctx, nostr.Filter{IDs: []nostr.ID{id}}, 1) {
+					if parent.ID == id {
+						found = true
+					}
 					if parent.ID == id && (!collaboration || isAnchor(parent.Kind)) {
 						if err := p.parent(ctx, &d, parent, parity, direct); err != nil {
 							return d, err
 						}
 					}
 				}
+				missingReference = missingReference || !found
 			}
 		}
 	}
@@ -259,6 +277,9 @@ func (p Rules) Evaluate(ctx context.Context, in Input) (d Decision, err error) {
 	}
 	if parity && !collaboration && slices.Contains(p.Config.AdmissionOwnerKeys(), ev.PubKey) {
 		return d, nil
+	}
+	if parity && in.Origin == Sync && missingReference {
+		return d, prerequisite("blocked: referenced repository or event is not available")
 	}
 	if collaboration {
 		return d, rejected("blocked: collaboration events must reference a hosted repository or accepted issue/patch/PR")
