@@ -48,7 +48,7 @@ type ParityConfig struct {
 
 	prsRootExplicit, bootstrapRelaysExplicit, ciRelaysExplicit bool
 	admissionOwnerKeys                                         []nostr.PubKey
-	ciCoordinatorPub, ciActPub, servicePub                     nostr.PubKey
+	ciCoordinatorPub, ciActPub, servicePub, keeperPub          nostr.PubKey
 }
 
 func (c *Config) loadParity() error {
@@ -206,6 +206,10 @@ func (c *Config) validateParitySettings() error {
 		origin, ok := parityHTTPSOrigin(p.GRASPBlossomKeeperURL)
 		if !ok {
 			return fmt.Errorf("GRASP_BLOSSOM_KEEPER_URL must be an HTTPS origin")
+		}
+		// This deployment has no approved private Blossom origin binding.
+		if p.GRASP08Enabled {
+			return fmt.Errorf("GRASP-08 cannot use an unapproved Blossom keeper origin")
 		}
 		p.GRASPBlossomKeeperURL = origin
 	}
@@ -401,7 +405,7 @@ func (p ParityConfig) CIActorKeys() (coordinator, actPublisher, service nostr.Pu
 func (c *Config) validateParityCredentials() error {
 	p := &c.ParityConfig
 	p.admissionOwnerKeys = nil
-	p.ciCoordinatorPub, p.ciActPub, p.servicePub = nostr.PubKey{}, nostr.PubKey{}, nostr.PubKey{}
+	p.ciCoordinatorPub, p.ciActPub, p.servicePub, p.keeperPub = nostr.PubKey{}, nostr.PubKey{}, nostr.PubKey{}, nostr.PubKey{}
 	if p.GRASPServiceSignerFile == "" && p.GRASPCICoordinatorSignerFile == "" && p.GRASPCIActSignerFile == "" &&
 		p.GRASPBlossomKeeperSignerFile == "" && p.GRASPCISecretStorageKeyFile == "" && p.GRASPCIOperatorSecretsFile == "" {
 		return nil
@@ -459,6 +463,9 @@ func (c *Config) validateParityCredentials() error {
 			p.ciCoordinatorPub = pub
 		case "GRASP_CI_ACT_SIGNER_FILE":
 			p.ciActPub = pub
+		case "GRASP_BLOSSOM_KEEPER_SIGNER_FILE":
+			p.keeperPub = pub
+			continue // Never grant the keeper admission-owner privileges.
 		default:
 			continue
 		}
@@ -487,6 +494,32 @@ func (p ParityConfig) OpenServiceSigner() (nostr.SecretKey, error) {
 	}
 	if len(p.admissionOwnerKeys) == 0 || p.admissionOwnerKeys[0] != sk.Public() {
 		return nostr.SecretKey{}, fmt.Errorf("service signer changed after boot validation")
+	}
+	return sk, nil
+}
+
+func (p ParityConfig) OpenBlossomKeeperSigner(bridgePubkey ...string) (nostr.SecretKey, error) {
+	const name = "GRASP_BLOSSOM_KEEPER_SIGNER_FILE"
+	info, err := os.Lstat(p.GRASPBlossomKeeperSignerFile)
+	if err != nil || !info.Mode().IsRegular() || info.Mode().Perm()&0o077 != 0 {
+		return nostr.SecretKey{}, fmt.Errorf("invalid %s", name)
+	}
+	sk, err := readParitySigner(name, p.GRASPBlossomKeeperSignerFile, info)
+	if err != nil {
+		return nostr.SecretKey{}, err
+	}
+	if sk.Public() != p.keeperPub {
+		return nostr.SecretKey{}, fmt.Errorf("keeper signer changed after boot validation")
+	}
+	for _, pub := range bridgePubkey {
+		if strings.EqualFold(pub, sk.Public().Hex()) {
+			return nostr.SecretKey{}, fmt.Errorf("keeper signer must differ from connected bridge signer")
+		}
+	}
+	for _, pub := range []nostr.PubKey{p.ciCoordinatorPub, p.ciActPub, p.servicePub} {
+		if sk.Public() == pub {
+			return nostr.SecretKey{}, fmt.Errorf("keeper signer must differ from service and CI signers")
+		}
 	}
 	return sk, nil
 }

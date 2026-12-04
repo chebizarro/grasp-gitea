@@ -19,6 +19,7 @@ import (
 
 	"github.com/sharegap/grasp-gitea/internal/api"
 	"github.com/sharegap/grasp-gitea/internal/auth"
+	"github.com/sharegap/grasp-gitea/internal/blossomkeeper"
 	cashuwallet "github.com/sharegap/grasp-gitea/internal/cashu"
 	"github.com/sharegap/grasp-gitea/internal/config"
 	"github.com/sharegap/grasp-gitea/internal/configfabric"
@@ -953,6 +954,30 @@ func main() {
 		})
 	}
 	var admissionDone sync.WaitGroup
+	if cfg.GRASPBlossomKeeperURL != "" {
+		var activeBridgeKey string
+		if serverSigner != nil {
+			activeBridgeKey = serverSigner.PublicKey()
+		}
+		key, err := cfg.OpenBlossomKeeperSigner(activeBridgeKey)
+		if err != nil {
+			logger.Error("could not open Blossom keeper signer", "error", err)
+			os.Exit(1)
+		}
+		client, err := blossomkeeper.NewClient(cfg.GRASPBlossomKeeperURL, key, cfg.GraspPublicURL, cfg.GiteaURL, cfg.GraspRelayURL, embeddedRelayURL, cfg.ClonePrefix)
+		if err != nil || admission == nil {
+			logger.Error("Blossom keeper requires a guarded origin and accepted feed")
+			os.Exit(1)
+		}
+		keeper, err := blossomkeeper.New(st, admission, ciLedger, client, store.BlossomQuotas{
+			Member: cfg.GRASPBlossomMemberBytes, NonMember: cfg.GRASPBlossomNonmemberBytes,
+		}, logger, cfg.DBPath+".blossom-claims")
+		if err != nil {
+			logger.Error("could not open scoped Blossom claim journal", "error", err)
+			os.Exit(1)
+		}
+		admissionDone.Go(func() { keeper.Run(ctx, policies.Changes) })
+	}
 	if admission != nil {
 		if parityRelayClient != nil {
 			var transport proactivesync.PeerTransport = parityRelayClient
