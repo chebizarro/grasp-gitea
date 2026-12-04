@@ -19,9 +19,26 @@ import (
 )
 
 const (
-	identityScope   = "identity:"
-	historyScope    = "mailbox-history:"
-	maxAuthorRelays = 4
+	identityScope    = "identity:"
+	discoveryScope   = "configured-identity:"
+	liveMailboxScope = "mailbox-live:"
+	historyScope     = "mailbox-history:"
+	maxAuthorRelays  = 4
+
+	maxDiscoveryWorkers       = 2
+	maxLearnedWorkers         = 7 // one list can occupy at most maxAuthorPeers (6)
+	maxDiscoveryPeers         = 4
+	maxDiscoveryRoutesPerPeer = 5
+	maxLearnedPeers           = 8
+	maxLearnedRoutes          = 40
+	maxLearnedRoutesPerPeer   = 5
+	maxAuthorPeers            = 6
+	maxAuthorRoutes           = 20 // also bounds workers attributable to one author's list
+	maxMailboxGraphEdges      = 16384
+	maxMailboxGraphVisits     = 8192
+	maxMailboxThreadVisits    = 512
+	maxMailboxAuthorVisits    = 1024
+	maxMailboxPlanVisits      = 16384
 )
 
 // MailboxOptions enables a separate GRASP-03 target source on the GRASP-02
@@ -45,9 +62,10 @@ func mailboxIndexed(ev nostr.Event) bool {
 	if ev.Kind == repoadmission.KindMailboxRelays || ev.Kind == relay.KindRepositoryAnnouncement {
 		return true
 	}
-	related := false
-	repoadmission.MailboxReferences(ev, func(string, bool) { related = true })
-	return related
+	for range repoadmission.MailboxReferences(ev) {
+		return true
+	}
+	return false
 }
 
 type mailboxAuthor struct {
@@ -59,10 +77,11 @@ type mailboxThread struct {
 }
 
 type mailboxTopology struct {
-	authors map[nostr.PubKey]*mailboxAuthor
-	threads map[string]mailboxThread
-	byRepo  map[string][]string
-	lists   map[nostr.PubKey]nostr.Event
+	authors  map[nostr.PubKey]*mailboxAuthor
+	threads  map[string]mailboxThread
+	byRepo   map[string][]string
+	lists    map[nostr.PubKey]nostr.Event
+	deferred bool
 }
 
 func (m *mailboxTopology) author(pk nostr.PubKey) *mailboxAuthor {
@@ -72,14 +91,15 @@ func (m *mailboxTopology) author(pk nostr.PubKey) *mailboxAuthor {
 	return m.authors[pk]
 }
 
-func deriveMailboxTopology(index map[string]acceptedTarget, now time.Time) (mailboxTopology, time.Time) {
-	m := mailboxTopology{map[nostr.PubKey]*mailboxAuthor{}, map[string]mailboxThread{}, map[string][]string{}, map[nostr.PubKey]nostr.Event{}}
+func deriveMailboxTopology(index map[string]acceptedTarget, now time.Time, eligible func(nostrauthz.RepositoryCoordinate) bool) (mailboxTopology, time.Time) {
+	m := mailboxTopology{authors: map[nostr.PubKey]*mailboxAuthor{}, threads: map[string]mailboxThread{}, byRepo: map[string][]string{}, lists: map[nostr.PubKey]nostr.Event{}}
+	edges := 0
 	repos := make(map[string]bool)
 	children := make(map[string][]string)
 	roots := make(map[string][]string)
 	var expiry time.Time
-	for id, item := range index {
-		ev := item.event
+	for _, id := range slices.Sorted(maps.Keys(index)) {
+		ev := index[id].event
 		if exp := nip40.GetExpiration(ev.Tags); exp != -1 {
 			at := time.Unix(int64(exp), 0)
 			if !at.After(now) {
@@ -91,10 +111,11 @@ func deriveMailboxTopology(index map[string]acceptedTarget, now time.Time) (mail
 		}
 		switch ev.Kind {
 		case relay.KindRepositoryAnnouncement:
-			coord := (nostrauthz.RepositoryCoordinate{OwnerPubkey: ev.PubKey.Hex(), RepoID: ev.Tags.GetD()}).String()
-			if ev.Tags.GetD() == "" {
+			repo := nostrauthz.RepositoryCoordinate{OwnerPubkey: ev.PubKey.Hex(), RepoID: ev.Tags.GetD()}
+			if !eligible(repo) {
 				continue
 			}
+			coord := repo.String()
 			repos[coord] = true
 			for _, author := range repoadmission.MailboxRepositoryAuthors(ev) {
 				m.author(author).owned[coord] = true
@@ -104,20 +125,35 @@ func deriveMailboxTopology(index map[string]acceptedTarget, now time.Time) (mail
 				m.lists[ev.PubKey] = ev
 			}
 		default:
-			repoadmission.MailboxReferences(ev, func(ref string, address bool) {
+			if edges == maxMailboxGraphEdges {
+				m.deferred = true
+				continue
+			}
+			for ref, address := range repoadmission.MailboxReferences(ev) {
+				if edges == maxMailboxGraphEdges {
+					m.deferred = true
+					break
+				}
+				edges++
 				if address {
 					if _, err := nostrauthz.ParseRepositoryCoordinate(ref); err == nil {
 						if repoadmission.IsMailboxRoot(ev.Kind) {
 							roots[id] = append(roots[id], ref)
 						}
-						return
+						continue
 					}
 				}
 				children[ref] = append(children[ref], id)
-			})
+			}
 		}
 	}
-	for id, candidates := range roots {
+	visits := 0
+	for _, id := range slices.Sorted(maps.Keys(roots)) {
+		if visits >= maxMailboxGraphVisits {
+			m.deferred = true
+			break
+		}
+		candidates := roots[id]
 		var active bool
 		for _, coord := range candidates {
 			if repos[coord] {
@@ -128,6 +164,8 @@ func deriveMailboxTopology(index map[string]acceptedTarget, now time.Time) (mail
 		if !active {
 			continue
 		}
+		visits++
+		threadVisits := 1
 		m.author(index[id].event.PubKey).roots[id] = true
 		thread := mailboxThread{members: map[string]bool{id: true}}
 		pending := []string{id}
@@ -140,6 +178,12 @@ func deriveMailboxTopology(index map[string]acceptedTarget, now time.Time) (mail
 			}
 			addChildren := func(ref string) {
 				for _, child := range children[ref] {
+					if visits >= maxMailboxGraphVisits || threadVisits >= maxMailboxThreadVisits {
+						m.deferred = true
+						break
+					}
+					visits++
+					threadVisits++
 					if !thread.members[child] {
 						thread.members[child] = true
 						pending = append(pending, child)
@@ -200,152 +244,227 @@ func mailboxRelays(list nostr.Event, excluded map[string]bool) mailboxRelayRoles
 
 type mailboxRefs struct{ ids, addresses map[string]bool }
 
-func planMailboxScopes(index map[string]acceptedTarget, options *MailboxOptions, excluded map[string]bool, now time.Time) (map[string]filtersByKey, time.Time, bool) {
-	topology, expiry := deriveMailboxTopology(index, now)
-	indexPeers := make(map[string]bool)
-	for _, raw := range slices.Concat(options.UserIndex, options.Bootstrap) {
-		if endpoint, err := relay.NormalizeEndpoint(raw); err == nil && !excluded[endpoint] {
-			indexPeers[endpoint] = true
+// Build bounded reference sets once per author/role, not once per relay.
+func authorMailboxRefs(index map[string]acceptedTarget, topology *mailboxTopology, roots, repos map[string]bool, totalVisits *int) mailboxRefs {
+	refs := mailboxRefs{map[string]bool{}, map[string]bool{}}
+	visits := 0
+	budget := func() bool {
+		if visits >= maxMailboxAuthorVisits || *totalVisits >= maxMailboxPlanVisits {
+			topology.deferred = true
+			return false
+		}
+		visits++
+		*totalVisits = *totalVisits + 1
+		return true
+	}
+	seen := make(map[string]bool)
+	addThread := func(root string) bool {
+		if !budget() {
+			return false
+		}
+		if seen[root] {
+			return true
+		}
+		seen[root] = true
+		for _, id := range slices.Sorted(maps.Keys(topology.threads[root].members)) {
+			if !budget() {
+				return false
+			}
+			refs.ids[id] = true
+			if address := mailboxAddress(index[id].event); address != "" {
+				refs.addresses[address] = true
+			}
+		}
+		return true
+	}
+	for _, root := range slices.Sorted(maps.Keys(roots)) {
+		if !addThread(root) {
+			return refs
 		}
 	}
-	identity := make(map[string]map[nostr.PubKey]bool)
-	live, history := map[string]*mailboxRefs{}, map[string]*mailboxRefs{}
-	addMailbox := func(target map[string]*mailboxRefs, endpoint string, roots map[string]bool, repos map[string]bool) {
-		if len(roots)+len(repos) == 0 {
-			return
+	for _, repo := range slices.Sorted(maps.Keys(repos)) {
+		if !budget() {
+			break
 		}
-		refs := target[endpoint]
-		if refs == nil {
-			refs = &mailboxRefs{map[string]bool{}, map[string]bool{}}
-			target[endpoint] = refs
+		refs.addresses[repo] = true
+		for _, root := range topology.byRepo[repo] {
+			if !addThread(root) {
+				return refs
+			}
 		}
-		addThread := func(root string) {
-			if refs.ids[root] {
+	}
+	return refs
+}
+
+func (refs mailboxRefs) filters(yield func(nostr.Filter) bool) {
+	for _, tag := range []string{"a", "A", "e", "E", "q"} {
+		var values []string
+		if tag != "e" && tag != "E" {
+			values = append(values, slices.Sorted(maps.Keys(refs.addresses))...)
+		}
+		if tag != "a" && tag != "A" {
+			values = append(values, slices.Sorted(maps.Keys(refs.ids))...)
+		}
+		for len(values) > 0 {
+			n, bytes := 0, 0
+			for n < min(len(values), filterChunk) {
+				encoded, _ := json.Marshal(values[n])
+				if n > 0 && bytes+len(encoded)+1 > 8<<10 {
+					break
+				}
+				bytes += len(encoded) + 1
+				n++
+			}
+			if !yield(nostr.Filter{Tags: nostr.TagMap{tag: values[:n]}}) {
 				return
 			}
-			for id := range topology.threads[root].members {
-				refs.ids[id] = true
-				if address := mailboxAddress(index[id].event); address != "" {
-					refs.addresses[address] = true
-				}
-			}
+			values = values[n:]
 		}
-		for root := range roots {
-			addThread(root)
-		}
-		for repo := range repos {
-			refs.addresses[repo] = true
-			for _, root := range topology.byRepo[repo] {
-				addThread(root)
+	}
+}
+
+func combineMailboxFilters(a, b nostr.Filter) (nostr.Filter, bool) {
+	if len(a.Authors) > 0 && len(b.Authors) > 0 {
+		a.Authors = slices.Concat(a.Authors, b.Authors)
+		slices.SortFunc(a.Authors, func(a, b nostr.PubKey) int { return cmp.Compare(a.Hex(), b.Hex()) })
+		a.Authors = slices.Compact(a.Authors)
+		return a, len(a.Authors) <= filterChunk
+	}
+	for tag, values := range b.Tags {
+		if old := a.Tags[tag]; len(old) > 0 {
+			merged := slices.Concat(old, values)
+			slices.Sort(merged)
+			merged = slices.Compact(merged)
+			encoded, _ := json.Marshal(merged)
+			if len(merged) <= filterChunk && len(encoded) <= 8<<10 {
+				a.Tags = nostr.TagMap{tag: merged}
+				return a, true
 			}
 		}
 	}
-	for author, scopes := range topology.authors {
-		roles := mailboxRelays(topology.lists[author], excluded)
-		addIdentity := func(endpoint string) {
-			if identity[endpoint] == nil {
-				identity[endpoint] = make(map[nostr.PubKey]bool)
+	return nostr.Filter{}, false
+}
+
+func planMailboxScopes(index map[string]acceptedTarget, options *MailboxOptions, excluded map[string]bool, now time.Time, eligible func(nostrauthz.RepositoryCoordinate) bool) (map[string]filtersByKey, time.Time, bool) {
+	topology, expiry := deriveMailboxTopology(index, now, eligible)
+	configured := make(map[string]bool)
+	for _, raw := range slices.Concat(options.UserIndex, options.Bootstrap) {
+		if endpoint, err := relay.NormalizeEndpoint(raw); err == nil && !excluded[endpoint] && !configured[endpoint] {
+			if len(configured) == maxDiscoveryPeers {
+				topology.deferred = true
+				continue
 			}
-			identity[endpoint][author] = true
+			configured[endpoint] = true
 		}
-		for endpoint := range indexPeers {
-			addIdentity(endpoint)
+	}
+	out := make(map[string]filtersByKey)
+	add := func(peer, key string, f nostr.Filter) {
+		if out[peer] == nil {
+			out[peer] = make(filtersByKey)
 		}
+		out[peer][key] = f
+	}
+	identity := func(authors []nostr.PubKey) nostr.Filter {
+		return nostr.Filter{Kinds: []nostr.Kind{repoadmission.KindMailboxProfile, repoadmission.KindMailboxRelays}, Authors: authors}
+	}
+	authors := slices.SortedFunc(maps.Keys(topology.authors), func(a, b nostr.PubKey) int { return cmp.Compare(a.Hex(), b.Hex()) })
+	limit := maxDiscoveryRoutesPerPeer * filterChunk
+	if len(authors) > limit {
+		topology.deferred = true
+	}
+	for endpoint := range configured {
+		for chunk := range slices.Chunk(authors[:min(len(authors), limit)], filterChunk) {
+			f := identity(chunk)
+			add(endpoint, discoveryScope+fingerprint(f), f)
+		}
+	}
+	learned := make(map[string]int)
+	totalRoutes, totalVisits := 0, 0
+	for _, author := range authors {
+		scopes := topology.authors[author]
+		roles := mailboxRelays(topology.lists[author], excluded)
+		if len(roles.read)+len(roles.write) == 0 {
+			continue
+		}
+		// A single signed list cannot fill the learned pool. Charge even
+		// shared routes against the author's worker budget before merging.
+		peers := make(map[string]bool)
+		routes := 0
+		admit := func(endpoint, role string, f nostr.Filter) bool {
+			hash := fingerprint(f)
+			key := role + hash
+			if _, exists := out[endpoint][key]; exists {
+				return true
+			}
+			if role == historyScope {
+				if _, live := out[endpoint][liveMailboxScope+hash]; live {
+					return true
+				}
+			}
+			if routes >= maxAuthorRoutes || !peers[endpoint] && len(peers) >= maxAuthorPeers {
+				topology.deferred = true
+				return false
+			}
+			{
+				// Bound each author's contribution before coalescing scopes
+				// on a shared relay. Merge only the same role and tag.
+				for _, oldKey := range slices.Sorted(maps.Keys(out[endpoint])) {
+					if !strings.HasPrefix(oldKey, role) {
+						continue
+					}
+					if merged, ok := combineMailboxFilters(out[endpoint][oldKey], f); ok {
+						mergedKey := role + fingerprint(merged)
+						delete(out[endpoint], oldKey)
+						if _, duplicate := out[endpoint][mergedKey]; duplicate {
+							learned[endpoint]--
+							totalRoutes--
+						}
+						add(endpoint, mergedKey, merged)
+						peers[endpoint] = true
+						routes++
+						return true
+					}
+				}
+			}
+			if totalRoutes >= maxLearnedRoutes || learned[endpoint] >= maxLearnedRoutesPerPeer || learned[endpoint] == 0 && len(learned) >= maxLearnedPeers {
+				topology.deferred = true
+				return false
+			}
+			peers[endpoint] = true
+			routes++
+			learned[endpoint]++
+			totalRoutes++
+			add(endpoint, key, f)
+			return true
+		}
+		// Give both discovery and inbox roles a chance before adding history.
 		for _, endpoint := range roles.write {
-			addIdentity(endpoint)
+			if !configured[endpoint] {
+				admit(endpoint, identityScope, identity([]nostr.PubKey{author}))
+			}
 		}
 		if options.DiscoveryOnly {
 			continue
 		}
+		if totalVisits >= maxMailboxPlanVisits {
+			topology.deferred = true
+			continue
+		}
+		var live, owned mailboxRefs
+		if len(roles.read) > 0 {
+			live = authorMailboxRefs(index, &topology, scopes.roots, nil, &totalVisits)
+			owned = authorMailboxRefs(index, &topology, nil, scopes.owned, &totalVisits)
+		}
+		participates := authorMailboxRefs(index, &topology, scopes.participates, nil, &totalVisits)
 		for _, endpoint := range roles.read {
-			addMailbox(live, endpoint, scopes.roots, nil)
-			addMailbox(history, endpoint, nil, scopes.owned)
+			live.filters(func(f nostr.Filter) bool { return admit(endpoint, liveMailboxScope, f) })
+		}
+		for _, endpoint := range roles.read {
+			owned.filters(func(f nostr.Filter) bool { return admit(endpoint, historyScope, f) })
 		}
 		for _, endpoint := range roles.history {
-			addMailbox(history, endpoint, scopes.participates, nil)
+			participates.filters(func(f nostr.Filter) bool { return admit(endpoint, historyScope, f) })
 		}
 	}
-	out := map[string]filtersByKey{}
-	add := func(peer, role string, f nostr.Filter) {
-		if out[peer] == nil {
-			out[peer] = make(filtersByKey)
-		}
-		out[peer][role+fingerprint(f)] = f
-	}
-	for peer, authors := range identity {
-		keys := slices.SortedFunc(maps.Keys(authors), func(a, b nostr.PubKey) int { return cmp.Compare(a.Hex(), b.Hex()) })
-		for chunk := range slices.Chunk(keys, filterChunk) {
-			add(peer, identityScope, nostr.Filter{Kinds: []nostr.Kind{repoadmission.KindMailboxProfile, repoadmission.KindMailboxRelays}, Authors: chunk})
-		}
-	}
-	addRefs := func(peer, role string, refs *mailboxRefs) {
-		for _, tag := range []string{"a", "A", "e", "E", "q"} {
-			var values []string
-			if tag != "e" && tag != "E" {
-				values = append(values, slices.Sorted(maps.Keys(refs.addresses))...)
-			}
-			if tag != "a" && tag != "A" {
-				values = append(values, slices.Sorted(maps.Keys(refs.ids))...)
-			}
-			for len(values) > 0 {
-				// Batch ordinary references by bytes as well as count. Keep a
-				// long address exact and isolate it from the rest of its batch.
-				n, bytes := 0, 0
-				for n < min(len(values), filterChunk) {
-					encoded, _ := json.Marshal(values[n])
-					if n > 0 && bytes+len(encoded)+1 > 8<<10 {
-						break
-					}
-					bytes += len(encoded) + 1
-					n++
-				}
-				add(peer, role, nostr.Filter{Tags: nostr.TagMap{tag: values[:n]}})
-				values = values[n:]
-			}
-		}
-	}
-	for peer, refs := range live {
-		addRefs(peer, "", refs)
-	}
-	for peer, refs := range history {
-		addRefs(peer, historyScope, refs)
-	}
-	return out, expiry, len(indexPeers) > 0 && !options.DiscoveryOnly
-}
-
-// GRASP-03 must not evict existing repository or held-state scopes. Carry
-// the exact admitted coverage separately so GRASP-02 readiness is unchanged.
-func addMailboxScopes(active, targets map[string]filtersByKey) (map[string]filtersByKey, scopeDeferral) {
-	coverage := make(map[string]filtersByKey)
-	var deferred scopeDeferral
-	for _, peer := range slices.Sorted(maps.Keys(targets)) {
-		for _, key := range slices.Sorted(maps.Keys(targets[peer])) {
-			f := targets[peer][key]
-			filters := active[peer]
-			if liveKey := strings.TrimPrefix(key, historyScope); liveKey != key {
-				if _, ok := targets[peer][liveKey]; ok {
-					continue // the live scope already covers the same history
-				}
-				if _, ok := filters[liveKey]; ok {
-					key = liveKey
-				}
-			}
-			if _, present := filters[key]; !present {
-				if len(filters) >= maxActiveFiltersPerPeer || filters == nil && len(active) >= maxActiveRelayPeers {
-					deferred.add([]string{key})
-					continue
-				}
-				if filters == nil {
-					filters = make(filtersByKey)
-					active[peer] = filters
-				}
-				filters[key] = f
-			}
-			if coverage[peer] == nil {
-				coverage[peer] = make(filtersByKey)
-			}
-			coverage[peer][key] = f
-		}
-	}
-	return coverage, deferred
+	return out, expiry, !topology.deferred && len(configured) > 0 && !options.DiscoveryOnly
 }

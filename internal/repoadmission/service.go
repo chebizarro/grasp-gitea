@@ -63,14 +63,15 @@ type Policy func(context.Context, Input) (Decision, error)
 type PlacementGate func(nostrauthz.RepositoryCoordinate, func() error) error
 
 type Service struct {
-	ledger     *store.SQLiteStore
-	backend    Backend
-	policy     Policy
-	placement  PlacementGate
-	objectType func(context.Context, string, string) string
-	hydration  bool
-	staging    string
-	now        func() time.Time
+	mailboxEligible func(nostrauthz.RepositoryCoordinate) bool
+	ledger          *store.SQLiteStore
+	backend         Backend
+	policy          Policy
+	placement       PlacementGate
+	objectType      func(context.Context, string, string) string
+	hydration       bool
+	staging         string
+	now             func() time.Time
 	// LMDB has one designated writer. Wire replacements may span more than
 	// one admitted repository coordinate, so the journal also serializes them.
 	writer       sync.Mutex

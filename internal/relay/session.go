@@ -79,7 +79,8 @@ type Capabilities struct {
 	NIPs       []int    `json:"supported_nips"`
 	Profiles   []string `json:"supported_grasps"`
 	Limitation struct {
-		MaxLimit int `json:"max_limit"`
+		MaxLimit         int `json:"max_limit"`
+		MaxSubscriptions int `json:"max_subscriptions"`
 	} `json:"limitation"`
 }
 
@@ -503,17 +504,39 @@ func Scoped(f nostr.Filter) bool {
 			return false
 		}
 	}
-	if len(f.IDs) > 0 || len(f.Kinds) > 0 && (len(f.Authors) > 0 || len(f.Tags) > 0) {
-		return true
+	return len(f.IDs) > 0 || len(f.Kinds) > 0 && (len(f.Authors) > 0 || len(f.Tags) > 0)
+}
+
+// referenceScope is an explicit mailbox opt-in, not a generic relay filter.
+func referenceScope(f nostr.Filter) bool {
+	if f.Search != "" || f.Kinds != nil || f.IDs != nil || f.Authors != nil || len(f.Tags) != 1 {
+		return false
 	}
-	// A thread reference is itself a scope: related events can have any
-	// kind. This is not permission to issue an unfiltered REQ.
-	if len(f.Tags) == 1 {
-		for tag := range f.Tags {
-			return strings.Contains("aAeEq", tag)
+	for tag, values := range f.Tags {
+		if len(tag) != 1 || !strings.Contains("aAeEq", tag) || len(values) == 0 {
+			return false
+		}
+		for _, value := range values {
+			if tag == "e" || tag == "E" || tag == "q" {
+				if id, err := nostr.IDFromHex(value); err == nil && id.Hex() == value {
+					continue
+				}
+				if tag != "q" {
+					return false
+				}
+			}
+			parts := strings.SplitN(value, ":", 3)
+			if len(parts) != 3 {
+				return false
+			}
+			k, err := strconv.ParseUint(parts[0], 10, 16)
+			pk, pkErr := nostr.PubKeyFromHex(parts[1])
+			if err != nil || !nostr.Kind(k).IsAddressable() || pkErr != nil || pk.Hex() != parts[1] || strconv.FormatUint(k, 10) != parts[0] {
+				return false
+			}
 		}
 	}
-	return false
+	return true
 }
 
 // Subscription owns one REQ and exposes EVENT, EOSE and CLOSED. The owner
@@ -533,6 +556,17 @@ func (s *Session) Subscribe(ctx context.Context, f nostr.Filter) (*Subscription,
 	if !Scoped(f) {
 		return nil, errors.New("unscoped relay filter")
 	}
+	return s.subscribe(ctx, f)
+}
+
+func (s *Session) SubscribeReferences(ctx context.Context, f nostr.Filter) (*Subscription, error) {
+	if !referenceScope(f) {
+		return nil, errors.New("invalid mailbox reference scope")
+	}
+	return s.subscribe(ctx, f)
+}
+
+func (s *Session) subscribe(ctx context.Context, f nostr.Filter) (*Subscription, error) {
 	id, ch, remove, err := s.register("req", "", max(64, min(f.Limit, 500)+3))
 	if err != nil {
 		return nil, err

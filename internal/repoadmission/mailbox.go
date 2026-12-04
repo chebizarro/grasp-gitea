@@ -3,6 +3,7 @@ package repoadmission
 import (
 	"context"
 	"fmt"
+	"iter"
 	"slices"
 
 	"fiatjaf.com/nostr"
@@ -39,25 +40,45 @@ func MailboxRepositoryAuthors(announcement nostr.Event) []nostr.PubKey {
 
 // MailboxReferences splits exact event and address references. q can hold
 // either form; don't interpret an address in an e tag or an ID in an a tag.
-func MailboxReferences(ev nostr.Event, visit func(ref string, address bool)) {
-	for _, tag := range ev.Tags {
-		if len(tag) < 2 {
-			continue
-		}
-		switch tag[0] {
-		case "e", "E", "q":
-			if id, err := nostr.IDFromHex(tag[1]); err == nil && id.Hex() == tag[1] {
-				visit(tag[1], false)
+func MailboxReferences(ev nostr.Event) iter.Seq2[string, bool] {
+	return func(visit func(ref string, address bool) bool) {
+		for _, tag := range ev.Tags {
+			if len(tag) < 2 {
 				continue
 			}
-		}
-		switch tag[0] {
-		case "a", "A", "q":
-			if k, pk, d, ok := parseAddress(tag[1]); ok && tag[1] == fmt.Sprintf("%d:%s:%s", k, pk.Hex(), d) {
-				visit(tag[1], true)
+			switch tag[0] {
+			case "e", "E", "q":
+				if id, err := nostr.IDFromHex(tag[1]); err == nil && id.Hex() == tag[1] {
+					if !visit(tag[1], false) {
+						return
+					}
+					continue
+				}
+			}
+			switch tag[0] {
+			case "a", "A", "q":
+				if k, pk, d, ok := parseAddress(tag[1]); ok && tag[1] == fmt.Sprintf("%d:%s:%s", k, pk.Hex(), d) {
+					if !visit(tag[1], true) {
+						return
+					}
+				}
 			}
 		}
 	}
+}
+
+// WithMailboxRepositoryPolicy binds planning to the same current repository
+// policy used by admission. It grants no authority for non-visible events.
+func WithMailboxRepositoryPolicy(eligible func(nostrauthz.RepositoryCoordinate) bool) Option {
+	return func(s *Service) { s.mailboxEligible = eligible }
+}
+
+func (s *Service) MailboxRepositoryEligible(c nostrauthz.RepositoryCoordinate) bool {
+	return s.mailboxEligible != nil && s.mailboxEligible(c)
+}
+
+func (p Rules) MailboxRepositoryEligible(c nostrauthz.RepositoryCoordinate) bool {
+	return key(c) != "" && p.restrict(c) == nil
 }
 
 func (p Rules) admitMailboxIdentity(ctx context.Context, in Input) error {
@@ -67,7 +88,7 @@ func (p Rules) admitMailboxIdentity(ctx context.Context, in Input) error {
 	eligible := false
 	err := p.WalkVisible(ctx, nostr.Filter{Kinds: []nostr.Kind{relay.KindRepositoryAnnouncement}}, func(ev nostr.Event) bool {
 		c := coordinate(ev.PubKey, ev.Tags.GetD())
-		eligible = key(c) != "" && p.restrict(c) == nil && slices.Contains(MailboxRepositoryAuthors(ev), in.Event.PubKey)
+		eligible = p.MailboxRepositoryEligible(c) && slices.Contains(MailboxRepositoryAuthors(ev), in.Event.PubKey)
 		return !eligible
 	})
 	if err != nil || eligible {
@@ -114,16 +135,16 @@ func (p Rules) inMailboxThread(ctx context.Context, event nostr.Event, seen map[
 		}
 		seen[ev.ID] = true
 		root := false
-		MailboxReferences(ev, func(ref string, address bool) {
+		for ref, address := range MailboxReferences(ev) {
 			if address {
 				if c, err := nostrauthz.ParseRepositoryCoordinate(ref); err == nil {
-					root = root || IsMailboxRoot(ev.Kind) && p.restrict(c) == nil && p.visibleAnnouncement(ctx, c)
-					return
+					root = root || IsMailboxRoot(ev.Kind) && p.MailboxRepositoryEligible(c) && p.visibleAnnouncement(ctx, c)
+					continue
 				}
 				if parent, ok := p.mailboxAddressParent(ctx, ref); ok && !seen[parent.ID] {
 					pending = append(pending, parent)
 				}
-				return
+				continue
 			}
 			id, _ := nostr.IDFromHex(ref)
 			if !seen[id] {
@@ -133,7 +154,7 @@ func (p Rules) inMailboxThread(ctx context.Context, event nostr.Event, seen map[
 					}
 				}
 			}
-		})
+		}
 		if root {
 			return true
 		}

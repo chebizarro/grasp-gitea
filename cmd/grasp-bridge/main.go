@@ -867,14 +867,7 @@ func main() {
 	if admission != nil {
 		if parityRelayClient != nil {
 			admissionDone.Go(func() {
-				var mailbox *proactivesync.MailboxOptions
-				if cfg.GRASP03Enabled {
-					mailbox = &proactivesync.MailboxOptions{
-						UserIndex: cfg.RelayURLs, Bootstrap: cfg.GRASP03BootstrapRelays, DiscoveryOnly: cfg.GRASP08Enabled,
-						Ready: func(live, retained bool) { profiles.mailbox.Store(live && retained) },
-					}
-				}
-				if err := proactiveSyncSvc.RunSubscriptionsWithMailbox(ctx, parityRelayClient, admission, st, policies.Changes, profiles.relayReady, mailbox, embeddedRelayURL, cfg.GraspRelayURL); err != nil && ctx.Err() == nil {
+				if err := runBridgeRelaySubscriptions(ctx, cfg, proactiveSyncSvc, parityRelayClient, admission, st, policies.Changes, profiles, embeddedRelayURL, cfg.GraspRelayURL); err != nil && ctx.Err() == nil {
 					logger.Error("parity relay planner failed", "error", err)
 					cancel()
 				}

@@ -11,7 +11,32 @@ import (
 	"github.com/coder/websocket"
 )
 
-func TestLatestReplaceableDoesNotLetOneAuthorFillAnotherSlot(t *testing.T) {
+func TestTagOnlyScopeRequiresMailboxOptIn(t *testing.T) {
+	id := nostr.ID{1}
+	valid := nostr.Filter{Tags: nostr.TagMap{"e": {id.Hex()}}}
+	var s *Session // a rejected filter must never touch the transport
+	if Scoped(valid) || !referenceScope(valid) {
+		t.Fatal("exact references must use the mailbox-only transport path")
+	}
+	if _, err := s.Subscribe(t.Context(), valid); err == nil {
+		t.Fatal("generic REQ accepted a tag-only filter")
+	}
+	if err := s.CatchUp(t.Context(), valid, Capabilities{}, nil, nil, nil); err == nil {
+		t.Fatal("generic catch-up accepted a tag-only filter")
+	}
+	invalid := nostr.Filter{Tags: nostr.TagMap{"q": {"not-an-id-or-address"}}}
+	if _, err := s.SubscribeReferences(t.Context(), invalid); err == nil {
+		t.Fatal("mailbox REQ accepted a malformed reference")
+	}
+}
+
+func TestLatestReplaceableConfirmsMissingAuthors(t *testing.T) {
+	t.Run("multiple revisions occupy slots", func(t *testing.T) { checkLatestMissingAuthor(t, false) })
+	t.Run("silent batch limit", func(t *testing.T) { checkLatestMissingAuthor(t, true) })
+}
+
+func checkLatestMissingAuthor(t *testing.T, clamped bool) {
+	t.Helper()
 	a, b := nostr.Generate(), nostr.Generate()
 	list := func(sk nostr.SecretKey, ts nostr.Timestamp) nostr.Event {
 		ev := nostr.Event{Kind: 10002, CreatedAt: ts}
@@ -49,7 +74,10 @@ func TestLatestReplaceableDoesNotLetOneAuthorFillAnotherSlot(t *testing.T) {
 			var events []nostr.Event
 			switch {
 			case f.Limit == 2 && slices.Equal(f.Authors, []nostr.PubKey{a.Public(), b.Public()}):
-				events = []nostr.Event{latestA, olderA}
+				events = []nostr.Event{latestA}
+				if !clamped {
+					events = append(events, olderA)
+				}
 			case f.Limit == 1 && slices.Equal(f.Authors, []nostr.PubKey{b.Public()}):
 				events = []nostr.Event{latestB}
 			default:
@@ -72,7 +100,12 @@ func TestLatestReplaceableDoesNotLetOneAuthorFillAnotherSlot(t *testing.T) {
 		got = append(got, ev.ID)
 		return nil
 	})
-	if err != nil || !slices.Equal(got, []nostr.ID{latestA.ID, olderA.ID, latestB.ID}) {
+	want := []nostr.ID{latestA.ID}
+	if !clamped {
+		want = append(want, olderA.ID)
+	}
+	want = append(want, latestB.ID)
+	if err != nil || !slices.Equal(got, want) {
 		t.Fatalf("lookup failed to fill both slots: %v (%v)", got, err)
 	}
 }

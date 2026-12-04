@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -63,10 +64,12 @@ func TestGRASP03InboxTopology(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer lm.Close()
-	rules := repoadmission.Rules{Ledger: db, Config: config.ParityConfig{GRASP02Enabled: true, GRASP03Enabled: true}, Listed: func(nostr.Event) bool { return true }}
+	var ownerRemoved atomic.Bool
+	policyChanges := make(chan struct{}, 1)
+	rules := repoadmission.Rules{Ledger: db, Config: config.ParityConfig{GRASP02Enabled: true, GRASP03Enabled: true}, Listed: func(nostr.Event) bool { return true }, Allowed: func(nostrauthz.RepositoryCoordinate) bool { return !ownerRemoved.Load() }}
 	admission := repoadmission.New(db, lm, func(ctx context.Context, in repoadmission.Input) (repoadmission.Decision, error) {
 		return rules.Evaluate(ctx, in)
-	}, nil, repoadmission.WithClock(now))
+	}, nil, repoadmission.WithClock(now), repoadmission.WithMailboxRepositoryPolicy(rules.MailboxRepositoryEligible))
 	rules.Query, rules.WalkVisible, rules.CoordinateOf = admission.Query, admission.WalkVisible, admission.Visible
 	admitted := make(chan nostr.ID, 128)
 	admission.SetBroadcast(func(ev nostr.Event) { admitted <- ev.ID })
@@ -206,7 +209,7 @@ func TestGRASP03InboxTopology(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	p := &subscriptionPlanner{client: clients, admission: admission, store: db, logger: slog.Default(), clock: plannerClock{now, wait}, dialing: make(chan struct{}, 8), history: make(chan struct{}, 8), spacing: make(chan struct{}, 1), accepted: make(map[nostr.ID]bool), mailbox: &MailboxOptions{UserIndex: []string{endpoint("index")}, Bootstrap: []string{endpoint("bootstrap")}}}
+	p := &subscriptionPlanner{client: clients, admission: admission, store: db, logger: slog.Default(), clock: plannerClock{now, wait}, dialing: make(chan struct{}, 8), history: make(chan struct{}, 8), spacing: make(chan struct{}, 1), accepted: make(map[nostr.ID]bool), policyChanges: func() <-chan struct{} { return policyChanges }, mailbox: &MailboxOptions{UserIndex: []string{endpoint("index")}, Bootstrap: []string{endpoint("bootstrap")}}}
 	done := make(chan error, 1)
 	go func() { done <- p.run(ctx, nil) }()
 	defer func() {
@@ -262,10 +265,20 @@ func TestGRASP03InboxTopology(t *testing.T) {
 	}
 	await(liveReply)
 	submit(signed(owner, relay.KindRepositoryAnnouncement, 112, nostr.Tag{"d", "repo"}))
-	nextReq("index", func(f nostr.Filter) bool {
+	remaining := nextReq("index", func(f nostr.Filter) bool {
 		return f.LimitZero && slices.Contains(f.Authors, rootAuthor.Public()) && !slices.Contains(f.Authors, maintainer.Public())
 	})
 	deny(signed(maintainer, repoadmission.KindMailboxProfile, 113))
+	ownerRemoved.Store(true)
+	policyChanges <- struct{}{}
+	deny(signed(rootAuthor, repoadmission.KindMailboxProfile, 114))
+	for _, gone := range []<-chan struct{}{next.gone, remaining.gone} {
+		select {
+		case <-gone:
+		case <-ctx.Done():
+			t.Fatal("identity or inbox target survived removal of its only qualifying repository from the allowlist")
+		}
+	}
 	if _, visible, err := admission.Visible(ctx, unrelated); visible || err != nil {
 		t.Fatalf("unexpected unrelated event: visible=%v err=%v", visible, err)
 	}

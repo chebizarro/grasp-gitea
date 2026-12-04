@@ -244,7 +244,7 @@ func startEmbeddedRelay(ctx context.Context, cfg config.Config, policies *policy
 			return err
 		}
 		return provision.WithRepositoryPlacement(owner, c.RepoID, fn)
-	}, repoadmission.WithHydration(cfg.GRASP02Enabled), repoadmission.WithHydrationStaging(filepath.Join(filepath.Dir(cfg.DBPath), "git-hydration")))
+	}, repoadmission.WithHydration(cfg.GRASP02Enabled), repoadmission.WithHydrationStaging(filepath.Join(filepath.Dir(cfg.DBPath), "git-hydration")), repoadmission.WithMailboxRepositoryPolicy(rules.MailboxRepositoryEligible))
 	legacy := rules
 	legacy.Query = func(_ context.Context, f nostr.Filter, limit int) iter.Seq[nostr.Event] {
 		return db.QueryEvents(f, limit)

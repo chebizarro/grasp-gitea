@@ -32,13 +32,15 @@ func (s *Session) LatestReplaceable(ctx context.Context, f nostr.Filter, caps Ca
 			if err != nil {
 				return err
 			}
-			seen := make(map[nostr.PubKey]bool, len(authors))
-			for _, retained := range page { // readPage returns the final AUTH generation
-				seen[slots[retained.id]] = true
-			}
-			if len(seen) < len(page) {
-				// Several revisions occupied one slot. A full page can
-				// otherwise hide a different author's current event.
+			// Batch EOSE doesn't establish anything about missing slots:
+			// a peer can silently clamp the requested limit. One exact
+			// lookup per missing slot gives it an independent EOSE. A
+			// singleton batch is already that lookup.
+			if len(authors) > 1 {
+				seen := make(map[nostr.PubKey]bool, len(authors))
+				for _, retained := range page { // only the final AUTH generation
+					seen[slots[retained.id]] = true
+				}
 				for _, author := range authors {
 					if !seen[author] {
 						if _, err := s.readPage(ctx, nostr.Filter{Kinds: []nostr.Kind{kind}, Authors: []nostr.PubKey{author}, Limit: 1}, process); err != nil {
