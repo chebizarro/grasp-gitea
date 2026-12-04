@@ -69,23 +69,41 @@ func (s *Server) allowPhysicalRepository(w http.ResponseWriter, r *http.Request)
 	parts := strings.Split(strings.TrimPrefix(path.Clean(r.URL.Path), "/"), "/")
 	var owner, repo string
 	var id int64
-	if len(parts) >= 5 && parts[0] == "api" && parts[1] == "v1" && parts[2] == "repos" {
+	teamMatched := false
+	if s.archiveReadOnly {
+		var valid bool
+		owner, repo, id, teamMatched, valid = archiveTeamTarget(r, parts)
+		if teamMatched && !valid {
+			http.Error(w, "invalid team repository target", http.StatusBadRequest)
+			return false
+		}
+	}
+	if teamMatched {
+		// The target was resolved from the team route, not its path prefix.
+	} else if len(parts) >= 5 && parts[0] == "api" && parts[1] == "v1" && parts[2] == "repos" {
 		owner, repo = parts[3], parts[4]
 	} else if len(parts) >= 4 && parts[0] == "api" && parts[1] == "v1" && parts[2] == "repositories" {
 		id, _ = strconv.ParseInt(parts[3], 10, 64)
 	} else if len(parts) >= 2 {
 		owner, repo = parts[0], parts[1]
 	}
-	if (owner == "" || repo == "") && id <= 0 {
+	if !teamMatched && (owner == "" || repo == "") && id <= 0 {
 		return true
 	}
-	visible, err := s.store.PhysicalRepositoryVisible(r.Context(), owner, repo, id)
-	if err == nil && visible && strings.HasSuffix(strings.ToLower(repo), ".git") {
-		visible, err = s.store.PhysicalRepositoryVisible(r.Context(), owner, repo[:len(repo)-4], id)
+	if !s.allowPhysicalPlacement(w, owner, repo) {
+		return false
 	}
-	if err == nil && visible && strings.HasSuffix(strings.ToLower(repo), ".wiki.git") {
-		// Gitea serves the wiki Git database under the parent repository.
-		visible, err = s.store.PhysicalRepositoryVisible(r.Context(), owner, repo[:len(repo)-len(".wiki.git")], id)
+	visible, writable, err := s.store.PhysicalRepositoryAccess(r.Context(), owner, repo, id)
+	for _, suffix := range []string{".git", ".wiki.git"} {
+		if err == nil && visible && strings.HasSuffix(strings.ToLower(repo), suffix) {
+			alias := repo[:len(repo)-len(suffix)]
+			if !s.allowPhysicalPlacement(w, owner, alias) {
+				return false
+			}
+			var aliasWritable bool
+			visible, aliasWritable, err = s.store.PhysicalRepositoryAccess(r.Context(), owner, alias, id)
+			writable = writable && aliasWritable
+		}
 	}
 	if err != nil {
 		http.Error(w, "repository visibility unavailable", http.StatusServiceUnavailable)
@@ -93,6 +111,10 @@ func (s *Server) allowPhysicalRepository(w http.ResponseWriter, r *http.Request)
 	}
 	if !visible {
 		http.NotFound(w, r)
+		return false
+	}
+	if !writable && archiveNativeWrite(r) {
+		http.Error(w, "repository is read-only", http.StatusForbidden)
 		return false
 	}
 	return true
@@ -155,7 +177,7 @@ func (s *Server) gitHTTPNpubProxy(w http.ResponseWriter, r *http.Request, npub, 
 	mapping, err := s.store.GetMapping(r.Context(), npub, repoID)
 	if err == nil {
 		coordinate := nostrauthz.RepositoryCoordinate{OwnerPubkey: mapping.Pubkey, RepoID: mapping.RepoID}
-		_, visible, visibilityErr := s.store.RepositoryVisibility(r.Context(), coordinate.String())
+		_, visible, writable, visibilityErr := s.store.RepositoryAccess(r.Context(), coordinate.String())
 		if visibilityErr != nil {
 			http.Error(w, "repository visibility unavailable", http.StatusServiceUnavailable)
 			return
@@ -165,6 +187,10 @@ func (s *Server) gitHTTPNpubProxy(w http.ResponseWriter, r *http.Request, npub, 
 				return
 			}
 			http.NotFound(w, r)
+			return
+		}
+		if !writable && mappedRequestWrites(r, gitSubpath) {
+			http.Error(w, "repository is read-only", http.StatusForbidden)
 			return
 		}
 	}

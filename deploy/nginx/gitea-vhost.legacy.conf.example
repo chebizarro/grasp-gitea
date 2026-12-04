@@ -210,6 +210,9 @@ server {
         proxy_send_timeout 75s;
     }
 
+    # This direct UI/API fallback is not supported with GRASP-05 read-only.
+    # Use the full-proxy vhost in that mode: Gitea permits administrators to
+    # change settings/team access even while a repository is archived.
     # Normal Gitea UI/API traffic never receives a client-supplied reverse-auth
     # identity. Gitea must not be published directly outside this proxy.
     location / {

@@ -120,20 +120,22 @@ type HiveCIPolicy struct {
 
 // Document is the complete persisted mutable-policy projection.
 type Document struct {
-	SchemaVersion int                 `json:"schema_version"`
-	Access        AccessPolicy        `json:"access"`
-	CI            CIPolicy            `json:"ci"`
-	Provision     ProvisionPolicy     `json:"provision"`
-	Relays        RelayPolicy         `json:"relays"`
-	ProfileSync   ProfileSyncPolicy   `json:"profile_sync"`
-	FullProxy     FullProxyPolicy     `json:"full_proxy"`
-	EmbeddedRelay EmbeddedRelayPolicy `json:"embedded_relay"`
-	HiveCI        HiveCIPolicy        `json:"hive_ci"`
-	ConfigFabric  ConfigFabricPolicy  `json:"config_fabric"`
+	SchemaVersion int                  `json:"schema_version"`
+	Access        AccessPolicy         `json:"access"`
+	Archive       *config.ArchiveLists `json:"archive,omitempty"`
+	CI            CIPolicy             `json:"ci"`
+	Provision     ProvisionPolicy      `json:"provision"`
+	Relays        RelayPolicy          `json:"relays"`
+	ProfileSync   ProfileSyncPolicy    `json:"profile_sync"`
+	FullProxy     FullProxyPolicy      `json:"full_proxy"`
+	EmbeddedRelay EmbeddedRelayPolicy  `json:"embedded_relay"`
+	HiveCI        HiveCIPolicy         `json:"hive_ci"`
+	ConfigFabric  ConfigFabricPolicy   `json:"config_fabric"`
 }
 
 // Snapshot contains immutable policy values consulted by concurrent consumers.
 type Snapshot struct {
+	Archive                config.ArchiveLists
 	PubkeyAllowlist        map[string]struct{}
 	CITriggerRepos         []string
 	ProvisionRateLimit     int
@@ -256,6 +258,7 @@ func seedDocument(cfg config.Config) Document {
 	return Document{
 		SchemaVersion: SchemaVersion,
 		Access:        AccessPolicy{PubkeyAllowlist: allowlist},
+		Archive:       archiveSeed(cfg),
 		CI:            CIPolicy{TriggerRepos: append([]string(nil), cfg.CITriggerRepos...)},
 		Provision:     ProvisionPolicy{RateLimitPerHour: cfg.ProvisionRateLimit},
 		Relays:        RelayPolicy{URLs: append([]string(nil), cfg.RelayURLs...), HookRelayURL: cfg.HookRelayURL, GraspRelayURL: cfg.GraspRelayURL},
@@ -286,6 +289,11 @@ func loadDocument(path string) (Document, error) {
 }
 
 func (s *Store) validate(doc Document) error {
+	if doc.Archive != nil {
+		if err := doc.Archive.Validate(); err != nil {
+			return err
+		}
+	}
 	if doc.SchemaVersion != SchemaVersion {
 		return fmt.Errorf("schema_version must be %d", SchemaVersion)
 	}
@@ -361,6 +369,9 @@ func (s *Store) validate(doc Document) error {
 	}
 	if doc.ProfileSync.Enabled && s.boot.GiteaAdminUser == "" {
 		return errors.New("profile_sync.enabled requires immutable GITEA_ADMIN_USER")
+	}
+	if s.boot.GRASP05Enabled && !doc.FullProxy.Enabled {
+		return errors.New("full_proxy.enabled is required for GRASP-05 read-only repository administration")
 	}
 	if s.boot.BridgeTokensEnabled && !doc.FullProxy.Enabled {
 		return errors.New("full_proxy.enabled is required while bridge tokens are enabled")
@@ -446,7 +457,12 @@ func writeAtomic(path string, doc Document) error {
 
 // Store atomically replaces the in-memory snapshot from cfg. Persistent stores
 // must use Update or Reload so durability always precedes activation.
-func (s *Store) Store(cfg config.Config) { s.publish(seedDocument(cfg)) }
+func (s *Store) Store(cfg config.Config) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.publish(seedDocument(cfg))
+	s.notifyLocked()
+}
 
 func (s *Store) publish(doc Document) {
 	docCopy := cloneDocument(doc)
@@ -456,7 +472,12 @@ func (s *Store) publish(doc Document) {
 	for _, pubkey := range doc.Access.PubkeyAllowlist {
 		allowlist[strings.TrimSpace(pubkey)] = struct{}{}
 	}
+	archive := s.boot.ParityConfig.ArchiveLists()
+	if doc.Archive != nil {
+		archive = doc.Archive.Clone()
+	}
 	s.current.Store(&Snapshot{
+		Archive:         archive,
 		PubkeyAllowlist: allowlist, CITriggerRepos: append([]string(nil), doc.CI.TriggerRepos...),
 		ProvisionRateLimit: doc.Provision.RateLimitPerHour, RelayURLs: append([]string(nil), doc.Relays.URLs...), HookRelayURL: doc.Relays.HookRelayURL, GraspRelayURL: doc.Relays.GraspRelayURL,
 		ProfileSyncEnabled: doc.ProfileSync.Enabled, ProfileSyncInterval: interval, ProfileSyncWorkers: doc.ProfileSync.Workers,
@@ -519,6 +540,10 @@ func (s *Store) Document() Document {
 
 func cloneDocument(doc Document) Document {
 	out := doc
+	if doc.Archive != nil {
+		archive := doc.Archive.Clone()
+		out.Archive = &archive
+	}
 	out.Access.PubkeyAllowlist = slices.Clone(doc.Access.PubkeyAllowlist)
 	out.CI.TriggerRepos = slices.Clone(doc.CI.TriggerRepos)
 	out.CI.retiredEnabled = nil

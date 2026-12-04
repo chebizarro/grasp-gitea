@@ -288,7 +288,7 @@ func validateParityBoot(cfg *config.Config) error {
 }
 
 func handleAcceptedParityCI(ctx context.Context, intake *graspci.Coordinator, item repoadmission.FeedItem) error {
-	if !item.Visible {
+	if !item.Visible || item.Disposition == "archive" {
 		return nil
 	}
 	return intake.HandleAccepted(ctx, item.Event, item.Coordinate, graspci.Provenance{Relay: item.SourceRelay, PlacementGeneration: item.PlacementGeneration})
@@ -308,9 +308,13 @@ func handleSubscriberGraspList(ctx context.Context, ev *nostr.Event, source stri
 	return handle(ctx, ev, source)
 }
 
-func handleAcceptedHiveCI(ctx context.Context, runner *hiveci.Runner, item repoadmission.FeedItem) error {
-	if !item.Visible {
+func handleAcceptedHiveCI(ctx context.Context, ledger *store.SQLiteStore, runner *hiveci.Runner, item repoadmission.FeedItem) error {
+	if !item.Visible || item.Disposition == "archive" || item.Coordinate.OwnerPubkey == "" || item.Coordinate.RepoID == "" {
 		return nil
+	}
+	allowed, err := ledger.RepositoryAutomationEligible(ctx, item.Coordinate.String())
+	if err != nil || !allowed {
+		return err
 	}
 	return runner.HandleAcceptedEvent(ctx, &item.Event, item.Coordinate)
 }
@@ -396,6 +400,8 @@ func main() {
 	giteaClient := gitea.NewClient(cfg.GiteaURL, cfg.GiteaAdminToken).WithAdminUser(cfg.GiteaAdminUser)
 	hookInstaller := hooks.NewInstaller(cfg.GiteaRepositoriesDir, cfg.HookBinaryPath, cfg.HookRelayURL)
 	hookInstaller.SetPolicyStore(policies)
+	bindArchiveAccess(cfg, policies, st)
+	hookInstaller.SetArchiveAccess(cfg.GRASP05Enabled)
 	nip05Resolver := nip05resolve.NewResolver(5 * time.Minute)
 	tenantSvc := tenant.New(sharedStore, giteaClient, cfg.TenantReconciliationEnabled, logger).WithDomainAffiliationMaxAge(cfg.DomainAffiliationMaxAge)
 	provisionerSvc := provisioner.New(cfg, st, sharedStore, tenantSvc, giteaClient, hookInstaller, nip05Resolver, logger)
@@ -411,6 +417,19 @@ func main() {
 	// This re-installs hooks for mappings saved with hook_installed=false.
 	if err := provisionerSvc.ReconcileHooks(context.Background()); err != nil {
 		logger.Warn("hook reconciliation had errors", "error", err)
+	}
+
+	if err := refreshArchiveHooks(context.Background(), cfg.GRASP05Enabled, st, hookInstaller); err != nil {
+		if !errors.Is(err, errArchiveHooksIncomplete) {
+			logger.Error("failed to install archive access guard", "error", err)
+			os.Exit(1)
+		}
+		logger.Warn("archive access unavailable for incomplete mappings", "error", err)
+	}
+
+	if err := provisionerSvc.ConfigureArchiveBudget(context.Background()); err != nil {
+		logger.Error("archive capacity ledger unavailable", "error", err)
+		os.Exit(1)
 	}
 
 	// Migrate every served repository to the required GRASP-01 upload-pack
@@ -480,9 +499,10 @@ func main() {
 			logger.Error("GRASP-02 cannot run without embedded admission")
 			os.Exit(1)
 		}
-		hydrator = proactivesync.NewHydrator(proactiveSyncSvc, admission, st, cfg.ProactiveSyncInterval)
-		hydrator.SetAnnouncementProvisioner(provisionerSvc.HandleParityAnnouncement)
-		hydrator.SetReady(profiles.git.Store)
+		hydrator = newParityHydrator(cfg, proactiveSyncSvc, admission, st, provisionerSvc, profiles)
+		if cfg.GRASP05Enabled {
+			go notifyArchivePolicyChanges(ctx, policies, admission, st, logger)
+		}
 	}
 	go func() {
 		defer close(proactiveSyncDone)
@@ -946,7 +966,7 @@ func main() {
 			})
 		}
 		consume("hive-ci", func(ctx context.Context, item repoadmission.FeedItem) error {
-			return handleAcceptedHiveCI(ctx, hiveRunner, item)
+			return handleAcceptedHiveCI(ctx, st, hiveRunner, item)
 		})
 		consume("reflector", func(ctx context.Context, item repoadmission.FeedItem) error {
 			if !item.Visible {

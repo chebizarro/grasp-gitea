@@ -69,16 +69,26 @@ func MailboxReferences(ev nostr.Event) iter.Seq2[string, bool] {
 
 // WithMailboxRepositoryPolicy binds planning to the same current repository
 // policy used by admission. It grants no authority for non-visible events.
-func WithMailboxRepositoryPolicy(eligible func(nostrauthz.RepositoryCoordinate) bool) Option {
+func WithMailboxRepositoryPolicy(eligible func(context.Context, nostrauthz.RepositoryCoordinate) bool) Option {
 	return func(s *Service) { s.mailboxEligible = eligible }
 }
 
-func (s *Service) MailboxRepositoryEligible(c nostrauthz.RepositoryCoordinate) bool {
-	return s.mailboxEligible != nil && s.mailboxEligible(c)
+func (s *Service) MailboxRepositoryEligible(ctx context.Context, c nostrauthz.RepositoryCoordinate) bool {
+	return s.mailboxEligible != nil && s.mailboxEligible(ctx, c)
 }
 
-func (p Rules) MailboxRepositoryEligible(c nostrauthz.RepositoryCoordinate) bool {
-	return key(c) != "" && p.restrict(c) == nil
+func (p Rules) MailboxRepositoryEligible(ctx context.Context, c nostrauthz.RepositoryCoordinate) bool {
+	if key(c) == "" || p.restrict(c) != nil {
+		return false
+	}
+	if !p.Config.GRASP05Enabled {
+		return true
+	}
+	if p.Ledger == nil {
+		return false
+	}
+	_, visible, err := p.Ledger.RepositoryVisibility(ctx, c.String())
+	return err == nil && visible
 }
 
 func (p Rules) admitMailboxIdentity(ctx context.Context, in Input) error {
@@ -88,7 +98,7 @@ func (p Rules) admitMailboxIdentity(ctx context.Context, in Input) error {
 	eligible := false
 	err := p.WalkVisible(ctx, nostr.Filter{Kinds: []nostr.Kind{relay.KindRepositoryAnnouncement}}, func(ev nostr.Event) bool {
 		c := coordinate(ev.PubKey, ev.Tags.GetD())
-		eligible = p.MailboxRepositoryEligible(c) && slices.Contains(MailboxRepositoryAuthors(ev), in.Event.PubKey)
+		eligible = p.MailboxRepositoryEligible(ctx, c) && slices.Contains(MailboxRepositoryAuthors(ev), in.Event.PubKey)
 		return !eligible
 	})
 	if err != nil || eligible {
@@ -138,7 +148,7 @@ func (p Rules) inMailboxThread(ctx context.Context, event nostr.Event, seen map[
 		for ref, address := range MailboxReferences(ev) {
 			if address {
 				if c, err := nostrauthz.ParseRepositoryCoordinate(ref); err == nil {
-					root = root || IsMailboxRoot(ev.Kind) && p.MailboxRepositoryEligible(c) && p.visibleAnnouncement(ctx, c)
+					root = root || IsMailboxRoot(ev.Kind) && p.MailboxRepositoryEligible(ctx, c) && p.visibleAnnouncement(ctx, c)
 					continue
 				}
 				if parent, ok := p.mailboxAddressParent(ctx, ref); ok && !seen[parent.ID] {

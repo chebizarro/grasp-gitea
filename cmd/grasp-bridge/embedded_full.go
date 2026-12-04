@@ -218,7 +218,8 @@ func startEmbeddedRelay(ctx context.Context, cfg config.Config, policies *policy
 		logger.Warn("embedded relay cannot derive configured bridge pubkey", "error", bridgeKeyErr)
 	}
 	resolve := makeStateEventResolver(repoStore, announcements(query), trustedBridgePubkey, cfg.GRASP02Enabled || cfg.GRASPCIEnabled)
-	rules := repoadmission.Rules{Config: cfg.ParityConfig, RepositoriesDir: cfg.GiteaRepositoriesDir, Ledger: repoStore,
+	archiveLists := bindArchiveAccess(cfg, policies, repoStore)
+	rules := repoadmission.Rules{Config: cfg.ParityConfig, RepositoriesDir: cfg.GiteaRepositoriesDir, Ledger: repoStore, ArchiveLists: archiveLists,
 		Listed: provision.IsListedAnnouncement, ResolveState: resolve, Query: query,
 		WalkVisible: func(ctx context.Context, f nostr.Filter, visit func(nostr.Event) bool) error {
 			return admission.WalkVisible(ctx, f, visit)
@@ -244,7 +245,9 @@ func startEmbeddedRelay(ctx context.Context, cfg config.Config, policies *policy
 			return err
 		}
 		return provision.WithRepositoryPlacement(owner, c.RepoID, fn)
-	}, repoadmission.WithHydration(cfg.GRASP02Enabled), repoadmission.WithHydrationStaging(filepath.Join(filepath.Dir(cfg.DBPath), "git-hydration")), repoadmission.WithMailboxRepositoryPolicy(rules.MailboxRepositoryEligible))
+	}, repoadmission.WithHydration(cfg.GRASP02Enabled), repoadmission.WithHydrationStaging(filepath.Join(filepath.Dir(cfg.DBPath), "git-hydration")),
+		repoadmission.WithMailboxRepositoryPolicy(rules.MailboxRepositoryEligible),
+		repoadmission.WithArchiveTransition(provision.ApplyArchiveTransition), repoadmission.WithArchiveReserve(provision.ChargeArchive))
 	legacy := rules
 	legacy.Query = func(_ context.Context, f nostr.Filter, limit int) iter.Seq[nostr.Event] {
 		return db.QueryEvents(f, limit)
@@ -283,6 +286,11 @@ func startEmbeddedRelay(ctx context.Context, cfg config.Config, policies *policy
 		ticker := time.NewTicker(30 * time.Second)
 		defer ticker.Stop()
 		for {
+			if cfg.GRASP05Enabled {
+				if err := admission.Recover(workerCtx); err != nil && workerCtx.Err() == nil {
+					logger.Warn("retry archive admission intents", "error", err)
+				}
+			}
 			if err := admission.Promote(workerCtx, func(ev nostr.Event) { r.BroadcastEvent(ev) }); err != nil && workerCtx.Err() == nil {
 				logger.Warn("purgatory sweep failed", "error", err)
 			}
@@ -456,8 +464,13 @@ func writeGRASPNIP11(w http.ResponseWriter, relayHandler *khatru.Relay, cfg conf
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
-	doc["supported_grasps"] = appendMailboxProfile(cfg.GRASP03Enabled, supportedProfiles(cfg.GRASP02Enabled, profiles), profiles)
+	supported := supportedProfiles(cfg.GRASP02Enabled, profiles)
+	supported = appendMailboxProfile(cfg.GRASP03Enabled, supported, profiles)
+	doc["supported_grasps"] = appendArchiveProfile(cfg.GRASP05Enabled, supported, profiles)
 	doc["repo_acceptance_criteria"] = "Repository announcements must list this service in clone and relays tags; collaboration events must reference a hosted repository or accepted issue, patch, or pull request."
+	if cfg.GRASP05Enabled {
+		doc["repo_acceptance_criteria"] = "Repository announcements normally list this service in clone and relays tags; verified maintainer and archive exceptions may apply. Collaboration events must reference a hosted repository or an accepted thread."
+	}
 	allowlistEnabled := cfg.AllowlistEnabled()
 	if snapshot := policies.Current(); snapshot != nil {
 		allowlistEnabled = len(snapshot.PubkeyAllowlist) > 0

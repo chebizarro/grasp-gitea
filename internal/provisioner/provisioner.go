@@ -17,6 +17,7 @@ import (
 	"fiatjaf.com/nostr"
 	"fiatjaf.com/nostr/nip19"
 
+	"github.com/sharegap/grasp-gitea/internal/archiveplacement"
 	"github.com/sharegap/grasp-gitea/internal/config"
 	"github.com/sharegap/grasp-gitea/internal/gitea"
 	"github.com/sharegap/grasp-gitea/internal/grasp"
@@ -37,6 +38,7 @@ type tenantPlacementCoordinator interface {
 var errTenantPlacementDeclined = errors.New("tenant placement declined")
 
 type Service struct {
+	archiveBudget     *archiveplacement.Budget
 	cfg               config.Config
 	store             *store.SQLiteStore
 	authStore         store.AuthStore
@@ -158,16 +160,33 @@ func (s *Service) linkedOwner(ctx context.Context, npub, pubkey string) (string,
 }
 
 func (s *Service) HandleAnnouncementEvent(ctx context.Context, ev *nostr.Event, relayURL string) error {
-	return s.handleAnnouncement(ctx, ev, relayURL, false)
+	return s.handleAnnouncement(ctx, ev, relayURL, false, false, false)
 }
 
 // HandleParityAnnouncement provisions from signed input and local identity
 // data only. It is safe to call on a Git hydration retry deadline.
 func (s *Service) HandleParityAnnouncement(ctx context.Context, ev *nostr.Event, relayURL string) error {
-	return s.handleAnnouncement(ctx, ev, relayURL, true)
+	return s.handleAnnouncement(ctx, ev, relayURL, true, false, false)
 }
 
-func (s *Service) handleAnnouncement(ctx context.Context, ev *nostr.Event, relayURL string, localOnly bool) error {
+// HandleAdmittedParityAnnouncement is only for the hydration worker after
+// admission has revalidated the current held announcement.
+func (s *Service) HandleAdmittedParityAnnouncement(ctx context.Context, ev *nostr.Event, relayURL, disposition string) error {
+	if s.cfg.GRASP05Enabled && ev != nil && (disposition == "archive" || disposition == "maintainer") {
+		if disposition == "archive" {
+			if err := nostrverify.ValidateEventIDAndSignature(ev); err != nil {
+				return err
+			}
+			if err := s.ChargeArchive(ctx, "30617:"+ev.PubKey.Hex()+":"+ev.Tags.GetD(), "", "", true); err != nil {
+				return err
+			}
+		}
+		return s.handleAnnouncement(ctx, ev, relayURL, true, true, disposition == "archive" && s.cfg.GRASPArchiveReadOnly)
+	}
+	return s.HandleParityAnnouncement(ctx, ev, relayURL)
+}
+
+func (s *Service) handleAnnouncement(ctx context.Context, ev *nostr.Event, relayURL string, localOnly, admittedNonListed, archiveReadOnly bool) error {
 	metrics.IncAnnouncementReceived()
 	if ev == nil {
 		metrics.IncAnnouncementRejected()
@@ -203,21 +222,27 @@ func (s *Service) handleAnnouncement(ctx context.Context, ev *nostr.Event, relay
 		return fmt.Errorf("missing d tag for announcement %s", ev.ID)
 	}
 
-	cloneURL, ok := findCloneForService(ev.Tags, s.cfg.GraspPublicURL, s.cfg.ClonePrefix, npub, repoID)
-	if !ok {
-		metrics.IncAnnouncementRejected()
-		return fmt.Errorf("announcement %s does not list this service in clone tags", ev.ID)
-	}
-	if !cloneMatchesRepoID(cloneURL, repoID) {
-		metrics.IncAnnouncementRejected()
-		return fmt.Errorf("announcement %s clone URL does not match repo id %s", ev.ID, repoID)
-	}
-	if !hasRelayForService(ev.Tags, s.serviceRelayURL()) {
-		metrics.IncAnnouncementRejected()
-		return fmt.Errorf("announcement %s does not list this service in relays tags", ev.ID)
+	var cloneURL string
+	if admittedNonListed {
+		cloneURL = getTagValue(ev.Tags, "clone")
+	} else {
+		var ok bool
+		cloneURL, ok = findCloneForService(ev.Tags, s.cfg.GraspPublicURL, s.cfg.ClonePrefix, npub, repoID)
+		if !ok {
+			metrics.IncAnnouncementRejected()
+			return fmt.Errorf("announcement %s does not list this service in clone tags", ev.ID)
+		}
+		if !cloneMatchesRepoID(cloneURL, repoID) {
+			metrics.IncAnnouncementRejected()
+			return fmt.Errorf("announcement %s clone URL does not match repo id %s", ev.ID, repoID)
+		}
+		if !hasRelayForService(ev.Tags, s.serviceRelayURL()) {
+			metrics.IncAnnouncementRejected()
+			return fmt.Errorf("announcement %s does not list this service in relays tags", ev.ID)
+		}
 	}
 
-	if err := s.provisionFromAnnouncement(ctx, npub, ev.PubKey.Hex(), repoID, cloneURL, ev.ID.Hex(), relayURL, tenantPlacementIntent(ev.Tags), localOnly); err != nil {
+	if err := s.provisionFromAnnouncement(ctx, npub, ev.PubKey.Hex(), repoID, cloneURL, ev.ID.Hex(), relayURL, tenantPlacementIntent(ev.Tags), localOnly, archiveReadOnly); err != nil {
 		metrics.IncAnnouncementRejected()
 		return err
 	}
@@ -260,7 +285,7 @@ func (s *Service) ManualProvision(ctx context.Context, npub string, pubkey strin
 	if cloneURL == "" {
 		cloneURL = fmt.Sprintf("%s/%s/%s.git", s.cfg.ClonePrefix, npub, repoID)
 	}
-	err := s.provisionFromAnnouncement(ctx, npub, pubkey, repoID, cloneURL, "manual", "manual", "", false)
+	err := s.provisionFromAnnouncement(ctx, npub, pubkey, repoID, cloneURL, "manual", "manual", "", false, false)
 	if err != nil {
 		metrics.IncManualProvisionFailures()
 		return Result{}, err
@@ -278,7 +303,7 @@ func (s *Service) ManualProvision(ctx context.Context, npub string, pubkey strin
 	return Result{Npub: npub, RepoID: repoID, Owner: orgName, Repo: repoID, Event: "manual"}, nil
 }
 
-func (s *Service) provisionFromAnnouncement(ctx context.Context, npub string, pubkey string, repoID string, cloneURL string, sourceEvent string, sourceRelay string, placementIntent string, localOnly bool) error {
+func (s *Service) provisionFromAnnouncement(ctx context.Context, npub string, pubkey string, repoID string, cloneURL string, sourceEvent string, sourceRelay string, placementIntent string, localOnly, archiveReadOnly bool) error {
 	if err := s.validatePolicy(ctx, npub, pubkey); err != nil {
 		return err
 	}
@@ -310,6 +335,17 @@ func (s *Service) provisionFromAnnouncement(ctx context.Context, npub string, pu
 	collaboratorUser := ""
 	var repo gitea.Repository
 	repoCreated := false
+	createRepo := s.gitea.CreateRepo
+	archivePlacement := s.cfg.GRASP05Enabled && localOnly
+	if s.cfg.GRASP05Enabled {
+		repoName = strings.ToLower(repoName)
+	}
+	coordinate := "30617:" + pubkey + ":" + repoID
+	if archivePlacement {
+		createRepo = func(ctx context.Context, owner, name string) (gitea.Repository, error) {
+			return s.createParityRepository(ctx, owner, name, coordinate)
+		}
+	}
 	if exactLinked {
 		if existing.Migrating {
 			return fmt.Errorf("repository migration in progress; provisioning is temporarily disabled")
@@ -341,9 +377,12 @@ func (s *Service) provisionFromAnnouncement(ctx context.Context, npub string, pu
 				return errTenantPlacementDeclined
 			}
 			orgName, repoName, tenantHost = tenant.OrgName, tenantRepoName(repoID, pubkey), tenant.Host
+			if s.cfg.GRASP05Enabled {
+				orgName, repoName = strings.ToLower(orgName), strings.ToLower(repoName)
+			}
 			orgLinked, tenantPlaced, collaboratorUser = true, true, user
 			var createErr error
-			repo, createErr = s.gitea.CreateRepo(lockedCtx, orgName, repoName)
+			repo, createErr = createRepo(lockedCtx, orgName, repoName)
 			if createErr != nil {
 				return fmt.Errorf("create tenant repo %s/%s: %w", orgName, repoName, createErr)
 			}
@@ -375,6 +414,9 @@ func (s *Service) provisionFromAnnouncement(ctx context.Context, npub string, pu
 		}
 	}
 
+	if s.cfg.GRASP05Enabled {
+		orgName, repoName = strings.ToLower(orgName), strings.ToLower(repoName)
+	}
 	s.logger.Info("resolved org ownership", "npub", npub, "org_name", orgName, "repo_name", repoName, "linked", orgLinked, "tenant_placed", tenantPlaced)
 
 	// Preserve the original announced clone URL for traceability.
@@ -413,10 +455,15 @@ func (s *Service) provisionFromAnnouncement(ctx context.Context, npub string, pu
 			return fmt.Errorf("linked repo %s/%s has Gitea id %d, expected %d", orgName, repoName, repo.ID, existing.GiteaRepoID)
 		}
 	} else if !repoCreated {
-		repo, err = s.gitea.CreateRepo(ctx, orgName, repoName)
+		repo, err = createRepo(ctx, orgName, repoName)
 		if err != nil {
 			return fmt.Errorf("create unlinked repo %s/%s: %w", orgName, repoName, err)
 		}
+	}
+
+	if s.cfg.GRASP05Enabled && repo.Name != "" {
+		repoName = strings.ToLower(repo.Name)
+		giteaCloneURL = fmt.Sprintf("%s/%s/%s.git", s.cfg.ClonePrefix, orgName, repoName)
 	}
 
 	// Phase 1: Record mapping with hook_installed=false.
@@ -438,11 +485,22 @@ func (s *Service) provisionFromAnnouncement(ctx context.Context, npub string, pu
 	if err := s.withPlacementKey(mapping.Npub, mapping.RepoID, func() error { return s.store.UpsertMapping(ctx, mapping) }); err != nil {
 		return fmt.Errorf("save mapping: %w", err)
 	}
+	// Persist the immutable ID first so a failed PATCH can retry safely.
+	// The pending lifecycle and physical reservation still deny exposure.
+	if archiveReadOnly && !repo.Archived {
+		if err := s.setManagedArchive(ctx, orgName, repoName, archiveSealID(coordinate, repo.ID), repo.Archived, true); err != nil {
+			return fmt.Errorf("archive Gitea repository: %w", err)
+		}
+	}
 	if tenantPlaced {
 		if collaboratorUser == "" {
 			return fmt.Errorf("tenant repository owner has no linked Gitea user")
 		}
-		if err := s.gitea.AddOrUpdateCollaborator(ctx, orgName, repoName, collaboratorUser, "write"); err != nil {
+		permission := "write"
+		if archiveReadOnly {
+			permission = "read"
+		}
+		if err := s.gitea.AddOrUpdateCollaborator(ctx, orgName, repoName, collaboratorUser, permission); err != nil {
 			return fmt.Errorf("grant tenant repository owner collaborator access: %w", err)
 		}
 	}
@@ -456,6 +514,12 @@ func (s *Service) provisionFromAnnouncement(ctx context.Context, npub string, pu
 
 	if err := s.store.SetHookInstalled(ctx, npub, repoID, true); err != nil {
 		return fmt.Errorf("mark hook installed: %w", err)
+	}
+
+	if archivePlacement {
+		if err := s.releaseParityRepository(orgName, repoName, coordinate); err != nil {
+			return err
+		}
 	}
 
 	s.logger.Info("provisioned repository", "npub", npub, "org_name", orgName, "repo_id", repoID, "relay", sourceRelay, "event", sourceEvent)
@@ -518,10 +582,30 @@ func (s *Service) ReconcileHooks(ctx context.Context) error {
 				reconcileErrors = append(reconcileErrors, fmt.Errorf("reconcile %s/%s: lookup owner collaborator: %w", m.Owner, m.RepoName, err))
 				continue
 			}
-			if err := s.gitea.AddOrUpdateCollaborator(ctx, m.Owner, m.RepoName, link.GiteaUser, "write"); err != nil {
+			permission := "write"
+			if s.cfg.GRASP05Enabled && s.cfg.GRASPArchiveReadOnly {
+				d, err := s.store.ArchiveDisposition(ctx, "30617:"+m.Pubkey+":"+m.RepoID)
+				if err != nil {
+					reconcileErrors = append(reconcileErrors, err)
+					continue
+				}
+				if d == "archive" || d == "delisted" {
+					permission = "read"
+				}
+			}
+			if err := s.gitea.AddOrUpdateCollaborator(ctx, m.Owner, m.RepoName, link.GiteaUser, permission); err != nil {
 				reconcileErrors = append(reconcileErrors, fmt.Errorf("reconcile %s/%s: restore owner collaborator: %w", m.Owner, m.RepoName, err))
 				continue
 			}
+		}
+		if s.cfg.GRASP05Enabled && (m.RepoName != strings.ToLower(m.RepoName) || m.Owner != strings.ToLower(m.Owner)) {
+			physicalOwner, physical := strings.ToLower(m.Owner), strings.ToLower(m.RepoName)
+			clone := fmt.Sprintf("%s/%s/%s.git", s.cfg.ClonePrefix, physicalOwner, physical)
+			if err := s.store.UpdateMappingPhysical(ctx, m.Npub, m.RepoID, physicalOwner, physical, m.TenantHost, clone, false); err != nil {
+				reconcileErrors = append(reconcileErrors, err)
+				continue
+			}
+			m.Owner, m.RepoName = physicalOwner, physical
 		}
 		if s.installer != nil {
 			if err := s.installer.InstallAt(m.Owner, m.RepoName, m.Npub, m.RepoID); err != nil {

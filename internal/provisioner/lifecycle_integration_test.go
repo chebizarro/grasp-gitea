@@ -454,8 +454,15 @@ func TestDuplicateEventIsIgnored(t *testing.T) {
 }
 
 func TestAnnouncementArchiveModeRejectsRemovedServiceClone(t *testing.T) {
+	t.Run("legacy_flag_unset", func(t *testing.T) { testRemovedServiceClone(t, false) })
+	t.Run("legacy_flag_set", func(t *testing.T) { testRemovedServiceClone(t, true) })
+}
+
+func testRemovedServiceClone(t *testing.T, legacyArchive bool) {
+	t.Helper()
 	svc, st, state, _ := newTestService(t)
-	svc.cfg.ArchiveMode = true
+	svc.cfg.GRASP05Enabled = false
+	svc.cfg.ArchiveMode = legacyArchive
 	ctx := context.Background()
 
 	// First: provision with both required service tags.

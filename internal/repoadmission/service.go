@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"iter"
 	"os/exec"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -43,6 +44,8 @@ type Input struct {
 type Decision struct {
 	Coordinate          nostrauthz.RepositoryCoordinate
 	Disposition         string
+	ArchiveSources      []string
+	SuspendsListing     bool
 	PlacementGeneration int64
 	RepoPath            string
 	Parents             []string
@@ -63,15 +66,17 @@ type Policy func(context.Context, Input) (Decision, error)
 type PlacementGate func(nostrauthz.RepositoryCoordinate, func() error) error
 
 type Service struct {
-	mailboxEligible func(nostrauthz.RepositoryCoordinate) bool
-	ledger          *store.SQLiteStore
-	backend         Backend
-	policy          Policy
-	placement       PlacementGate
-	objectType      func(context.Context, string, string) string
-	hydration       bool
-	staging         string
-	now             func() time.Time
+	mailboxEligible   func(context.Context, nostrauthz.RepositoryCoordinate) bool
+	ledger            *store.SQLiteStore
+	backend           Backend
+	policy            Policy
+	placement         PlacementGate
+	objectType        func(context.Context, string, string) string
+	hydration         bool
+	staging           string
+	archiveTransition func(context.Context, store.AdmissionRecord) error
+	archiveReserve    func(context.Context, string, string, string, bool) error
+	now               func() time.Time
 	// LMDB has one designated writer. Wire replacements may span more than
 	// one admitted repository coordinate, so the journal also serializes them.
 	writer       sync.Mutex
@@ -102,6 +107,7 @@ func New(ledger *store.SQLiteStore, backend Backend, policy Policy, placement Pl
 }
 
 var ErrRejected = errors.New("admission rejected")
+var errArchiveTransitionPending = errors.New("Gitea archive transition is pending")
 
 // ErrPrerequisite marks sync refusals that may be accepted after a mapping or
 // referenced event appears. It is still a rejection for the current attempt.
@@ -246,6 +252,16 @@ func (s *Service) evaluatePolicy(ctx context.Context, in Input) (Decision, error
 			return Decision{}, err
 		}
 		if !visible {
+			if s.ledger.ArchiveAccessEnabled() && in.Event.Kind == nostr.KindRepositoryAnnouncement && d.Disposition == "listed" && !s.ledger.RepositoryBlacklisted(coord) {
+				parked, err := s.ledger.ArchiveDelisted(ctx, coord)
+				if err != nil {
+					return Decision{}, err
+				}
+				if parked {
+					d.PlacementGeneration = gen
+					return d, nil
+				}
+			}
 			if !s.hydration || s.staging == "" || (in.Event.Kind != nostr.KindRepositoryAnnouncement && d.pendingAnnouncement == "") {
 				return Decision{}, rejected("blocked: repository is not visible")
 			}
@@ -308,6 +324,9 @@ func (s *Service) RouteLiveSecret(ctx context.Context, in Input) error {
 }
 
 func (s *Service) checkGit(ctx context.Context, d Decision) (Decision, error) {
+	if d.Disposition == "delisted" {
+		return d, nil
+	}
 	in := d.input
 	if s.hydration && s.staging != "" && in.Origin != historical && in.Event.Kind == nostr.KindRepositoryAnnouncement {
 		d.Held = !s.announcementGitReady(ctx, d)
@@ -412,6 +431,11 @@ func (s *Service) Commit(ctx context.Context, decision Decision) (accepted bool,
 		if checkErr != nil {
 			return checkErr
 		}
+		if s.archiveReserve != nil && !checked.Held && checked.Disposition == "archive" {
+			if err := s.archiveReserve(ctx, key(checked.Coordinate), checked.RepoPath, "", true); err != nil {
+				return err
+			}
+		}
 		if fence := s.wireFence(decision.input.Event); fence != nil {
 			fence.Lock()
 			defer fence.Unlock()
@@ -436,6 +460,15 @@ func (s *Service) Commit(ctx context.Context, decision Decision) (accepted bool,
 				return recoveryErr
 			}
 		}
+		if s.archiveTransition != nil && s.ledger.ArchiveAccessEnabled() && key(checked.Coordinate) != "" {
+			pending, err := s.ledger.ArchiveTransitionInProgress(ctx, key(checked.Coordinate))
+			if err != nil {
+				return err
+			}
+			if pending {
+				return prerequisite("blocked: native archive transition pending")
+			}
+		}
 		d, err := s.evaluatePolicy(ctx, decision.input)
 		if err != nil {
 			return err
@@ -451,11 +484,14 @@ func (s *Service) Commit(ctx context.Context, decision Decision) (accepted bool,
 		if lookupErr == nil && key(d.Coordinate) != a.Coordinate {
 			return errors.New("held repository authority changed")
 		}
-		if d.RepoPath != checked.RepoPath || d.pendingAnnouncement != checked.pendingAnnouncement || d.PlacementGeneration != checked.PlacementGeneration || key(d.Coordinate) != key(checked.Coordinate) {
+		if !slices.Equal(d.ArchiveSources, checked.ArchiveSources) || d.Disposition != checked.Disposition || d.RepoPath != checked.RepoPath || d.pendingAnnouncement != checked.pendingAnnouncement || d.PlacementGeneration != checked.PlacementGeneration || key(d.Coordinate) != key(checked.Coordinate) {
 			return errors.New("repository placement changed during Git checks")
 		}
 		d.Requirements, d.Held = checked.Requirements, checked.Held
 		accepted, err = s.commit(ctx, d)
+		if err == nil && d.Disposition == "delisted" {
+			return rejected("blocked: repository de-listed")
+		}
 		if s.hydration && d.Held && err == nil && errors.Is(lookupErr, sql.ErrNoRows) {
 			s.signalFeed()
 		}
@@ -512,12 +548,42 @@ func (s *Service) commit(ctx context.Context, d Decision) (bool, error) {
 	}
 	repl, f := replacement(ev)
 	a := store.AdmissionRecord{ID: ev.ID.Hex(), Coordinate: key(d.Coordinate), Kind: int(ev.Kind), Created: int64(ev.CreatedAt), Raw: raw, Phase: "intent", Disposition: d.Disposition, Generation: d.PlacementGeneration, Received: d.input.ReceivedAt.UnixMilli(), Origin: string(d.input.Origin), Source: d.input.SourceRelay, Parents: string(parentJSON), Replacement: repl}
+	if s.ledger.ArchiveAccessEnabled() && a.Coordinate != "" && ev.Kind != nostr.KindRepositoryAnnouncement {
+		disposition, err := s.ledger.ArchiveDisposition(ctx, a.Coordinate)
+		if err != nil {
+			return false, err
+		}
+		if disposition == "archive" {
+			a.Disposition = "archive"
+		}
+	}
 	if d.Held {
 		a.Phase = "held"
+		a.SuspendsListing = d.SuspendsListing
+		var suppress []string
+		if a.SuspendsListing {
+			for prior := range s.backend.QueryEvents(f, 10) {
+				if prior.ID == ev.ID {
+					continue
+				}
+				if !nostr.IsOlder(prior, ev) {
+					return false, nil
+				}
+				suppress = append(suppress, prior.ID.Hex())
+			}
+		}
 		held := &store.PurgatoryEvent{Pubkey: ev.PubKey.Hex(), DTag: ev.Tags.GetD(), RepoPath: d.RepoPath, RequiredSHAs: d.Requirements, AcceptedAt: d.input.ReceivedAt}
 		if s.hydration {
 			due := HydrationDue(d.input.Origin, d.input.ReceivedAt)
-			return false, s.ledger.WriteAdmission(ctx, a, held, nil, due)
+			if err := s.ledger.WriteAdmission(ctx, a, held, suppress, due); err != nil {
+				return false, err
+			}
+			if a.SuspendsListing && s.archiveTransition != nil {
+				s.signalFeed()
+				a.Disposition = "delisted" // Lock native Git while approved-source proof is pending.
+				return false, s.archiveTransition(ctx, a)
+			}
+			return false, nil
 		}
 		return false, s.ledger.WriteAdmission(ctx, a, held, nil)
 	}
@@ -639,6 +705,20 @@ func (s *Service) recoverOne(ctx context.Context, a store.AdmissionRecord) (bool
 		// record. Retain the intent so neither case can finalize visibility.
 		return false, errors.New("cannot verify admission bytes in LMDB")
 	}
+	if a.Kind == int(nostr.KindRepositoryAnnouncement) && a.Disposition == "" && a.Origin != string(historical) {
+		delist, err := s.ledger.ArchiveDelistIntent(ctx, a.ID)
+		if err != nil {
+			return false, err
+		}
+		if delist {
+			a.Disposition = "delisted"
+		}
+	}
+	if s.archiveTransition != nil && a.Kind == int(nostr.KindRepositoryAnnouncement) && a.Origin != string(historical) {
+		if err := s.archiveTransition(ctx, a); err != nil {
+			return false, fmt.Errorf("%w: %v", errArchiveTransitionPending, err)
+		}
+	}
 	if err := s.ledger.FinishAdmission(ctx, a, a.Origin == string(historical)); err != nil {
 		return false, err
 	}
@@ -647,7 +727,7 @@ func (s *Service) recoverOne(ctx context.Context, a store.AdmissionRecord) (bool
 	if err := s.at("finalize"); err != nil {
 		return false, err
 	}
-	return a.Origin != string(historical), nil
+	return a.Origin != string(historical) && a.Disposition != "delisted", nil
 }
 
 func (s *Service) hasRaw(id nostr.ID) bool {
@@ -661,8 +741,9 @@ func (s *Service) hasRaw(id nostr.ID) bool {
 
 func (s *Service) Recover(ctx context.Context) error {
 	s.writer.Lock()
-	defer s.writer.Unlock()
-	_, err := s.recoverPending(ctx)
+	events, err := s.recoverPending(ctx)
+	s.writer.Unlock()
+	s.broadcastRecovered(events)
 	return err
 }
 
@@ -682,7 +763,7 @@ func (s *Service) recoverPending(ctx context.Context) ([]nostr.Event, error) {
 	var recovered []nostr.Event
 	for _, a := range intents {
 		accepted, err := s.finishDurable(ctx, a)
-		if errors.Is(err, ErrRejected) {
+		if errors.Is(err, ErrRejected) || errors.Is(err, errArchiveTransitionPending) {
 			continue
 		}
 		if err != nil {

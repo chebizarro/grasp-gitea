@@ -212,7 +212,9 @@ type ReflectedEvent struct {
 const DefaultEchoGuardWindow = 5 * time.Minute
 
 type SQLiteStore struct {
-	db *sql.DB
+	db              *sql.DB
+	archiveBlocked  func(string) bool
+	archiveReadOnly bool
 	// userLocks implements WithUserLock for the single-node backend: an
 	// in-process striped mutex. Cross-node exclusion is the Postgres
 	// backend's job (advisory locks).
@@ -244,7 +246,11 @@ func (s *SQLiteStore) WithTenantLock(ctx context.Context, host string, fn func(c
 }
 
 func Open(path string) (*SQLiteStore, error) {
-	db, err := sql.Open("sqlite3", path)
+	dsn, err := sqliteStoreDSN(path)
+	if err != nil {
+		return nil, fmt.Errorf("parse sqlite connection options: %w", err)
+	}
+	db, err := sql.Open("sqlite3", dsn)
 	if err != nil {
 		return nil, fmt.Errorf("open sqlite: %w", err)
 	}

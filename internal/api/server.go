@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/sharegap/grasp-gitea/internal/archiveplacement"
 	"github.com/sharegap/grasp-gitea/internal/config"
 	"github.com/sharegap/grasp-gitea/internal/giteaproxy"
 	"github.com/sharegap/grasp-gitea/internal/metrics"
@@ -38,6 +39,8 @@ type Server struct {
 	store                   *store.SQLiteStore
 	affiliationStore        store.AuthStore
 	logger                  *slog.Logger
+	archivePlacementDir     string
+	archiveReadOnly         bool
 	apiToken                string
 	mirrorCallbackToken     string
 	webhookHandler          http.Handler // Gitea webhook handler for NIP-34 events
@@ -70,6 +73,10 @@ func New(cfg config.Config, provisionerSvc *provisioner.Service, publisherSvc *p
 		apiToken:                cfg.AdminAPIToken,
 		mirrorCallbackToken:     cfg.MirrorCallbackToken,
 		domainAffiliationMaxAge: cfg.DomainAffiliationMaxAge,
+	}
+	if cfg.GRASP05Enabled {
+		s.archivePlacementDir = archiveplacement.Directory(cfg.DBPath)
+		s.archiveReadOnly = cfg.GRASPArchiveReadOnly
 	}
 	if s.domainAffiliationMaxAge <= 0 {
 		s.domainAffiliationMaxAge = defaultDomainAffiliationMaxAge
@@ -159,6 +166,9 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/signer/authorize", method(http.MethodPost, s.requireAuth(s.signerAuthorize)))
 	mux.HandleFunc("/repository-state/propose", method(http.MethodPost, s.requireAuth(s.proposeRepositoryState)))
 	mux.HandleFunc("/repository-state/proposed", method(http.MethodGet, s.requireAuth(s.proposedRepositoryState)))
+	if s.archivePlacementDir != "" {
+		mux.HandleFunc("/repository-state/push-access", method(http.MethodGet, s.requireAuth(s.repositoryPushAccess)))
+	}
 	mux.HandleFunc("/provision", method(http.MethodPost, s.requireAuth(s.manualProvision)))
 	mux.HandleFunc("/admin/policy", s.requireAuth(s.policyDocument))
 	mux.HandleFunc("/admin/policy/", s.requireAuth(s.policyGroup))

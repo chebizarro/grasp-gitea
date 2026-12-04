@@ -24,6 +24,7 @@ type Rules struct {
 	RepositoriesDir string
 	Ledger          *store.SQLiteStore
 	Listed          func(nostr.Event) bool
+	ArchiveLists    func() config.ArchiveLists
 	Allowed         func(nostrauthz.RepositoryCoordinate) bool
 	ResolveState    func(context.Context, *nostr.Event) (store.Mapping, error)
 	Query           func(context.Context, nostr.Filter, int) iter.Seq[nostr.Event]
@@ -55,16 +56,37 @@ func matchesCoordinate(entries []string, c nostrauthz.RepositoryCoordinate) bool
 		return false
 	}
 	npub := nip19.EncodeNpub(pk)
-	return slices.Contains(entries, npub) || slices.Contains(entries, npub+"/"+c.RepoID) || slices.Contains(entries, c.RepoID)
+	for _, entry := range entries {
+		owner, id, pair := strings.Cut(entry, "/")
+		switch {
+		case pair:
+			if owner == npub && id == c.RepoID {
+				return true
+			}
+		case strings.HasPrefix(owner, "npub1"):
+			if owner == npub {
+				return true
+			}
+		default:
+			if entry == c.RepoID {
+				return true
+			}
+		}
+	}
+	return false
 }
 func (p Rules) restrict(c nostrauthz.RepositoryCoordinate) error {
 	if key(c) == "" || !p.parity() {
 		return nil
 	}
-	if matchesCoordinate(p.Config.GRASPRepoBlacklist, c) {
+	match := matchesCoordinate
+	if !p.Config.GRASP05Enabled {
+		match = matchesLegacyCoordinate
+	}
+	if match(p.archiveLists().Blacklist, c) {
 		return rejected("blocked: repository is blacklisted")
 	}
-	if len(p.Config.GRASPRepoWhitelist) > 0 && !matchesCoordinate(p.Config.GRASPRepoWhitelist, c) {
+	if len(p.Config.GRASPRepoWhitelist) > 0 && !match(p.Config.GRASPRepoWhitelist, c) {
 		return rejected("blocked: repository is not whitelisted")
 	}
 	if p.Allowed != nil && !p.Allowed(c) {
@@ -111,15 +133,20 @@ func (p Rules) Evaluate(ctx context.Context, in Input) (d Decision, err error) {
 		if id := strings.TrimSpace(ev.Tags.GetD()); id != "" {
 			d.Coordinate = coordinate(ev.PubKey, id)
 		}
+		d.Disposition = "listed"
 		if parity {
 			if err := p.restrict(d.Coordinate); err != nil {
 				return d, err
 			}
-			if p.Listed == nil || !p.Listed(ev) {
-				return d, rejected("blocked: announcement does not list this service")
+			d.Disposition, err = p.announcementDisposition(ctx, ev, d.Coordinate)
+			if err != nil {
+				return d, err
+			}
+			if d.Disposition == "archive" {
+				d.ArchiveSources = p.archiveProofSources(ev, d.Coordinate)
+				d.SuspendsListing = len(d.ArchiveSources) > 0 && p.currentListed(ctx, ev)
 			}
 		}
-		d.Disposition = "listed"
 		if p.Config.GRASP02Enabled && parity && key(d.Coordinate) != "" {
 			m, err := p.mapping(ctx, d.Coordinate)
 			if err != nil && !errors.Is(err, sql.ErrNoRows) {

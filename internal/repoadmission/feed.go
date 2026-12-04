@@ -18,6 +18,7 @@ import (
 type FeedItem struct {
 	Sequence            int64
 	EventID             string
+	Disposition         string
 	TransitionID        string
 	Event               nostr.Event
 	Coordinate          nostrauthz.RepositoryCoordinate
@@ -47,6 +48,15 @@ func (s *Service) BootstrapConsumer(ctx context.Context, name string, f nostr.Fi
 	if err != nil {
 		return err
 	}
+	if err := s.WalkVisibleCoordinates(ctx, f, visit); err != nil {
+		return err
+	}
+	return s.ledger.AckAdmissionFeed(ctx, name, seq)
+}
+
+// WalkVisibleCoordinates rechecks the current visibility of each indexed event
+// without advancing a consumer's durable offset.
+func (s *Service) WalkVisibleCoordinates(ctx context.Context, f nostr.Filter, visit func(nostr.Event, string)) error {
 	var lookupErr error
 	if err := s.WalkVisible(ctx, f, func(ev nostr.Event) bool {
 		var coord string
@@ -59,10 +69,7 @@ func (s *Service) BootstrapConsumer(ctx context.Context, name string, f nostr.Fi
 	}); err != nil {
 		return err
 	}
-	if lookupErr != nil {
-		return lookupErr
-	}
-	return s.ledger.AckAdmissionFeed(ctx, name, seq)
+	return lookupErr
 }
 
 // SyncPrerequisiteChanges returns a notification closed when admission or
@@ -183,7 +190,7 @@ func (s *Service) consume(ctx context.Context, name string, handle func(context.
 	if err != nil {
 		return err
 	}
-	item := FeedItem{Sequence: row.Seq, EventID: row.EventID, TransitionID: row.TransitionID, PlacementGeneration: row.Generation, SourceRelay: row.Source, Visible: row.Visible}
+	item := FeedItem{Sequence: row.Seq, EventID: row.EventID, TransitionID: row.TransitionID, Disposition: row.Disposition, PlacementGeneration: row.Generation, SourceRelay: row.Source, Visible: row.Visible}
 	if row.Coordinate != "" {
 		item.Coordinate, err = nostrauthz.ParseRepositoryCoordinate(row.Coordinate)
 		if err != nil {

@@ -162,6 +162,7 @@ type Session struct {
 	client       *Client
 	mu           sync.Mutex
 	routes       map[string]chan Frame
+	closedReason map[string]string // terminal CLOSED for active REQ routes
 	queuedBytes  int
 	seq          uint64
 	challenges   chan string
@@ -344,6 +345,14 @@ func (s *Session) route(raw []byte) error {
 		}
 	}
 	ch := s.routes[key]
+	if ch != nil && typ == "CLOSED" && !strings.HasPrefix(f.Reason, "auth-required:") {
+		// Keep the terminal control result even if a subsequent socket
+		// failure invalidates buffered events for this subscription.
+		if s.closedReason == nil {
+			s.closedReason = make(map[string]string)
+		}
+		s.closedReason[key] = f.Reason
+	}
 	if ch == nil && typ == "CLOSED" {
 		id := strings.TrimPrefix(key, "req:")
 		ch = s.routes["neg:"+id]
@@ -462,6 +471,7 @@ func (s *Session) register(namespace, id string, depth int) (string, chan Frame,
 		s.mu.Lock()
 		defer s.mu.Unlock()
 		delete(s.routes, key)
+		delete(s.closedReason, key)
 		for {
 			select {
 			case f := <-ch:
@@ -586,7 +596,22 @@ func (r *Subscription) Next(ctx context.Context) (Frame, error) {
 // NextOrWake waits for a frame or an admission-change notification without a
 // polling timer or a separate reader goroutine.
 func (r *Subscription) NextOrWake(ctx context.Context, wake <-chan struct{}) (Frame, bool, error) {
+	// A failed session invalidates its queued subscription work. Go select
+	// does not prioritize cancellation when the frame (or wake) is also ready.
+	// Recheck after dequeue as well: cancellation may have raced that receive.
+	if err := r.sessionFailure(); err != nil {
+		return Frame{}, false, err
+	}
+	if err := ctx.Err(); err != nil {
+		return Frame{}, false, err
+	}
 	f, woke, err := r.s.nextOrWake(ctx, r.frames, wake)
+	if cause := r.sessionFailure(); cause != nil {
+		return Frame{}, false, cause
+	}
+	if cause := ctx.Err(); cause != nil {
+		return Frame{}, false, cause
+	}
 	if err != nil || woke {
 		return f, woke, err
 	}
@@ -603,6 +628,20 @@ func (r *Subscription) NextOrWake(ctx context.Context, wake <-chan struct{}) (Fr
 		r.retried = false
 	}
 	return f, false, nil
+}
+
+func (r *Subscription) sessionFailure() error {
+	cause := r.s.Err()
+	if cause == nil || errors.Is(cause, context.Canceled) {
+		return cause
+	}
+	r.s.mu.Lock()
+	reason, refused := r.s.closedReason["req:"+r.id]
+	r.s.mu.Unlock()
+	if refused {
+		return &Refusal{Reason: reason}
+	}
+	return cause
 }
 
 func (f Frame) WireSize() int { return f.bytes }

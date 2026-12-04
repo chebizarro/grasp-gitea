@@ -30,6 +30,7 @@ type ParityConfig struct {
 	GRASPLifecycleEnabled, GRASPDeletionDisrespector                                    bool
 	GRASPRepoBlacklist, GRASPRepoWhitelist, GRASPArchiveWhitelist, GRASPArchiveServices []string
 	GRASPArchiveAll, GRASPArchiveReadOnly                                               bool
+	GRASPArchiveMaxRepos, GRASPArchiveMaxBytes                                          int64
 	GRASP03BootstrapRelays                                                              []string
 	GRASSPRSRoot                                                                        string
 	GRASSPRSMaxPushBytes, GRASSPRSMaxRefs, GRASSPRSMaxDiskBytes                         int64
@@ -77,6 +78,8 @@ func (c *Config) loadParity() error {
 		dst           *int64
 		fallback, max int64
 	}{
+		{"GRASP_ARCHIVE_MAX_REPOS", &p.GRASPArchiveMaxRepos, 128, 1 << 20},
+		{"GRASP_ARCHIVE_MAX_BYTES", &p.GRASPArchiveMaxBytes, 16 << 30, 1 << 50},
 		{"GRASP_PRS_MAX_PUSH_BYTES", &p.GRASSPRSMaxPushBytes, 128 << 20, 1 << 40},
 		{"GRASP_PRS_MAX_REFS", &p.GRASSPRSMaxRefs, 64, 65536},
 		{"GRASP_PRS_MAX_DISK_BYTES", &p.GRASSPRSMaxDiskBytes, 10 << 30, 1 << 50},
@@ -309,7 +312,7 @@ func parityMatch(raw string) (string, bool) {
 }
 
 func parityHostname(raw string) (string, bool) {
-	host := strings.TrimSuffix(strings.ToLower(raw), ".")
+	host := ArchiveServiceHostname(raw)
 	if len(host) > 253 || net.ParseIP(host) != nil {
 		return "", false
 	}

@@ -10,6 +10,7 @@ import (
 
 // AdmissionRecord owns durable intent and its immutable signed payload.
 type AdmissionRecord struct {
+	SuspendsListing                                                          bool // A held service-only archive withdrawal parks a listed incumbent.
 	ID, Coordinate, Phase, Disposition, Origin, Source, Parents, Replacement string
 	Kind                                                                     int
 	Created, Received, Generation                                            int64
@@ -89,12 +90,17 @@ func (s *SQLiteStore) AdmissionIntents(ctx context.Context) ([]AdmissionRecord, 
 
 // WriteAdmission atomically records a hold or an intent and the associated
 // visibility suppression. The caller owns the LMDB writer until finalization.
-func (s *SQLiteStore) WriteAdmission(ctx context.Context, a AdmissionRecord, hold *PurgatoryEvent, suppress []string, hydrateAt ...time.Time) error {
+func (s *SQLiteStore) WriteAdmission(ctx context.Context, a AdmissionRecord, hold *PurgatoryEvent, suppress []string, hydrateAt ...time.Time) (err error) {
+	defer func() { err = retryableAdmissionStorage(err) }()
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
+	delist := a.Disposition == "delisted"
+	if delist {
+		a.Disposition = ""
+	}
 	result, err := tx.ExecContext(ctx, `INSERT INTO repo_admission (`+admissionFields+`) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)
  ON CONFLICT(event_id) DO UPDATE SET coordinate=excluded.coordinate,phase=excluded.phase,disposition=excluded.disposition,
  generation=excluded.generation,parent_ids=excluded.parent_ids,replacement_key=excluded.replacement_key WHERE repo_admission.phase='held'`,
@@ -105,7 +111,21 @@ func (s *SQLiteStore) WriteAdmission(ctx context.Context, a AdmissionRecord, hol
 	if n, err := result.RowsAffected(); err != nil || n != 1 {
 		return fmt.Errorf("admission transition refused for %s: rows=%d error=%v", a.ID, n, err)
 	}
+	if delist {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO repo_holding(event_id,coordinate,reason,parked_at,expires_at) VALUES(?,?,'archive-delist',?,9223372036854775807)`, a.ID, a.Coordinate, time.Now().UnixMilli()); err != nil {
+			return err
+		}
+	}
 	if hold != nil {
+		if a.SuspendsListing {
+			if _, err := tx.ExecContext(ctx, `INSERT INTO repo_holding(event_id,coordinate,reason,parked_at,expires_at) VALUES(?,?,'archive-delist-proof',?,9223372036854775807) ON CONFLICT(event_id) DO NOTHING`, a.ID, a.Coordinate, time.Now().UnixMilli()); err != nil {
+				return err
+			}
+			if _, err := tx.ExecContext(ctx, `INSERT INTO repo_lifecycle(coordinate,visibility,disposition,active_announcement_id) VALUES(?,'pending','archive',?)
+ ON CONFLICT(coordinate) DO UPDATE SET visibility='pending',disposition='archive',active_announcement_id=excluded.active_announcement_id WHERE repo_lifecycle.visibility='active' AND repo_lifecycle.disposition='listed'`, a.Coordinate, a.ID); err != nil {
+				return err
+			}
+		}
 		shas, err := marshalStringSlice(hold.RequiredSHAs)
 		if err != nil {
 			return err
@@ -171,7 +191,8 @@ func (s *SQLiteStore) AdmissionPredecessors(ctx context.Context, id string) ([]s
 	return ids, rows.Err()
 }
 
-func (s *SQLiteStore) AbortAdmission(ctx context.Context, id string, present []string) error {
+func (s *SQLiteStore) AbortAdmission(ctx context.Context, id string, present []string) (err error) {
+	defer func() { err = retryableAdmissionStorage(err) }()
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
@@ -207,19 +228,29 @@ func (s *SQLiteStore) AbortAdmission(ctx context.Context, id string, present []s
 	return tx.Commit()
 }
 
-func (s *SQLiteStore) FinishAdmission(ctx context.Context, a AdmissionRecord, backfill bool) error {
+func (s *SQLiteStore) FinishAdmission(ctx context.Context, a AdmissionRecord, backfill bool) (err error) {
+	defer func() { err = retryableAdmissionStorage(err) }()
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
 	{
+		visible := a.Disposition != "delisted"
 		// Backfill has a real snapshot sequence but is never replayed as live work.
 		prefix := "accept:"
 		if backfill {
 			prefix = "backfill:"
+		} else if a.Kind == 30617 && a.Disposition != "delisted" {
+			var reopening bool
+			if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM repo_lifecycle l JOIN repo_holding h ON h.event_id=l.active_announcement_id WHERE l.coordinate=? AND l.visibility IN ('parked','pending') AND h.reason IN ('archive-delist','archive-delist-proof'))`, a.Coordinate).Scan(&reopening); err != nil {
+				return err
+			}
+			if reopening {
+				prefix = "relist:"
+			}
 		}
-		r, err := tx.ExecContext(ctx, `INSERT INTO repo_feed (transition_id,coordinate,event_id,visible,recorded_at) VALUES (?,?,?,TRUE,?)`, prefix+a.ID, a.Coordinate, a.ID, time.Now().UnixMilli())
+		r, err := tx.ExecContext(ctx, `INSERT INTO repo_feed (transition_id,coordinate,event_id,visible,recorded_at) VALUES (?,?,?,?,?)`, prefix+a.ID, a.Coordinate, a.ID, visible, time.Now().UnixMilli())
 		if err != nil {
 			return err
 		}
@@ -227,16 +258,26 @@ func (s *SQLiteStore) FinishAdmission(ctx context.Context, a AdmissionRecord, ba
 		if err != nil {
 			return err
 		}
-		if _, err = tx.ExecContext(ctx, `INSERT INTO repo_event_index (coordinate,event_id,replacement_key,created_at,accepted_seq,visible,source_relay,parent_ids) VALUES (?,?,?,?,?,TRUE,?,?)`, a.Coordinate, a.ID, a.Replacement, a.Created, seq, a.Source, a.Parents); err != nil {
+		if _, err = tx.ExecContext(ctx, `INSERT INTO repo_event_index (coordinate,event_id,replacement_key,created_at,accepted_seq,visible,source_relay,parent_ids) VALUES (?,?,?,?,?,?,?,?)`, a.Coordinate, a.ID, a.Replacement, a.Created, seq, visible, a.Source, a.Parents); err != nil {
 			return err
 		}
 		if _, err = tx.ExecContext(ctx, `UPDATE repo_admission SET phase='active',accepted_seq=? WHERE event_id=? AND phase='intent'`, seq, a.ID); err != nil {
 			return err
 		}
 	}
-	if a.Kind == 30617 {
-		if _, err = tx.ExecContext(ctx, `UPDATE repo_lifecycle SET visibility='active', active_announcement_id=? WHERE coordinate=? AND visibility='pending'`, a.ID, a.Coordinate); err != nil {
+	if a.Kind == 30617 && a.Coordinate != "" {
+		if _, err = tx.ExecContext(ctx, `INSERT INTO repo_lifecycle(coordinate,visibility,active_announcement_id,disposition)
+	SELECT ?, CASE WHEN ?='delisted' THEN 'parked' ELSE 'active' END, ?, CASE WHEN ?='delisted' THEN '' ELSE ? END WHERE ? IN ('archive','maintainer','delisted') OR EXISTS (SELECT 1 FROM repo_lifecycle WHERE coordinate=?)
+	ON CONFLICT(coordinate) DO UPDATE SET visibility=excluded.visibility, active_announcement_id=excluded.active_announcement_id, disposition=excluded.disposition
+	WHERE repo_lifecycle.visibility IN ('pending','active') OR (repo_lifecycle.visibility='parked' AND excluded.disposition='listed' AND EXISTS(SELECT 1 FROM repo_holding WHERE event_id=repo_lifecycle.active_announcement_id AND reason='archive-delist'))`, a.Coordinate, a.Disposition, a.ID, a.Disposition, a.Disposition, a.Disposition, a.Coordinate); err != nil {
 			return err
+		}
+		if a.Disposition != "delisted" {
+			if _, err := tx.ExecContext(ctx, `DELETE FROM repo_holding WHERE coordinate=? AND reason IN ('archive-delist','archive-delist-proof')
+	AND EXISTS(SELECT 1 FROM repo_lifecycle WHERE coordinate=? AND visibility='active' AND active_announcement_id=?)
+	AND NOT EXISTS(SELECT 1 FROM repo_admission WHERE event_id=repo_holding.event_id AND phase='intent')`, a.Coordinate, a.Coordinate, a.ID); err != nil {
+				return err
+			}
 		}
 	}
 	if _, err = tx.ExecContext(ctx, `DELETE FROM purgatory_events WHERE event_id=?`, a.ID); err != nil {
@@ -245,7 +286,8 @@ func (s *SQLiteStore) FinishAdmission(ctx context.Context, a AdmissionRecord, ba
 	return tx.Commit()
 }
 
-func (s *SQLiteStore) ExpireAdmissionHold(ctx context.Context, id string) error {
+func (s *SQLiteStore) ExpireAdmissionHold(ctx context.Context, id string) (err error) {
+	defer func() { err = retryableAdmissionStorage(err) }()
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
@@ -264,32 +306,24 @@ func (s *SQLiteStore) AdmissionVisibility(ctx context.Context, id string) (strin
 	var coord string
 	var visible bool
 	err := s.db.QueryRowContext(ctx, `SELECT a.coordinate,a.phase='active' AND COALESCE(i.visible,FALSE) AND COALESCE(l.visibility='active',TRUE)
+ AND NOT (? AND EXISTS(SELECT 1 FROM repo_admission pending WHERE pending.coordinate=a.coordinate AND pending.coordinate<>'' AND pending.kind=30617 AND pending.phase='intent'))
  FROM repo_admission a LEFT JOIN repo_event_index i ON i.event_id=a.event_id AND i.coordinate=a.coordinate
- LEFT JOIN repo_lifecycle l ON l.coordinate=a.coordinate WHERE a.event_id=?`, id).Scan(&coord, &visible)
+ LEFT JOIN repo_lifecycle l ON l.coordinate=a.coordinate WHERE a.event_id=?`, s.ArchiveAccessEnabled(), id).Scan(&coord, &visible)
 	if errors.Is(err, sql.ErrNoRows) {
 		return "", false, nil
 	}
-	return coord, visible, err
+	return coord, visible && !s.RepositoryBlacklisted(coord), err
 }
 
 func (s *SQLiteStore) RepositoryVisibility(ctx context.Context, coord string) (int64, bool, error) {
-	var gen int64
-	var visible bool
-	err := s.db.QueryRowContext(ctx, `SELECT generation,visibility='active' FROM repo_lifecycle WHERE coordinate=?`, coord).Scan(&gen, &visible)
-	if errors.Is(err, sql.ErrNoRows) {
-		return 0, true, nil
-	}
+	gen, visible, _, err := s.RepositoryAccess(ctx, coord)
 	return gen, visible, err
 }
 
 // PhysicalRepositoryVisible applies the coordinate lifecycle gate to a Gitea
 // route. Unmanaged repositories have no lifecycle row and retain proxy access.
 func (s *SQLiteStore) PhysicalRepositoryVisible(ctx context.Context, owner, repo string, giteaID int64) (bool, error) {
-	var visible bool
-	err := s.db.QueryRowContext(ctx, `SELECT NOT EXISTS(SELECT 1 FROM mappings m
-	JOIN repo_lifecycle l ON l.coordinate='30617:'||m.pubkey||':'||m.repo_id
-	WHERE l.visibility<>'active' AND ((? > 0 AND m.gitea_repo_id=?) OR
-	(m.owner=? COLLATE NOCASE AND COALESCE(NULLIF(m.repo_name,''),m.repo_id)=? COLLATE NOCASE)))`, giteaID, giteaID, owner, repo).Scan(&visible)
+	visible, _, err := s.PhysicalRepositoryAccess(ctx, owner, repo, giteaID)
 	return visible, err
 }
 
@@ -325,16 +359,22 @@ func (s *SQLiteStore) walkAdmissionIndex(ctx context.Context, scope string, args
 }
 
 type AdmissionFeedItem struct {
-	Seq, Generation                           int64
-	Coordinate, EventID, Source, TransitionID string
-	Visible                                   bool
-	Raw                                       []byte
+	Seq, Generation                                        int64
+	Coordinate, EventID, Source, TransitionID, Disposition string
+	Visible                                                bool
+	Raw                                                    []byte
 }
 
 func (s *SQLiteStore) NextAdmissionFeed(ctx context.Context, consumer string) (item AdmissionFeedItem, err error) {
-	err = s.db.QueryRowContext(ctx, `SELECT f.accepted_seq,f.coordinate,f.event_id,f.visible,a.raw_event,a.generation,a.source_relay,f.transition_id FROM repo_feed f
+	// Old journal rows predate stamping the admission disposition on triggers.
+	// Resolve those at their original acceptance sequence, not today's scope.
+	err = s.db.QueryRowContext(ctx, `SELECT f.accepted_seq,f.coordinate,f.event_id,f.visible,a.raw_event,a.generation,a.source_relay,f.transition_id,
+	CASE WHEN a.kind<>30617 AND a.coordinate<>'' AND a.disposition='' AND (
+	SELECT prior.disposition FROM repo_admission prior WHERE prior.coordinate=a.coordinate AND prior.kind=30617 AND prior.accepted_seq<a.accepted_seq
+	ORDER BY prior.accepted_seq DESC LIMIT 1
+	)='archive' THEN 'archive' ELSE a.disposition END FROM repo_feed f
  JOIN repo_admission a ON a.event_id=f.event_id WHERE f.accepted_seq>COALESCE((SELECT accepted_seq FROM repo_feed_offsets WHERE consumer=?),0) AND f.transition_id NOT LIKE 'backfill:%' ORDER BY f.accepted_seq LIMIT 1`, consumer).
-		Scan(&item.Seq, &item.Coordinate, &item.EventID, &item.Visible, &item.Raw, &item.Generation, &item.Source, &item.TransitionID)
+		Scan(&item.Seq, &item.Coordinate, &item.EventID, &item.Visible, &item.Raw, &item.Generation, &item.Source, &item.TransitionID, &item.Disposition)
 	return
 }
 func (s *SQLiteStore) AckAdmissionFeed(ctx context.Context, consumer string, seq int64) error {

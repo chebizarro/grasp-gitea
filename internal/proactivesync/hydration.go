@@ -29,7 +29,14 @@ func newGitTimer(delay time.Duration) (<-chan time.Time, func()) {
 
 // Hydrator owns Git acquisition only. It has no relay client, and writes
 // served refs only by replaying the admission-checked Git feed application.
+type archiveAccounting interface {
+	ChargeArchive(context.Context, string, string, string, bool) error
+	ReleaseListedArchive(context.Context, string) error
+	ReclaimArchiveReservations(context.Context) error
+}
+
 type Hydrator struct {
+	archive      archiveAccounting
 	sync         *Service
 	admission    *repoadmission.Service
 	ledger       *store.SQLiteStore
@@ -55,6 +62,8 @@ func NewHydrator(sync *Service, admission *repoadmission.Service, ledger *store.
 func (h *Hydrator) SetAnnouncementProvisioner(fn func(context.Context, *nostr.Event, string) error) {
 	h.provision = fn
 }
+
+func (h *Hydrator) SetArchiveAccounting(account archiveAccounting) { h.archive = account }
 
 func (h *Hydrator) SetReady(fn func(bool)) { h.ready = fn }
 
@@ -91,6 +100,11 @@ func (h *Hydrator) ObserveLocalPush(ctx context.Context, m store.Mapping, oid st
 func (h *Hydrator) Accept(ctx context.Context, item repoadmission.FeedItem) error {
 	if !item.Visible || item.Coordinate.OwnerPubkey == "" {
 		return nil
+	}
+	if h.archive != nil && item.Event.Kind == nostr.KindRepositoryAnnouncement {
+		if err := h.archive.ReleaseListedArchive(ctx, item.Coordinate.String()); err != nil {
+			return err
+		}
 	}
 	switch item.Event.Kind {
 	case nostr.KindRepositoryState, nostr.KindGitPullRequest, nostr.KindGitPullRequestUpdate:
@@ -141,6 +155,11 @@ func (h *Hydrator) Run(ctx context.Context) error {
 			}
 			if err := h.ledger.ReapHydrationExpirations(ctx, now); err != nil {
 				return err
+			}
+			if h.archive != nil {
+				if err := h.archive.ReclaimArchiveReservations(ctx); err != nil && ctx.Err() == nil {
+					h.sync.logger.Warn("archive capacity reclaim failed", "error", err)
+				}
 			}
 			nextSweep = now.Add(h.interval)
 		}
@@ -436,6 +455,11 @@ func (h *Hydrator) process(ctx context.Context, job store.HydrationWork) (time.T
 				}
 				if !os.SameFile(database, current) {
 					return errors.New("hydration object database changed")
+				}
+				if h.archive != nil {
+					if err := h.archive.ChargeArchive(ctx, job.Coordinate, path, objects, false); err != nil {
+						return err
+					}
 				}
 				return installJobObjects(ctx, objects, dir)
 			}); err != nil {
