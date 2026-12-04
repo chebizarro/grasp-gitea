@@ -66,6 +66,53 @@ All GRASP-06 mirror checks passed once standard hosted pushes released their hol
 
 **Nostr Protocol Smells review (W14 diff):** No new relay poll, timer-based subscription completion, ignored relay frame, broadened filter, or alteration to curation/reference rules. Receive completion is triggered by local Git completion and goes through the existing durable admission, visibility and placement checks. The held-PR hook is a coordinate-scoped, authenticated local rejection proof, not a public subscription or accepted-feed publication. Review identified races between event admission and Git's ref update, and between durable promotion and Git application; regression coverage checks a late mismatched ref under placement and an interrupted application retried from active admission. The pre-existing exact-ID live REQ limitation described above remains.
 
+## W14 follow-up: maintainer discovery and inert states
+
+This pass follows the owner decision to prefer the reference's maintainer-discovery rule over the literal GRASP-01 service-listing sentence. A same-identifier current announcement can invite the author (including a still-eligible listed hold); a currently accepted external author can replace its own discovery announcement. A hosted de-list is not a discovery path. Public discovery announcements are served as relay events without Git placement, hosted sync coverage, private membership, archive capacity release, or CI authority. Git may use a held intermediate announcement only for a reciprocal path from an already visible owner. It is not added to the relay view or CI authority pool. The conformance manifest records the distinction. Indexed discovery roles use the pinned reference's role-history parity and numeric-boundary checks, not a new wall-clock scheduler.
+
+The authenticated hosted Git hook now resolves a proposal by exact canonical repository coordinate, with the same current signed-state resolver and lifecycle check as admission. It cannot use an expired, stale, unauthorized, abbreviated, or cross-coordinate proposal. Legacy owner-only responses remain owner-only. Abbreviated hexadecimal object IDs pass shape validation only for inert holds; no object resolution, fetch, ref application or push proof consumes them. They expire on the existing hold deadline. Parity accepts both reference HEAD spellings only when the named branch appears in the signed state. Discovery-only and parked repositories do not make the hosted Git and relay coverage probes report a false outage.
+
+### Qualification
+
+Rebased onto `origin/main` at `aa30a7b`, which included the W9 merge. There were no conflicts and no changes to the keeper. Final bridge code: `8438943`. Reference checkout: unchanged `9807a7a`.
+
+```sh
+ref=/Users/bizarro/Documents/Dev/ngit-grasp
+for p in 24470 24450; do
+  RUST_LOG=nostr_sdk::relay::inner=debug timeout 280 scripts/grasp-audit-local.sh "$ref" 02,06,lifecycle "$p" >"w14-r2-$p.json" 2>"w14-r2-$p.log"
+done
+RUST_LOG=nostr_sdk::relay::inner=debug GIT_TRACE_PACKET="$PWD/w14-r2-packets.log" timeout 280 scripts/grasp-audit-local.sh "$ref" 02,06,lifecycle 24490 >w14-r2-24490.json 2>w14-r2-24490.log
+timeout 280 scripts/grasp-audit-local.sh "$ref" off 24480 >w14-r2-24480.json 2>w14-r2-24480.log
+```
+
+The `24490` diagnostic attempt used the unmodified audit; it clears inherited `GIT_*` variables for fixture subprocesses, so the packet trace setting produced no trace and did not change the Git invocation.
+
+| Run | Exit | GRASP-01 pass/fail/skip | GRASP-06 pass/fail/skip | Total pass/fail/skip |
+|---|---:|---:|---:|---:|
+| Before follow-up (three identical target runs) | 1 | 54/8/0 | 11/0/1 | 65/8/1 |
+| Final target `24470`, `isolated-a0d0ece1` | 1 | 61/1/0 | 11/0/1 | 72/1/1 |
+| Final target `24490`, `isolated-72b1d3bc` | 1 | 61/1/0 | 11/0/1 | 72/1/1 |
+| Final target `24450`, `isolated-ce4ce8aa` | 1 | 61/1/0 | 11/0/1 | 72/1/1 |
+| Final off `24480`, `isolated-8d247ab1` | 1 | 14/48/0 | 1/0/11 | 15/48/11 |
+
+Interim evidence: `24410` reached 57/5/0 on GRASP-01, and `24420` reached 59/3/0; both had 1/0/11 on GRASP-06 with GRASP-06 absent at the audit's discovery gate. The planner was treating external discovery relay hints as mandatory hosted coverage; the follow-up removes those coordinates from the hosted coverage snapshot. `24430` (rebased, before the review fix) reached 71/2/1, with an additional clone transport failure (`fatal: expected 'packfile'`) before the second HEAD test's assertion. `24440` exited 2 at startup when its NIP-11 preflight saw only GRASP-01, so it did not run the audit and is not counted as a final result. The final off result matched prior parity-off qualification by check ID and outcome, not just totals.
+
+All three final target runs matched by `(spec, check ID, outcome)`. Both maintainer push cases, discovery replacement, coordinate deletion, the inert-state case, and both HEAD cases passed in each. The remaining failure is `close_subscription`; the one skip is the GRASP-06-disabled namespace check and is not applicable. No audit containers, labelled volumes or private audit temporary trees remained. The reference checkout was still clean.
+
+**Go gates on `8438943`:** `go vet ./...` = 0; `go vet -tags full ./...` = 0; `go test -count=1 ./...` = 0; `go test -tags full -count=1 ./...` = 0.
+
+**Nostr Protocol Smells review:** The follow-up adds no relay polling, timer-based subscription completion, relay-frame suppression or new dependency. Discovery and the proposal interface read the local admission journal, and the only new deadline is expiry for an inert hold in the existing worker. Review found a storage error was being mistaken for an absent invitation; that failure is now propagated and tested. Role history follows the pinned reference's current-role interpretation, with no future activation scheduler. CLOSE remains a dependency behavior, not an audit-specific bridge path.
+
+### Exact-ID live REQ and CLOSE
+
+No contained bridge-only hook was found in the pinned khatru. `OnRequest` gets the filter by value and the websocket/subscription ID via context, but cannot register the listener. `addListener` is private. `OnListenerRemoved` is called only for a registered listener; a bare `CLOSE` for an exact-ID-only subscription skips it. `OnDisconnect` is connection-wide, not a per-subscription close. Sending directly from admission would therefore retain closed subscriptions or require the bridge to intercept and order REQ/CLOSE itself. We did not add such a path or fork the dependency.
+
+| Option | Cost / boundary |
+|---|---|
+| Upstream listener fix and dependency update | Small upstream code change plus regression coverage for exact-ID subscription indexing, delivery and cleanup. It preserves a single owner of per-connection subscription state; bridge integration waits for a reviewable pin. |
+| Pinned patch via `replace` | Gives immediate control over deployment, but creates a maintained module fork and requires explicit approval, reproducible packaging and a plan to remove the replacement. Not applied. |
+| Bridge-side listener registry | Requires WebSocket ingress/CLOSE interception, ordered EOSE and visibility fences, replay/deduplication, per-connection quotas, and disconnect/replace cleanup. Higher cost and more contract surface than an upstream fix. Not applied. |
+
 ## Security review follow-up
 
 - Unsigned Git candidates now use the additive `grasp06_candidates` table, unique on `(submitter, identifier, event_id, commit)`. `grasp06_submissions` keeps its existing event-ID key for the immutable signed binding. Legacy staged rows are migrated without renaming Git directories. The new `grasp06_admissions` table persists verified contributor provenance, including legacy event-first holds, independently of Git ref lifetime.
