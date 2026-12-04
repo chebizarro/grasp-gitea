@@ -286,6 +286,20 @@ func validateParityBoot(cfg *config.Config) error {
 	return nil
 }
 
+func handleAcceptedGraspList(ctx context.Context, item repoadmission.FeedItem, handle relay.Handler) error {
+	if !item.Visible || item.Event.Kind != relay.KindUserGraspList {
+		return nil
+	}
+	return handle(ctx, &item.Event, item.SourceRelay)
+}
+
+func handleSubscriberGraspList(ctx context.Context, ev *nostr.Event, source string, acceptedFeed bool, handle relay.Handler) error {
+	if acceptedFeed {
+		return nil
+	}
+	return handle(ctx, ev, source)
+}
+
 func handleAcceptedHiveCI(ctx context.Context, runner *hiveci.Runner, item repoadmission.FeedItem) error {
 	if !item.Visible {
 		return nil
@@ -773,6 +787,11 @@ func main() {
 			admissionDone.Add(1)
 			go func() { defer admissionDone.Done(); admission.RunConsumer(ctx, name, logger, fn) }()
 		}
+		if cfg.GRASP02Enabled || cfg.GRASPCIEnabled {
+			consume("user-grasp-lists", func(ctx context.Context, item repoadmission.FeedItem) error {
+				return handleAcceptedGraspList(ctx, item, publisherSvc.HandleUserGraspListEvent)
+			})
+		}
 		consume("hive-ci", func(ctx context.Context, item repoadmission.FeedItem) error {
 			return handleAcceptedHiveCI(ctx, hiveRunner, item)
 		})
@@ -831,7 +850,7 @@ func main() {
 			}
 		}
 		if ev.Kind == relay.KindUserGraspList {
-			if err := publisherSvc.HandleUserGraspListEvent(ctx, ev, sourceRelay); err != nil {
+			if err := handleSubscriberGraspList(ctx, ev, sourceRelay, useAdmission && (cfg.GRASP02Enabled || cfg.GRASPCIEnabled), publisherSvc.HandleUserGraspListEvent); err != nil {
 				return errors.Join(ingestionErr, err)
 			}
 			return ingestionErr

@@ -3,6 +3,7 @@ package repoadmission
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -15,6 +16,7 @@ import (
 
 	"fiatjaf.com/nostr"
 	"fiatjaf.com/nostr/eventstore"
+	"fiatjaf.com/nostr/eventstore/codec/betterbinary"
 	"fiatjaf.com/nostr/nip70"
 	"github.com/sharegap/grasp-gitea/internal/nostrauthz"
 	"github.com/sharegap/grasp-gitea/internal/nostrverify"
@@ -69,6 +71,7 @@ type Service struct {
 	// LMDB has one designated writer. Wire replacements may span more than
 	// one admitted repository coordinate, so the journal also serializes them.
 	writer     sync.Mutex
+	wireLocks  [256]sync.Mutex
 	blocked    bool
 	feedMu     sync.Mutex
 	changed    chan struct{}
@@ -131,15 +134,37 @@ func (s *Service) Evaluate(ctx context.Context, in Input) (Decision, error) {
 	if err := json.Unmarshal(raw, &ev); err != nil {
 		return Decision{}, err
 	}
+	if err := checkStorageEncoding(ev); err != nil {
+		return Decision{}, err
+	}
 	in.Event = ev
 	return s.evaluate(ctx, in)
 }
+func checkStorageEncoding(ev nostr.Event) error {
+	buf := make([]byte, betterbinary.Measure(ev))
+	if err := betterbinary.Marshal(ev, buf); err != nil {
+		return rejected("invalid: event cannot be stored: " + err.Error())
+	}
+	// The codec's aggregate tag offsets are 16-bit, even when individual
+	// fields fit. Verify that the actual encoding preserves the signed ID.
+	var decoded nostr.Event
+	if err := betterbinary.Unmarshal(buf, &decoded); err != nil || decoded.ID != ev.ID || !decoded.CheckID() {
+		return rejected("invalid: event exceeds storage encoding limits")
+	}
+	return nil
+}
+
 func (s *Service) evaluate(ctx context.Context, in Input) (Decision, error) {
+	d, err := s.evaluatePolicy(ctx, in)
+	if err != nil {
+		return d, err
+	}
+	return s.checkGit(ctx, d)
+}
+
+func (s *Service) evaluatePolicy(ctx context.Context, in Input) (Decision, error) {
 	if err := nostrverify.ValidateEventIDAndSignature(&in.Event); err != nil {
 		return Decision{}, err
-	}
-	if in.Event.Kind == 5 || in.Event.Kind == 62 || in.Event.Kind.IsEphemeral() {
-		return Decision{}, rejected("blocked: event kind requires a dedicated policy")
 	}
 	if expired(in.Event, s.now()) {
 		return Decision{}, rejected("invalid: event has expired")
@@ -147,6 +172,9 @@ func (s *Service) evaluate(ctx context.Context, in Input) (Decision, error) {
 	d, err := s.policy(ctx, in)
 	if err != nil {
 		return Decision{}, err
+	}
+	if in.Event.Kind == 5 || in.Event.Kind == 62 || in.Event.Kind.IsEphemeral() {
+		return Decision{}, rejected("blocked: event kind requires a dedicated policy")
 	}
 	d.input = in
 	if coord := key(d.Coordinate); coord != "" {
@@ -159,6 +187,11 @@ func (s *Service) evaluate(ctx context.Context, in Input) (Decision, error) {
 		}
 		d.PlacementGeneration = gen
 	}
+	return d, nil
+}
+
+func (s *Service) checkGit(ctx context.Context, d Decision) (Decision, error) {
+	in := d.input
 	if d.RepoPath != "" {
 		d.Requirements = purgatory.RequiredSHAs(&in.Event)
 		branches := map[string]bool{}
@@ -215,10 +248,12 @@ func (s *Service) Submit(ctx context.Context, in Input) (bool, error) {
 	}
 	s.writer.Lock()
 	var recoveryErr error
+	var recovered []nostr.Event
 	if s.blocked {
-		recoveryErr = s.recoverPending(ctx)
+		recovered, recoveryErr = s.recoverPending(ctx)
 	}
 	s.writer.Unlock()
+	s.broadcastRecovered(recovered)
 	if recoveryErr != nil {
 		return false, recoveryErr
 	}
@@ -230,7 +265,17 @@ func (s *Service) Submit(ctx context.Context, in Input) (bool, error) {
 }
 
 func (s *Service) Commit(ctx context.Context, decision Decision) (accepted bool, err error) {
+	var recovered []nostr.Event
+	defer func() { s.broadcastRecovered(recovered) }()
 	commit := func() error {
+		checked, checkErr := s.evaluate(ctx, decision.input)
+		if checkErr != nil {
+			return checkErr
+		}
+		if fence := s.wireFence(decision.input.Event); fence != nil {
+			fence.Lock()
+			defer fence.Unlock()
+		}
 		s.writer.Lock()
 		defer s.writer.Unlock()
 		a, lookupErr := s.ledger.Admission(ctx, decision.input.Event.ID.Hex())
@@ -245,11 +290,13 @@ func (s *Service) Commit(ctx context.Context, decision Decision) (accepted bool,
 			return lookupErr
 		}
 		if s.blocked {
-			if err := s.recoverPending(ctx); err != nil {
-				return err
+			var recoveryErr error
+			recovered, recoveryErr = s.recoverPending(ctx)
+			if recoveryErr != nil {
+				return recoveryErr
 			}
 		}
-		d, err := s.evaluate(ctx, decision.input)
+		d, err := s.evaluatePolicy(ctx, decision.input)
 		if err != nil {
 			return err
 		}
@@ -259,6 +306,10 @@ func (s *Service) Commit(ctx context.Context, decision Decision) (accepted bool,
 		if lookupErr == nil && key(d.Coordinate) != a.Coordinate {
 			return errors.New("held repository authority changed")
 		}
+		if d.RepoPath != checked.RepoPath || d.PlacementGeneration != checked.PlacementGeneration || key(d.Coordinate) != key(checked.Coordinate) {
+			return errors.New("repository placement changed during Git checks")
+		}
+		d.Requirements, d.Held = checked.Requirements, checked.Held
 		accepted, err = s.commit(ctx, d)
 		return err
 	}
@@ -268,6 +319,19 @@ func (s *Service) Commit(ctx context.Context, decision Decision) (accepted bool,
 		err = commit()
 	}
 	return
+}
+
+// A NIP-01 wire replacement may span different canonical repositories.
+// Always acquire this after placement and before the global writer. Recovery
+// only finishes an existing intent: its suppression already happened under
+// this fence, before the SQLite intent committed.
+func (s *Service) wireFence(ev nostr.Event) *sync.Mutex {
+	key, _ := replacement(ev)
+	if key == "" {
+		return nil
+	}
+	hash := sha256.Sum256([]byte(key))
+	return &s.wireLocks[hash[0]]
 }
 
 func replacement(ev nostr.Event) (string, nostr.Filter) {
@@ -363,6 +427,30 @@ func (s *Service) recoverOne(ctx context.Context, a store.AdmissionRecord) (bool
 		return false, err
 	}
 	if !s.hasRaw(ev.ID) {
+		if permanent := checkStorageEncoding(ev); permanent != nil {
+			// Older builds could journal an unwritable payload. Restore only
+			// this intent's predecessors whose original bytes are still present.
+			ids, err := s.ledger.AdmissionPredecessors(ctx, a.ID)
+			if err != nil {
+				return false, err
+			}
+			var present []string
+			for _, rawID := range ids {
+				id, err := nostr.IDFromHex(rawID)
+				if err != nil {
+					return false, err
+				}
+				if s.hasRaw(id) {
+					present = append(present, rawID)
+				}
+			}
+			if err := s.ledger.AbortAdmission(ctx, a.ID, present); err != nil {
+				return false, err
+			}
+			s.blocked = false
+			s.signalFeed()
+			return false, permanent
+		}
 		if ev.Kind.IsRegular() {
 			err = s.backend.SaveEvent(ev)
 		} else {
@@ -422,20 +510,42 @@ func (s *Service) hasRaw(id nostr.ID) bool {
 func (s *Service) Recover(ctx context.Context) error {
 	s.writer.Lock()
 	defer s.writer.Unlock()
-	return s.recoverPending(ctx)
+	_, err := s.recoverPending(ctx)
+	return err
 }
 
-func (s *Service) recoverPending(ctx context.Context) error {
-	intents, err := s.ledger.AdmissionIntents(ctx)
-	if err != nil {
-		return err
-	}
-	for _, a := range intents {
-		if _, err := s.finishDurable(ctx, a); err != nil {
-			return err
+func (s *Service) broadcastRecovered(events []nostr.Event) {
+	if s.broadcast != nil {
+		for _, ev := range events {
+			s.broadcast(ev)
 		}
 	}
-	return nil
+}
+
+func (s *Service) recoverPending(ctx context.Context) ([]nostr.Event, error) {
+	intents, err := s.ledger.AdmissionIntents(ctx)
+	if err != nil {
+		return nil, err
+	}
+	var recovered []nostr.Event
+	for _, a := range intents {
+		accepted, err := s.finishDurable(ctx, a)
+		if errors.Is(err, ErrRejected) {
+			continue
+		}
+		if err != nil {
+			return recovered, err
+		}
+		if accepted {
+			var ev nostr.Event
+			if err := json.Unmarshal(a.Raw, &ev); err != nil {
+				return recovered, err
+			}
+			recovered = append(recovered, ev)
+		}
+	}
+	s.blocked = false
+	return recovered, nil
 }
 
 // ImportStored validates legacy LMDB bytes before indexing them. It never

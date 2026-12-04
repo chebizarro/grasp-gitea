@@ -258,7 +258,7 @@ func startEmbeddedRelay(ctx context.Context, cfg config.Config, policies *policy
 		return "", nil, nil, nil, fmt.Errorf("index retained relay events: %w", err)
 	}
 	localURL := fmt.Sprintf("ws://localhost:%d", cfg.EmbeddedRelayPort)
-	wireEmbeddedAdmission(ctx, r, admission, localURL)
+	drain := wireEmbeddedAdmission(ctx, r, admission, localURL)
 	admission.SetBroadcast(func(ev nostr.Event) { r.BroadcastEvent(ev) })
 	// Preserve the legacy NIP-11 document without exposing a deletion path.
 	if !cfg.GRASP02Enabled && !cfg.GRASPCIEnabled {
@@ -282,7 +282,7 @@ func startEmbeddedRelay(ctx context.Context, cfg config.Config, policies *policy
 		}
 	}()
 
-	relayRootHandler := graspNIP11Handler(r, cfg, policies)
+	relayRootHandler := drain.wrap(graspNIP11Handler(r, cfg, policies))
 	addr := fmt.Sprintf(":%d", cfg.EmbeddedRelayPort)
 	httpServer := &http.Server{Addr: addr, Handler: relayRootHandler}
 	go func() {
@@ -293,8 +293,12 @@ func startEmbeddedRelay(ctx context.Context, cfg config.Config, policies *policy
 	}()
 
 	shutdown := func(shutdownCtx context.Context) error {
-		httpErr := httpServer.Shutdown(shutdownCtx)
 		stop()
+		drain.stop()
+		httpErr := httpServer.Shutdown(shutdownCtx)
+		if err := drain.wait(shutdownCtx); err != nil {
+			return err
+		}
 		select {
 		case <-workerDone:
 		case <-shutdownCtx.Done():
@@ -310,7 +314,9 @@ func startEmbeddedRelay(ctx context.Context, cfg config.Config, policies *policy
 	return localURL, relayRootHandler, shutdown, admission, nil
 }
 
-func wireEmbeddedAdmission(lifetime context.Context, r *khatru.Relay, admission *repoadmission.Service, localURL string) {
+func wireEmbeddedAdmission(lifetime context.Context, r *khatru.Relay, admission *repoadmission.Service, localURL string) *embeddedRelayDrain {
+	drain := &embeddedRelayDrain{}
+	r.Info.AddSupportedNIP("40") // visibility enforces expiry without khatru deleting raw bytes
 	r.QueryStored = func(ctx context.Context, f nostr.Filter) iter.Seq[nostr.Event] {
 		if lifetime.Err() != nil {
 			return func(func(nostr.Event) bool) {}
@@ -319,23 +325,37 @@ func wireEmbeddedAdmission(lifetime context.Context, r *khatru.Relay, admission 
 		if khatru.IsNegentropySession(ctx) {
 			limit *= 20
 		}
-		return admission.Query(ctx, f, limit)
+		return func(yield func(nostr.Event) bool) {
+			if !drain.begin() {
+				return
+			}
+			defer drain.active.Done()
+			admission.Query(ctx, f, limit)(yield)
+		}
 	}
 	r.Count = func(ctx context.Context, f nostr.Filter) (uint32, error) {
 		if err := lifetime.Err(); err != nil {
 			return 0, err
 		}
+		if !drain.begin() {
+			return 0, context.Canceled
+		}
+		defer drain.active.Done()
 		return admission.Count(ctx, f)
 	}
 	// Ephemeral events never reach the durable write callback. Their policy
 	// and live-only routing belong to W10.
 	r.OnEvent = func(_ context.Context, ev nostr.Event) (bool, string) {
-		return ev.Kind.IsEphemeral(), "event kind requires a dedicated policy"
+		return ev.Kind.IsEphemeral(), "only GRASP repository and collaboration events are accepted"
 	}
 	write := func(ctx context.Context, ev nostr.Event) error {
 		if err := lifetime.Err(); err != nil {
 			return err
 		}
+		if !drain.begin() {
+			return context.Canceled
+		}
+		defer drain.active.Done()
 		pk, _ := khatru.GetAuthed(ctx)
 		ctx, cancel := context.WithCancel(ctx)
 		defer cancel()
@@ -355,9 +375,14 @@ func wireEmbeddedAdmission(lifetime context.Context, r *khatru.Relay, admission 
 		if lifetime.Err() != nil {
 			return true
 		}
+		if !drain.begin() {
+			return true
+		}
+		defer drain.active.Done()
 		_, visible, err := admission.Visible(ws.Context, ev)
 		return err != nil || !visible
 	}
+	return drain
 }
 
 func graspNIP11Handler(relayHandler *khatru.Relay, cfg config.Config, policies *policy.Store) http.Handler {

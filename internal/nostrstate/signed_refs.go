@@ -11,7 +11,17 @@ import (
 // ParseSignedRefs validates the complete branch/tag view before a caller may
 // reconcile it. Missing or malformed fields must not be mistaken for deletes.
 // NIP-34 peeled tag annotations do not name independent Git refs.
-func ParseSignedRefs(ev nostr.Event) (refs map[string]string, head string, err error) {
+func ParseSignedRefs(ev nostr.Event) (map[string]string, string, error) {
+	return parseSignedRefs(ev, false)
+}
+
+// ParseLegacySignedRefs preserves the legacy treatment of HEAD as a hint.
+// The branch/tag set must still be valid as a whole before mutation.
+func ParseLegacySignedRefs(ev nostr.Event) (map[string]string, string, error) {
+	return parseSignedRefs(ev, true)
+}
+
+func parseSignedRefs(ev nostr.Event, legacyHEAD bool) (refs map[string]string, head string, err error) {
 	refs = map[string]string{}
 	seen := map[string]bool{}
 	for _, tag := range ev.Tags {
@@ -22,6 +32,9 @@ func ParseSignedRefs(ev nostr.Event) (refs map[string]string, head string, err e
 		switch {
 		case ref == "HEAD":
 			if seen[ref] || len(tag) < 2 || !strings.HasPrefix(tag[1], "ref: refs/heads/") {
+				if legacyHEAD {
+					continue
+				}
 				return nil, "", fmt.Errorf("invalid signed HEAD")
 			}
 			seen[ref] = true
@@ -48,6 +61,9 @@ func ParseSignedRefs(ev nostr.Event) (refs map[string]string, head string, err e
 		}
 	}
 	if head != "" && refs[head] == "" {
+		if legacyHEAD {
+			return refs, "", nil
+		}
 		return nil, "", fmt.Errorf("signed HEAD must name a declared branch")
 	}
 	return refs, head, nil

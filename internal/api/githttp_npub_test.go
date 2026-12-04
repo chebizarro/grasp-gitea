@@ -2,12 +2,14 @@ package api
 
 import (
 	"context"
+	"database/sql"
 	"encoding/base64"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/sharegap/grasp-gitea/internal/config"
@@ -105,6 +107,48 @@ func TestGitHTTPNpubProxyResolvesTenantPlacedRepoByCanonicalNpubURL(t *testing.T
 	}
 	if seen.rawQuery != "service=git-upload-pack" {
 		t.Fatalf("expected query to be preserved, got %q", seen.rawQuery)
+	}
+}
+
+func TestParkedManagedRepositoryCannotReachProxyByPhysicalAlias(t *testing.T) {
+	ctx := t.Context()
+	var hits atomic.Int64
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { hits.Add(1); w.WriteHeader(http.StatusOK) }))
+	defer backend.Close()
+	dbPath := filepath.Join(t.TempDir(), "bridge.db")
+	st, err := store.Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	m := store.Mapping{Npub: "npub1owner", RepoID: "identifier", Pubkey: "owner-pubkey", Owner: "Tenant", RepoName: "Moved", GiteaRepoID: 101, CloneURL: backend.URL}
+	seedGitHTTPProxyMapping(t, ctx, st, m)
+	db, err := sql.Open("sqlite3", dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if _, err := db.ExecContext(ctx, `INSERT INTO repo_lifecycle (coordinate,visibility,disposition) VALUES ('30617:owner-pubkey:identifier','parked','listed')`); err != nil {
+		t.Fatal(err)
+	}
+	srv := newGitProxyTestServer(t, config.Config{GiteaURL: backend.URL, FullProxyEnabled: true}, st, publicRepo(101))
+	for _, p := range []string{"/npub1owner/identifier.git/info/refs?service=git-upload-pack", "/tenant/moved.git/info/refs?service=git-upload-pack", "/tenant/moved.git/info/lfs/objects/batch", "/tenant/moved.wiki.git/info/refs?service=git-upload-pack", "/tenant/moved/archive/main.zip", "/api/v1/repos/tenant/moved/contents", "/api/v1/repositories/101"} {
+		rec := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, p, nil))
+		if rec.Code != http.StatusNotFound {
+			t.Errorf("%s: got %d, want 404", p, rec.Code)
+		}
+	}
+	if hits.Load() != 0 {
+		t.Fatalf("%d parked repository requests reached Gitea", hits.Load())
+	}
+	if _, err := db.ExecContext(ctx, `UPDATE repo_lifecycle SET visibility='active'`); err != nil {
+		t.Fatal(err)
+	}
+	rec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/tenant/moved.git/info/refs?service=git-upload-pack", nil))
+	if rec.Code != http.StatusOK || hits.Load() != 1 {
+		t.Fatalf("active alias should pass: %d, hits=%d", rec.Code, hits.Load())
 	}
 }
 

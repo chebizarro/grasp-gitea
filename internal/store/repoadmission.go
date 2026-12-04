@@ -137,6 +137,60 @@ func (s *SQLiteStore) WriteAdmission(ctx context.Context, a AdmissionRecord, hol
 	return tx.Commit()
 }
 
+// AdmissionPredecessors returns only rows suppressed by this exact intent.
+func (s *SQLiteStore) AdmissionPredecessors(ctx context.Context, id string) ([]string, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT event_id FROM repo_feed WHERE transition_id LIKE ?`, "replace:"+id+":%")
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var ids []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		ids = append(ids, id)
+	}
+	return ids, rows.Err()
+}
+
+func (s *SQLiteStore) AbortAdmission(ctx context.Context, id string, present []string) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	result, err := tx.ExecContext(ctx, `UPDATE repo_admission SET phase='rejected' WHERE event_id=? AND phase='intent'`, id)
+	if err != nil {
+		return err
+	}
+	if n, err := result.RowsAffected(); err != nil || n != 1 {
+		return fmt.Errorf("cannot abort admission %s: rows=%d error=%v", id, n, err)
+	}
+	for _, predecessor := range present {
+		result, err := tx.ExecContext(ctx, `UPDATE repo_admission SET phase='active' WHERE event_id=? AND phase='suppressed'`, predecessor)
+		if err != nil {
+			return err
+		}
+		if n, err := result.RowsAffected(); err != nil {
+			return err
+		} else if n == 0 {
+			continue
+		}
+		if _, err := tx.ExecContext(ctx, `UPDATE repo_event_index SET visible=TRUE WHERE event_id=?`, predecessor); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT INTO repo_feed (transition_id,coordinate,event_id,visible,recorded_at) SELECT ?,coordinate,event_id,TRUE,? FROM repo_admission WHERE event_id=?`, "restore:"+id+":"+predecessor, time.Now().UnixMilli(), predecessor); err != nil {
+			return err
+		}
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM purgatory_events WHERE event_id=?`, id); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
 func (s *SQLiteStore) FinishAdmission(ctx context.Context, a AdmissionRecord, backfill bool) error {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -207,6 +261,17 @@ func (s *SQLiteStore) RepositoryVisibility(ctx context.Context, coord string) (i
 	return gen, visible, err
 }
 
+// PhysicalRepositoryVisible applies the coordinate lifecycle gate to a Gitea
+// route. Unmanaged repositories have no lifecycle row and retain proxy access.
+func (s *SQLiteStore) PhysicalRepositoryVisible(ctx context.Context, owner, repo string, giteaID int64) (bool, error) {
+	var visible bool
+	err := s.db.QueryRowContext(ctx, `SELECT NOT EXISTS(SELECT 1 FROM mappings m
+	JOIN repo_lifecycle l ON l.coordinate='30617:'||m.pubkey||':'||m.repo_id
+	WHERE l.visibility<>'active' AND ((? > 0 AND m.gitea_repo_id=?) OR
+	(m.owner=? COLLATE NOCASE AND COALESCE(NULLIF(m.repo_name,''),m.repo_id)=? COLLATE NOCASE)))`, giteaID, giteaID, owner, repo).Scan(&visible)
+	return visible, err
+}
+
 // WalkAdmissionIndex streams finalized candidates in relay history order.
 func (s *SQLiteStore) WalkAdmissionIndex(ctx context.Context, visit func([]byte) bool) error {
 	return s.walkAdmissionIndex(ctx, "", nil, visit)
@@ -239,16 +304,16 @@ func (s *SQLiteStore) walkAdmissionIndex(ctx context.Context, scope string, args
 }
 
 type AdmissionFeedItem struct {
-	Seq, Generation             int64
-	Coordinate, EventID, Source string
-	Visible                     bool
-	Raw                         []byte
+	Seq, Generation                           int64
+	Coordinate, EventID, Source, TransitionID string
+	Visible                                   bool
+	Raw                                       []byte
 }
 
 func (s *SQLiteStore) NextAdmissionFeed(ctx context.Context, consumer string) (item AdmissionFeedItem, err error) {
-	err = s.db.QueryRowContext(ctx, `SELECT f.accepted_seq,f.coordinate,f.event_id,f.visible,a.raw_event,a.generation,a.source_relay FROM repo_feed f
+	err = s.db.QueryRowContext(ctx, `SELECT f.accepted_seq,f.coordinate,f.event_id,f.visible,a.raw_event,a.generation,a.source_relay,f.transition_id FROM repo_feed f
  JOIN repo_admission a ON a.event_id=f.event_id WHERE f.accepted_seq>COALESCE((SELECT accepted_seq FROM repo_feed_offsets WHERE consumer=?),0) AND f.transition_id NOT LIKE 'backfill:%' ORDER BY f.accepted_seq LIMIT 1`, consumer).
-		Scan(&item.Seq, &item.Coordinate, &item.EventID, &item.Visible, &item.Raw, &item.Generation, &item.Source)
+		Scan(&item.Seq, &item.Coordinate, &item.EventID, &item.Visible, &item.Raw, &item.Generation, &item.Source, &item.TransitionID)
 	return
 }
 func (s *SQLiteStore) AckAdmissionFeed(ctx context.Context, consumer string, seq int64) error {

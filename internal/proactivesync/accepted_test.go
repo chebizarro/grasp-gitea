@@ -44,6 +44,14 @@ func TestApplyAdmittedStateValidatesAllRefsBeforeMutation(t *testing.T) {
 	if got := run("", "rev-parse", "refs/tags/old"); got != old {
 		t.Fatal("invalid revision pruned an unrelated tag")
 	}
+	run("", "symbolic-ref", "HEAD", "refs/heads/previous")
+	ev.Tags[1] = nostr.Tag{"HEAD", "ref: refs/heads/undeclared"}
+	if err := svc.ApplyAdmittedState(ctx, path, ev); err != nil {
+		t.Fatalf("legacy HEAD hint blocked mutation: %v", err)
+	}
+	if got := run("", "symbolic-ref", "HEAD"); got != "refs/heads/previous" {
+		t.Fatalf("unusable HEAD hint mutated HEAD: %s", got)
+	}
 	ev.Tags[1] = nostr.Tag{"HEAD", "ref: refs/heads/main"}
 	if err := svc.ApplyAdmittedState(ctx, path, ev); err != nil {
 		t.Fatal(err)

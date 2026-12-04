@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"log/slog"
+	"strings"
 	"time"
 
 	"fiatjaf.com/nostr"
@@ -17,6 +18,7 @@ import (
 type FeedItem struct {
 	Sequence            int64
 	EventID             string
+	TransitionID        string
 	Event               nostr.Event
 	Coordinate          nostrauthz.RepositoryCoordinate
 	PlacementGeneration int64
@@ -69,8 +71,6 @@ func (s *Service) WithCurrentState(ctx context.Context, item FeedItem, apply fun
 		return nil
 	}
 	check := func() error {
-		s.writer.Lock()
-		defer s.writer.Unlock()
 		coord, visible, err := s.Visible(ctx, item.Event)
 		if err != nil || !visible {
 			return err
@@ -122,6 +122,15 @@ func (s *Service) WithCurrentState(ctx context.Context, item FeedItem, apply fun
 		if d.Held {
 			return errors.New("admitted state objects no longer available")
 		}
+		// Same-coordinate mutation is already fenced by placement. Hold
+		// this wire fence too so another coordinate's replacement cannot
+		// suppress the state between the final check and Git mutation.
+		fence := s.wireFence(item.Event)
+		fence.Lock()
+		defer fence.Unlock()
+		if _, visible, err := s.Visible(ctx, item.Event); err != nil || !visible {
+			return err
+		}
 		return apply(d.RepoPath)
 	}
 	if s.placement != nil {
@@ -138,14 +147,14 @@ func (s *Service) consume(ctx context.Context, name string, handle func(context.
 	if err != nil {
 		return err
 	}
-	item := FeedItem{Sequence: row.Seq, EventID: row.EventID, PlacementGeneration: row.Generation, SourceRelay: row.Source, Visible: row.Visible}
+	item := FeedItem{Sequence: row.Seq, EventID: row.EventID, TransitionID: row.TransitionID, PlacementGeneration: row.Generation, SourceRelay: row.Source, Visible: row.Visible}
 	if row.Coordinate != "" {
 		item.Coordinate, err = nostrauthz.ParseRepositoryCoordinate(row.Coordinate)
 		if err != nil {
 			return err
 		}
 	}
-	if row.Visible {
+	if row.Visible && !strings.HasPrefix(row.TransitionID, "restore:") {
 		if err := json.Unmarshal(row.Raw, &item.Event); err != nil {
 			return err
 		}

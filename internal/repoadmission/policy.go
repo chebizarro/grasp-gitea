@@ -115,7 +115,11 @@ func (p Rules) Evaluate(ctx context.Context, in Input) (d Decision, err error) {
 		return d, nil
 	case nostr.KindRepositoryState:
 		if in.Origin != historical {
-			if _, _, err := nostrstate.ParseSignedRefs(ev); err != nil {
+			parse := nostrstate.ParseSignedRefs
+			if !parity {
+				parse = nostrstate.ParseLegacySignedRefs
+			}
+			if _, _, err := parse(ev); err != nil {
 				return d, rejected("invalid: " + err.Error())
 			}
 		}
@@ -181,7 +185,7 @@ func (p Rules) Evaluate(ctx context.Context, in Input) (d Decision, err error) {
 					if e != nil {
 						return d, e
 					}
-					if visible && !direct {
+					if visible && !direct && (!parity || collaboration || p.visibleAnnouncement(ctx, c)) {
 						d.Coordinate = c
 						direct = true
 					}
@@ -256,7 +260,23 @@ func (p Rules) Evaluate(ctx context.Context, in Input) (d Decision, err error) {
 	if parity && !collaboration && slices.Contains(p.Config.AdmissionOwnerKeys(), ev.PubKey) {
 		return d, nil
 	}
+	if collaboration {
+		return d, rejected("blocked: collaboration events must reference a hosted repository or accepted issue/patch/PR")
+	}
 	return d, rejected("blocked: event must reference a hosted repository or accepted event")
+}
+
+func (p Rules) visibleAnnouncement(ctx context.Context, c nostrauthz.RepositoryCoordinate) bool {
+	pk, err := nostr.PubKeyFromHex(c.OwnerPubkey)
+	if err != nil {
+		return false
+	}
+	for ann := range p.Query(ctx, nostr.Filter{Kinds: []nostr.Kind{nostr.KindRepositoryAnnouncement}, Authors: []nostr.PubKey{pk}, Tags: nostr.TagMap{"d": []string{c.RepoID}}}, 1) {
+		if ann.PubKey == pk && ann.Kind == nostr.KindRepositoryAnnouncement && ann.Tags.GetD() == c.RepoID {
+			return true
+		}
+	}
+	return false
 }
 
 func (p Rules) parent(ctx context.Context, d *Decision, parent nostr.Event, parity, direct bool) error {

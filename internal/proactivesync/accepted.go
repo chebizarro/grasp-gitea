@@ -16,7 +16,7 @@ import (
 // placement and while holding the repository-placement gate. No relay or
 // network operation belongs here.
 func (s *Service) ApplyAdmittedState(ctx context.Context, path string, ev nostr.Event) error {
-	desired, head, err := nostrstate.ParseSignedRefs(ev)
+	desired, head, err := nostrstate.ParseLegacySignedRefs(ev)
 	if err != nil {
 		return err
 	}
