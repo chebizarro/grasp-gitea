@@ -49,7 +49,10 @@ type WorkflowIntent struct {
 	Commit, Path, SHA256, Family, Backend string
 	Binding, Plan                         json.RawMessage
 	RestartSource                         string
+	TriggerBinding                        string
+	NixReuse                              string
 	Jobs                                  []string
+	Edges                                 []store.CIPlanEdge
 }
 
 type IntakeLedger interface {
@@ -83,6 +86,7 @@ type Coordinator struct {
 	Now            func() time.Time
 	StatusPrefix   string
 	PrepareQueued  func(context.Context, Trigger, WorkflowIntent, string) ([]store.ParityCIPublish, error)
+	WakeBackend    func()
 }
 
 func (c *Coordinator) now() time.Time {
@@ -129,7 +133,10 @@ func (c *Coordinator) HandleAccepted(ctx context.Context, ev nostr.Event, coordi
 				}
 			}
 		}
-	case 30618, 1617, 1618, 1619:
+	case 30618, 1617, 1618, 1619, 1621, 1630, 1631, 1632, 30063:
+		if (ev.Kind == 1621 || ev.Kind == 1630 || ev.Kind == 1631 || ev.Kind == 1632 || ev.Kind == 30063) && c.WakeBackend == nil {
+			return nil
+		}
 		if nostrverify.ValidateEventIDAndSignature(&ev) != nil {
 			return nil
 		}
@@ -137,7 +144,7 @@ func (c *Coordinator) HandleAccepted(ctx context.Context, ev nostr.Event, coordi
 		if err != nil || !scope.Eligible {
 			return err
 		}
-		if ev.Kind == 30618 && !scope.Maintainers[ev.PubKey.Hex()] {
+		if (ev.Kind == 30618 || ev.Kind == 30063) && !scope.Maintainers[ev.PubKey.Hex()] {
 			return nil
 		}
 		return c.queue(ctx, Trigger{Event: ev, Coordinate: coordinate, Provenance: provenance})
@@ -151,6 +158,9 @@ func (c *Coordinator) HandleControl(ctx context.Context, ev nostr.Event, relay s
 }
 
 func (c *Coordinator) handleControl(ctx context.Context, ev nostr.Event, provenance Provenance, acceptedCoordinate string) error {
+	if c.WakeBackend != nil {
+		defer c.WakeBackend()
+	}
 	if !addressed(ev, c.PublicKey) || ev.CreatedAt > nostr.Timestamp(c.now().Unix()) {
 		return nil
 	}
@@ -235,6 +245,9 @@ func (c *Coordinator) handleControl(ctx context.Context, ev nostr.Event, provena
 }
 
 func (c *Coordinator) queue(ctx context.Context, trigger Trigger) error {
+	if c.WakeBackend != nil {
+		defer c.WakeBackend()
+	}
 	var plans []WorkflowIntent
 	var err error
 	var restart string
@@ -321,9 +334,34 @@ func (c *Coordinator) queue(ctx context.Context, trigger Trigger) error {
 			return errors.New("invalid workflow intent")
 		}
 	}
+	resolvedRuns := map[string]string{}
 	for _, p := range plans {
 		coordinate, eventID := trigger.Coordinate.String(), trigger.Event.ID.Hex()
 		id := WorkflowRunID(c.PublicKey, trigger, p)
+		if p.Backend == "nix" {
+			p.Edges = slices.Clone(p.Edges)
+			var pinned []string
+			for i := range p.Edges {
+				edge := &p.Edges[i]
+				if edge.Run == "" || edge.Run == id {
+					continue
+				}
+				if actual := resolvedRuns[edge.Run]; actual != "" {
+					edge.Run = actual
+				}
+				pinned = append(pinned, edge.Job+":"+edge.Name+":"+edge.Run)
+			}
+			if p.NixReuse != "" {
+				data, _ := json.Marshal([]any{p.NixReuse, pinned})
+				hash := sha256.Sum256(data)
+				var document map[string]json.RawMessage
+				if json.Unmarshal(p.Binding, &document) != nil || document == nil {
+					return errors.New("invalid Nix reuse binding")
+				}
+				document["nix_reuse"], _ = json.Marshal(hex.EncodeToString(hash[:]))
+				p.Binding, _ = json.Marshal(document)
+			}
+		}
 		run := store.ParityCIRun{RunID: id, ClaimKey: "nip-c1:" + id, Coordinate: coordinate, TriggerID: eventID, Commit: p.Commit, WorkflowPath: p.Path, WorkflowSHA256: p.SHA256, Family: p.Family, Backend: p.Backend, Binding: string(p.Binding), Plan: string(p.Plan)}
 		status, err := statusIntent(store.ParityCIRunSnapshot{ParityCIRun: run, State: "queued"}, c.StatusPrefix, "")
 		if err != nil {
@@ -336,7 +374,21 @@ func (c *Coordinator) queue(ctx context.Context, trigger Trigger) error {
 				return err
 			}
 		}
-		if _, err := c.Ledger.QueueWithStatus(ctx, run, publications, status, p.Jobs...); err != nil {
+		if p.Backend == "nix" {
+			ledger, ok := c.Ledger.(interface {
+				QueueNixWithGraph(context.Context, store.ParityCIRun, []store.ParityCIPublish, *store.CIStatusIntent, []string, []store.CIPlanEdge) (bool, error)
+			})
+			if !ok {
+				return errors.New("Nix CI requires a durable graph ledger")
+			}
+			if _, err := ledger.QueueNixWithGraph(ctx, run, publications, status, p.Jobs, p.Edges); err != nil {
+				var reused *store.NixReuseMatch
+				if !errors.As(err, &reused) {
+					return err
+				}
+				resolvedRuns[id] = reused.RunID
+			}
+		} else if _, err := c.Ledger.QueueWithStatus(ctx, run, publications, status, p.Jobs...); err != nil {
 			return err
 		}
 	}
@@ -385,6 +437,9 @@ func (c *Coordinator) RepositoryReady(coordinate string) bool {
 // WorkflowRunID is the stable identity for one exact trigger and workflow binding.
 func WorkflowRunID(key nostr.PubKey, trigger Trigger, p WorkflowIntent) string {
 	domain, _ := json.Marshal([]string{key.Hex(), trigger.Coordinate.String(), trigger.Event.ID.Hex(), p.Commit, p.Path, p.SHA256, p.Family})
+	if p.Family == "nix" && p.TriggerBinding != "" {
+		domain, _ = json.Marshal([]string{key.Hex(), trigger.Coordinate.String(), trigger.Event.ID.Hex(), p.TriggerBinding, p.Commit, p.Family, p.Path, p.SHA256})
+	}
 	digest := sha256.Sum256(domain)
 	return hex.EncodeToString(digest[:])
 }

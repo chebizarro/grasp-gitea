@@ -141,7 +141,7 @@ func ParseAllocationBinding(ev, ad *nostr.Event, now nostr.Timestamp) (Allocatio
 			return b, err
 		}
 	}
-	if field(f["o"][0], 1) == "pull_request" && (ev.Content != "" || len(f["secret"]) != 0 || cache[1] != "none" || a.Isolation != "hardware-vm") {
+	if (field(f["o"][0], 1) == "pull_request" || len(f["E"]) != 0) && (ev.Content != "" || len(f["secret"]) != 0 || cache[1] != "none" || a.Isolation != "hardware-vm") {
 		return b, fmt.Errorf("PR allocation violates isolation, cache, or secret policy")
 	}
 	if len(f["clone"]) == 0 || len(f["result-relay"]) == 0 {
@@ -205,8 +205,11 @@ func validateExecutionCommon(f fields) error {
 	if len(f["a"]) == 0 || len(f["c"]) == 0 {
 		return fmt.Errorf("missing execution repository or commit")
 	}
+	if !repo(field(f["a"][0], 1)) {
+		return fmt.Errorf("invalid primary execution repository")
+	}
 	for _, a := range f["a"] {
-		if !repo(field(a, 1)) {
+		if !repo(field(a, 1)) && !strings.HasPrefix(field(a, 1), "30063:") {
 			return fmt.Errorf("invalid execution repository")
 		}
 	}
@@ -226,7 +229,10 @@ func validateExecutionCommon(f fields) error {
 			return fmt.Errorf("invalid push ref")
 		}
 	}
-	if o[1] == "pull_request" {
+	if err := validateIssueRelease(f, o[1]); err != nil {
+		return err
+	}
+	if o[1] == "pull_request" || o[1] == "manual" && len(f["E"]) != 0 {
 		if len(f["r"]) != 0 {
 			return fmt.Errorf("unexpected PR ref")
 		}
@@ -337,21 +343,27 @@ func ParseJobBinding(ev, allocation *nostr.Event, now nostr.Timestamp) (JobBindi
 				sameRun = true
 			}
 		}
-		for _, name := range []string{"a", "c", "w", "o", "r", "E", "K", "P", "e", "k"} {
+		for _, name := range []string{"a", "c", "w", "o", "r", "E", "K", "P", "e", "k", "issue", "release", "release-asset"} {
 			if len(f[name]) != len(a[name]) {
 				return out, fmt.Errorf("job %s binding mismatch", name)
 			}
 			for i, t := range f[name] {
 				matching := field(t, 1) == field(a[name][i], 1)
-				if name == "w" {
+				if name == "w" || name == "a" || name == "issue" || name == "release" {
 					matching = matching && field(t, 2) == field(a[name][i], 2)
+				}
+				if (name == "a" && strings.HasPrefix(field(t, 1), "30063:")) || name == "issue" || name == "release" {
+					matching = matching && field(t, 3) == field(a[name][i], 3)
+				}
+				if name == "issue" {
+					matching = matching && field(t, 4) == field(a[name][i], 4)
 				}
 				if !matching {
 					return out, fmt.Errorf("job %s binding mismatch", name)
 				}
 			}
 		}
-		if field(f["o"][0], 1) == "pull_request" && prParent(f) != prParent(a) {
+		if len(f["E"]) != 0 && prParent(f) != prParent(a) {
 			return out, fmt.Errorf("job PR parent pubkey mismatch")
 		}
 		allocationJob, err := a.one("job", 2)

@@ -38,7 +38,10 @@ func ParseWorkflow(ev *nostr.Event, now nostr.Timestamp) (Workflow, error) {
 	if ev.Content != "" || ev.CreatedAt > now {
 		return out, fmt.Errorf("invalid workflow envelope")
 	}
-	for _, t := range f["a"] {
+	for i, t := range f["a"] {
+		if i > 0 && strings.HasPrefix(field(t, 1), "30063:") {
+			continue
+		}
 		if !repo(field(t, 1)) {
 			return out, fmt.Errorf("invalid workflow repository")
 		}
@@ -71,7 +74,18 @@ func ParseWorkflow(ev *nostr.Event, now nostr.Timestamp) (Workflow, error) {
 	if (out.Reason == "push" && ref == "") || (out.Reason == "pull_request" && ref != "") {
 		return out, fmt.Errorf("invalid trigger ref")
 	}
-	if out.Reason == "pull_request" {
+	contextFields := make(fields, len(f))
+	for name, tags := range f {
+		contextFields[name] = tags
+	}
+	contextFields["r"] = nil
+	if ref != "" {
+		contextFields["r"] = []nostr.Tag{{"r", ref}}
+	}
+	if err := validateIssueRelease(contextFields, out.Reason); err != nil {
+		return out, err
+	}
+	if out.Reason == "pull_request" || out.Reason == "manual" && len(f["E"]) != 0 {
 		if err := validatePR(f); err != nil {
 			return out, err
 		}

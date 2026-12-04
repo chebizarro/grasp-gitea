@@ -922,9 +922,6 @@ func main() {
 					cancel()
 				}
 			})
-			consume("nip-c1:"+ciIntake.PublicKey.Hex(), func(ctx context.Context, item repoadmission.FeedItem) error {
-				return handleAcceptedParityCI(ctx, ciIntake, item)
-			})
 			client := parityRelayClient
 			if client == nil {
 				client = relay.NewClient(nil)
@@ -934,6 +931,22 @@ func main() {
 				logger.Error("failed to initialize CI relay transport", "error", err)
 				os.Exit(1)
 			}
+			nix, err := openCINix(cfg, st, admission, ciIntake, ciLedger, dialer, publisher, inbox, func(error) { logger.Warn("Nix CI observation or scheduling failed") })
+			if err != nil {
+				logger.Error("failed to initialize Nix CI", "error", err)
+				os.Exit(1)
+			}
+			if nix != nil {
+				admissionDone.Go(func() {
+					if err := nix(ctx); err != nil && ctx.Err() == nil {
+						logger.Error("Nix CI scheduler stopped", "error", err)
+						cancel()
+					}
+				})
+			}
+			consume("nip-c1:"+ciIntake.PublicKey.Hex(), func(ctx context.Context, item repoadmission.FeedItem) error {
+				return handleAcceptedParityCI(ctx, ciIntake, item)
+			})
 			admissionDone.Go(func() {
 				runCIControlSubscriptions(ctx, logger, admission, dialer, ciIntake, policies, embeddedRelayURL)
 			})
@@ -947,14 +960,18 @@ func main() {
 					})
 				}
 			}
+			deliveryLedger := ciLedger
+			if !cfg.GRASPCINixEnabled {
+				deliveryLedger = ciLedger.WithoutNixDeliveries()
+			}
 			admissionDone.Go(func() {
-				if err := graspci.RunGiteaStatusOutbox(ctx, ciLedger, giteaClient, ciStatusPlacement(st)); err != nil && ctx.Err() == nil {
+				if err := graspci.RunGiteaStatusOutbox(ctx, deliveryLedger, giteaClient, ciStatusPlacement(st)); err != nil && ctx.Err() == nil {
 					logger.Error("CI status delivery worker failed", "error", err)
 					cancel()
 				}
 			})
 			admissionDone.Go(func() {
-				if err := graspci.RunRelayOutbox(ctx, ciLedger, dialer, nil); err != nil && ctx.Err() == nil {
+				if err := graspci.RunRelayOutbox(ctx, deliveryLedger, dialer, nil); err != nil && ctx.Err() == nil {
 					logger.Error("CI relay delivery worker failed", "error", err)
 					cancel()
 				}

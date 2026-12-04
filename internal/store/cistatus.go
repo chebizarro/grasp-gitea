@@ -31,9 +31,13 @@ func (s *ParityCILedger) DueCIStatuses(ctx context.Context, limit int) ([]CIStat
 		return nil, errors.New("invalid CI status batch size")
 	}
 	c := s.claims
+	filter := ""
+	if s.omitNixDelivery {
+		filter = " AND r.backend<>'nix'"
+	}
 	rows, err := c.db.QueryContext(ctx, c.query(`SELECT o.run_id,o.transition_revision,o.destination,r.coordinate,r."commit",o.payload,o.attempts
  FROM ci_outbox o JOIN ci_runs r ON r.run_id=o.run_id
- WHERE r.coordinator_pubkey=$1 AND o.acknowledged_at IS NULL AND o.next_attempt_at<=DB_NOW
+ WHERE r.coordinator_pubkey=$1 AND o.acknowledged_at IS NULL AND o.next_attempt_at<=DB_NOW`+filter+`
  ORDER BY o.next_attempt_at,o.run_id,o.transition_revision LIMIT $2`), s.coordinator, limit)
 	if err != nil {
 		return nil, err
