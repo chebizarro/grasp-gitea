@@ -1,0 +1,519 @@
+package config
+
+import (
+	"fmt"
+	"io"
+	"net"
+	"net/netip"
+	"net/url"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strconv"
+	"strings"
+	"syscall"
+	"time"
+
+	"fiatjaf.com/nostr"
+	"fiatjaf.com/nostr/nip19"
+	"github.com/btcsuite/btcd/btcec/v2"
+	"github.com/btcsuite/btcd/btcec/v2/schnorr"
+)
+
+// ParityConfig is boot-only. W0 validates configuration but does not wire or
+// advertise any of these capabilities.
+type ParityConfig struct {
+	GRASP02Enabled, GRASP03Enabled, GRASP05Enabled, GRASP06Enabled, GRASP08Enabled      bool
+	GRASPLifecycleEnabled, GRASPDeletionDisrespector                                    bool
+	GRASPRepoBlacklist, GRASPRepoWhitelist, GRASPArchiveWhitelist, GRASPArchiveServices []string
+	GRASPArchiveAll, GRASPArchiveReadOnly                                               bool
+	GRASP03BootstrapRelays                                                              []string
+	GRASSPRSRoot                                                                        string
+	GRASSPRSMaxPushBytes, GRASSPRSMaxRefs, GRASSPRSMaxDiskBytes                         int64
+	GRASPPrivateMembers                                                                 []string
+	GRASPPrivatePublicOrigin                                                            string
+	GRASPHoldingRetention                                                               time.Duration
+	GRASPBlossomKeeperURL, GRASPBlossomKeeperSignerFile                                 string
+	GRASPBlossomMemberBytes, GRASPBlossomNonmemberBytes                                 int64
+	GRASPServiceSignerFile, GRASPCICoordinatorSignerFile, GRASPCIActSignerFile          string
+	GRASPCIEnabled, GRASPCINixEnabled                                                   bool
+	GRASPCIExecutionPolicy, GRASPCIStateMode                                            string
+	GRASPCIRelays, GRASPCIActSelectors                                                  []string
+	GRASPCIProviderPubkeys, GRASPCISecretProviderPubkeys, GRASPCISecretInboxRelays      []string
+	GRASPCISecretStorageKeyFile, GRASPCIOperatorSecretsFile                             string
+
+	prsRootExplicit, bootstrapRelaysExplicit, ciRelaysExplicit bool
+}
+
+func (c *Config) loadParity() error {
+	p := &c.ParityConfig
+	p.GRASPArchiveReadOnly = true
+	for _, setting := range []struct {
+		key string
+		dst *bool
+	}{
+		{"GRASP02_ENABLED", &p.GRASP02Enabled}, {"GRASP03_ENABLED", &p.GRASP03Enabled},
+		{"GRASP05_ENABLED", &p.GRASP05Enabled}, {"GRASP06_ENABLED", &p.GRASP06Enabled},
+		{"GRASP08_ENABLED", &p.GRASP08Enabled}, {"GRASP_LIFECYCLE_ENABLED", &p.GRASPLifecycleEnabled},
+		{"GRASP_ARCHIVE_ALL", &p.GRASPArchiveAll}, {"GRASP_ARCHIVE_READ_ONLY", &p.GRASPArchiveReadOnly},
+		{"GRASP_DELETION_DISRESPECTOR", &p.GRASPDeletionDisrespector},
+		{"GRASP_CI_ENABLED", &p.GRASPCIEnabled}, {"GRASP_CI_NIX_ENABLED", &p.GRASPCINixEnabled},
+	} {
+		if raw, set := os.LookupEnv(setting.key); set {
+			value, err := strconv.ParseBool(strings.TrimSpace(raw))
+			if err != nil {
+				return fmt.Errorf("%s must be a boolean", setting.key)
+			}
+			*setting.dst = value
+		}
+	}
+	for _, setting := range []struct {
+		key           string
+		dst           *int64
+		fallback, max int64
+	}{
+		{"GRASP_PRS_MAX_PUSH_BYTES", &p.GRASSPRSMaxPushBytes, 128 << 20, 1 << 40},
+		{"GRASP_PRS_MAX_REFS", &p.GRASSPRSMaxRefs, 64, 65536},
+		{"GRASP_PRS_MAX_DISK_BYTES", &p.GRASSPRSMaxDiskBytes, 10 << 30, 1 << 50},
+		{"GRASP_BLOSSOM_MEMBER_BYTES", &p.GRASPBlossomMemberBytes, 50 << 30, 1<<63 - 1},
+		{"GRASP_BLOSSOM_NONMEMBER_BYTES", &p.GRASPBlossomNonmemberBytes, 10 << 30, 1<<63 - 1},
+	} {
+		*setting.dst = setting.fallback
+		if raw, set := os.LookupEnv(setting.key); set {
+			value, err := strconv.ParseInt(strings.TrimSpace(raw), 10, 64)
+			if err != nil || value <= 0 || value > setting.max {
+				return fmt.Errorf("%s must be between 1 and %d", setting.key, setting.max)
+			}
+			*setting.dst = value
+		}
+	}
+	p.GRASPHoldingRetention = 90 * 24 * time.Hour
+	if raw, set := os.LookupEnv("GRASP_HOLDING_RETENTION"); set {
+		value, err := time.ParseDuration(strings.TrimSpace(raw))
+		if err != nil || value <= 0 {
+			return fmt.Errorf("GRASP_HOLDING_RETENTION must be a positive duration")
+		}
+		p.GRASPHoldingRetention = value
+	}
+	for _, setting := range []struct {
+		key      string
+		dst      *string
+		fallback string
+	}{
+		{"GRASP_PRS_ROOT", &p.GRASSPRSRoot, ""}, {"GRASP_PRIVATE_PUBLIC_ORIGIN", &p.GRASPPrivatePublicOrigin, ""},
+		{"GRASP_BLOSSOM_KEEPER_URL", &p.GRASPBlossomKeeperURL, ""}, {"GRASP_BLOSSOM_KEEPER_SIGNER_FILE", &p.GRASPBlossomKeeperSignerFile, ""},
+		{"GRASP_SERVICE_SIGNER_FILE", &p.GRASPServiceSignerFile, ""}, {"GRASP_CI_COORDINATOR_SIGNER_FILE", &p.GRASPCICoordinatorSignerFile, ""},
+		{"GRASP_CI_ACT_SIGNER_FILE", &p.GRASPCIActSignerFile, ""}, {"GRASP_CI_EXECUTION_POLICY", &p.GRASPCIExecutionPolicy, "automatic"},
+		{"GRASP_CI_SECRET_STORAGE_KEY_FILE", &p.GRASPCISecretStorageKeyFile, ""}, {"GRASP_CI_OPERATOR_SECRETS_FILE", &p.GRASPCIOperatorSecretsFile, ""},
+		{"GRASP_CI_STATE_MODE", &p.GRASPCIStateMode, "single"},
+	} {
+		*setting.dst = setting.fallback
+		if raw, set := os.LookupEnv(setting.key); set {
+			*setting.dst = strings.TrimSpace(raw)
+		}
+	}
+	for _, setting := range []struct {
+		key       string
+		dst       *[]string
+		normalize func(string) (string, bool)
+	}{
+		{"GRASP_REPO_BLACKLIST", &p.GRASPRepoBlacklist, parityMatch}, {"GRASP_REPO_WHITELIST", &p.GRASPRepoWhitelist, parityMatch},
+		{"GRASP_ARCHIVE_WHITELIST", &p.GRASPArchiveWhitelist, parityMatch}, {"GRASP_ARCHIVE_SERVICES", &p.GRASPArchiveServices, parityHostname},
+		{"GRASP03_BOOTSTRAP_RELAYS", &p.GRASP03BootstrapRelays, parityRelay}, {"GRASP_PRIVATE_MEMBERS", &p.GRASPPrivateMembers, parityPubkey},
+		{"GRASP_CI_RELAYS", &p.GRASPCIRelays, parityRelay}, {"GRASP_CI_ACT_SELECTORS", &p.GRASPCIActSelectors, parityActSelector},
+		{"GRASP_CI_PROVIDER_PUBKEYS", &p.GRASPCIProviderPubkeys, parityPubkey}, {"GRASP_CI_SECRET_PROVIDER_PUBKEYS", &p.GRASPCISecretProviderPubkeys, parityPubkey},
+		{"GRASP_CI_SECRET_INBOX_RELAYS", &p.GRASPCISecretInboxRelays, parityRelay},
+	} {
+		raw := strings.TrimSpace(os.Getenv(setting.key))
+		if raw == "" {
+			continue
+		}
+		seen := make(map[string]bool)
+		for _, item := range strings.Split(raw, ",") {
+			value, ok := setting.normalize(strings.TrimSpace(item))
+			if !ok {
+				return fmt.Errorf("%s contains an invalid entry", setting.key)
+			}
+			if !seen[value] {
+				*setting.dst = append(*setting.dst, value)
+				seen[value] = true
+			}
+		}
+	}
+	p.prsRootExplicit = p.GRASSPRSRoot != ""
+	p.bootstrapRelaysExplicit = len(p.GRASP03BootstrapRelays) > 0
+	p.ciRelaysExplicit = len(p.GRASPCIRelays) > 0
+	if !p.prsRootExplicit {
+		root, err := filepath.Abs(filepath.Join(filepath.Dir(c.DBPath), "prs"))
+		if err != nil {
+			return fmt.Errorf("determine default GRASP_PRS_ROOT: %w", err)
+		}
+		p.GRASSPRSRoot = root
+	}
+	if err := c.validateParitySettings(); err != nil {
+		return err
+	}
+	if p.GRASP06Enabled || p.prsRootExplicit {
+		return validatePRSRoot(p.GRASSPRSRoot, c.GiteaRepositoriesDir, c.EmbeddedRelayDB, c.DBPath)
+	}
+	return nil
+}
+
+func (c *Config) validateParitySettings() error {
+	p := &c.ParityConfig
+	profiles := p.GRASP02Enabled || p.GRASP03Enabled || p.GRASP05Enabled || p.GRASP06Enabled || p.GRASP08Enabled
+	keeper := p.GRASPBlossomKeeperURL != "" || p.GRASPBlossomKeeperSignerFile != ""
+	if (profiles || keeper || p.GRASPLifecycleEnabled || p.GRASPCIEnabled || p.GRASPCINixEnabled) && !parityFullBuild {
+		return fmt.Errorf("GRASP parity requires build tag 'full'")
+	}
+	if (p.GRASP03Enabled || p.GRASP05Enabled || p.GRASP06Enabled || p.GRASP08Enabled) && !p.GRASP02Enabled {
+		return fmt.Errorf("GRASP03_ENABLED, GRASP05_ENABLED, GRASP06_ENABLED and GRASP08_ENABLED require GRASP02_ENABLED")
+	}
+	if p.GRASP06Enabled && p.GRASP08Enabled {
+		return fmt.Errorf("GRASP06_ENABLED cannot be combined with GRASP08_ENABLED")
+	}
+	if profiles && p.GRASPServiceSignerFile == "" {
+		return fmt.Errorf("GRASP_SERVICE_SIGNER_FILE is required for GRASP-02/03/05/06/08")
+	}
+	if p.GRASPPrivatePublicOrigin == "" && p.GRASP08Enabled {
+		p.GRASPPrivatePublicOrigin = c.GraspPublicURL
+	}
+	if p.GRASPPrivatePublicOrigin != "" || p.GRASP08Enabled {
+		origin, ok := parityHTTPSOrigin(p.GRASPPrivatePublicOrigin)
+		if !ok {
+			return fmt.Errorf("GRASP_PRIVATE_PUBLIC_ORIGIN must be a canonical HTTPS origin")
+		}
+		p.GRASPPrivatePublicOrigin = origin
+	}
+	if p.GRASP08Enabled && len(p.GRASPPrivateMembers) == 0 {
+		return fmt.Errorf("GRASP_PRIVATE_MEMBERS is required when GRASP08_ENABLED=true")
+	}
+	if keeper {
+		if p.GRASPBlossomKeeperURL == "" || p.GRASPBlossomKeeperSignerFile == "" {
+			return fmt.Errorf("GRASP_BLOSSOM_KEEPER_URL and GRASP_BLOSSOM_KEEPER_SIGNER_FILE must be configured together")
+		}
+		origin, ok := parityHTTPSOrigin(p.GRASPBlossomKeeperURL)
+		if !ok {
+			return fmt.Errorf("GRASP_BLOSSOM_KEEPER_URL must be an HTTPS origin")
+		}
+		p.GRASPBlossomKeeperURL = origin
+	}
+	if p.GRASPCIExecutionPolicy != "automatic" && p.GRASPCIExecutionPolicy != "request-required" {
+		return fmt.Errorf("GRASP_CI_EXECUTION_POLICY must be automatic or request-required")
+	}
+	if p.GRASPCIStateMode != "single" && p.GRASPCIStateMode != "shared" {
+		return fmt.Errorf("GRASP_CI_STATE_MODE must be single or shared")
+	}
+	if p.GRASPCIStateMode == "shared" && c.PostgresDSN == "" {
+		return fmt.Errorf("GRASP_CI_STATE_MODE=shared requires POSTGRES_DSN")
+	}
+	if p.GRASPCIEnabled && p.GRASPCICoordinatorSignerFile == "" {
+		return fmt.Errorf("GRASP_CI_COORDINATOR_SIGNER_FILE is required when GRASP_CI_ENABLED=true")
+	}
+	if len(p.GRASPCIActSelectors) > 0 && p.GRASPCIActSignerFile == "" {
+		return fmt.Errorf("GRASP_CI_ACT_SELECTORS requires GRASP_CI_ACT_SIGNER_FILE")
+	}
+	if p.GRASPCINixEnabled && (!p.GRASPCIEnabled || p.GRASP08Enabled || len(p.GRASPCIProviderPubkeys) == 0) {
+		return fmt.Errorf("GRASP_CI_NIX_ENABLED requires public GRASP_CI_ENABLED and GRASP_CI_PROVIDER_PUBKEYS")
+	}
+	if p.GRASP08Enabled && c.LoomEnabled && c.LoomDispatchMode != "local" {
+		return fmt.Errorf("remote Loom dispatch cannot be combined with GRASP08_ENABLED")
+	}
+	if (len(p.GRASPCISecretInboxRelays) > 0) != (p.GRASPCISecretStorageKeyFile != "") {
+		return fmt.Errorf("GRASP_CI_SECRET_INBOX_RELAYS and GRASP_CI_SECRET_STORAGE_KEY_FILE must be configured together")
+	}
+	providers := make(map[string]bool)
+	for _, key := range p.GRASPCIProviderPubkeys {
+		providers[key] = true
+	}
+	for _, key := range p.GRASPCISecretProviderPubkeys {
+		if !providers[key] {
+			return fmt.Errorf("GRASP_CI_SECRET_PROVIDER_PUBKEYS must be a subset of GRASP_CI_PROVIDER_PUBKEYS")
+		}
+	}
+	return c.validateParityCredentials()
+}
+
+// ValidateParityStartup checks effective topology after the persisted policy
+// overlay. Connectivity, destination trust and private ingress require live
+// enforcement by the later owning work streams, not a boot-time DNS probe.
+func (c *Config) ValidateParityStartup() error {
+	p := &c.ParityConfig
+	if !p.bootstrapRelaysExplicit {
+		p.GRASP03BootstrapRelays = append([]string(nil), c.RelayURLs...)
+	}
+	if !p.ciRelaysExplicit && !p.GRASP08Enabled {
+		p.GRASPCIRelays = append([]string(nil), c.RelayURLs...)
+	}
+	if (p.GRASP02Enabled || p.GRASP03Enabled || p.GRASP05Enabled || p.GRASP06Enabled || p.GRASP08Enabled || p.GRASPLifecycleEnabled || p.GRASPCIEnabled || p.GRASPBlossomKeeperURL != "") && !c.EmbeddedRelay {
+		return fmt.Errorf("GRASP parity requires an enabled embedded relay")
+	}
+	if p.GRASPCIEnabled && len(c.CITriggerRepos) == 0 {
+		return fmt.Errorf("GRASP_CI_ENABLED requires CI_TRIGGER_REPOS")
+	}
+	if p.GRASPCIEnabled && p.GRASP08Enabled && !p.ciRelaysExplicit {
+		return fmt.Errorf("private CI requires explicit protected GRASP_CI_RELAYS")
+	}
+	if p.GRASPCINixEnabled && len(p.GRASPCIRelays) == 0 {
+		return fmt.Errorf("GRASP_CI_NIX_ENABLED requires discovery relays")
+	}
+	for _, group := range []struct {
+		key     string
+		urls    []string
+		enabled bool
+	}{
+		{"GRASP03_BOOTSTRAP_RELAYS", p.GRASP03BootstrapRelays, p.GRASP03Enabled},
+		{"GRASP_CI_RELAYS", p.GRASPCIRelays, p.GRASPCIEnabled},
+		{"GRASP_CI_SECRET_INBOX_RELAYS", p.GRASPCISecretInboxRelays, true},
+	} {
+		if !group.enabled {
+			continue
+		}
+		for _, raw := range group.urls {
+			if _, ok := parityRelay(raw); !ok || (p.GRASP08Enabled && !strings.HasPrefix(raw, "wss://")) {
+				return fmt.Errorf("%s contains an invalid relay for this profile", group.key)
+			}
+		}
+	}
+	return nil
+}
+
+var (
+	parityIdentifier = regexp.MustCompile(`^[A-Za-z0-9_][A-Za-z0-9_.-]*$`)
+	parityDNSLabel   = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$`)
+)
+
+func parityMatch(raw string) (string, bool) {
+	owner, identifier, pair := strings.Cut(raw, "/")
+	if pair || strings.HasPrefix(strings.ToLower(owner), "npub1") {
+		typ, value, err := nip19.Decode(owner)
+		if err != nil || typ != "npub" || (pair && !parityIdentifier.MatchString(identifier)) {
+			return "", false
+		}
+		pk, ok := value.(nostr.PubKey)
+		if !ok || !validParityPubkey(pk) {
+			return "", false
+		}
+		owner = nip19.EncodeNpub(pk)
+		if pair {
+			return owner + "/" + identifier, true
+		}
+		return owner, true
+	}
+	return raw, parityIdentifier.MatchString(raw)
+}
+
+func parityHostname(raw string) (string, bool) {
+	host := strings.TrimSuffix(strings.ToLower(raw), ".")
+	if len(host) > 253 || net.ParseIP(host) != nil {
+		return "", false
+	}
+	for _, label := range strings.Split(host, ".") {
+		if !parityDNSLabel.MatchString(label) {
+			return "", false
+		}
+	}
+	return host, true
+}
+
+func parityURL(raw string, schemes ...string) (*url.URL, bool) {
+	u, err := url.Parse(raw)
+	if err != nil || u.Hostname() == "" || u.User != nil || u.RawQuery != "" || u.ForceQuery || strings.Contains(raw, "#") {
+		return nil, false
+	}
+	if port := u.Port(); port != "" {
+		if value, err := strconv.ParseUint(port, 10, 16); err != nil || value == 0 {
+			return nil, false
+		}
+	} else if strings.HasSuffix(u.Host, ":") {
+		return nil, false
+	}
+	if ip, err := netip.ParseAddr(u.Hostname()); err == nil {
+		if ip.Zone() != "" || ip.IsUnspecified() || ip.IsMulticast() || ip.IsLinkLocalUnicast() {
+			return nil, false
+		}
+	} else if _, ok := parityHostname(u.Hostname()); !ok {
+		return nil, false
+	}
+	for _, scheme := range schemes {
+		if u.Scheme == scheme {
+			return u, true
+		}
+	}
+	return nil, false
+}
+
+func parityHTTPSOrigin(raw string) (string, bool) {
+	u, ok := parityURL(raw, "https")
+	if !ok || (u.EscapedPath() != "" && u.EscapedPath() != "/") {
+		return "", false
+	}
+	host := strings.TrimSuffix(strings.ToLower(u.Hostname()), ".")
+	if port := u.Port(); port != "" && port != "443" {
+		host = net.JoinHostPort(host, port)
+	} else if strings.Contains(host, ":") {
+		host = "[" + host + "]"
+	}
+	return "https://" + host, true
+}
+
+func parityRelay(raw string) (string, bool) { _, ok := parityURL(raw, "ws", "wss"); return raw, ok }
+func parityPubkey(raw string) (string, bool) {
+	if typ, v, err := nip19.Decode(raw); err == nil && typ == "npub" {
+		if pk, ok := v.(nostr.PubKey); ok {
+			return pk.Hex(), validParityPubkey(pk)
+		}
+	}
+	pk, err := nostr.PubKeyFromHex(raw)
+	return pk.Hex(), err == nil && validParityPubkey(pk)
+}
+
+func validParityPubkey(pk nostr.PubKey) bool {
+	_, err := schnorr.ParsePubKey(pk[:])
+	return err == nil
+}
+func parityActSelector(raw string) (string, bool) {
+	label, ok := strings.CutPrefix(raw, "act:")
+	return raw, ok && parityIdentifier.MatchString(label) && label == strings.ToLower(label)
+}
+
+func (c *Config) validateParityCredentials() error {
+	p := &c.ParityConfig
+	if p.GRASPServiceSignerFile == "" && p.GRASPCICoordinatorSignerFile == "" && p.GRASPCIActSignerFile == "" &&
+		p.GRASPBlossomKeeperSignerFile == "" && p.GRASPCISecretStorageKeyFile == "" && p.GRASPCIOperatorSecretsFile == "" {
+		return nil
+	}
+	pubkeys := make(map[nostr.PubKey]string)
+	if typ, v, err := nip19.Decode(c.BridgeNsec); err == nil && typ == "nsec" {
+		if sk, ok := v.(nostr.SecretKey); ok {
+			pubkeys[sk.Public()] = "BRIDGE_NSEC"
+		}
+	}
+	var files []os.FileInfo
+	for _, x := range []struct {
+		key, path string
+		signer    bool
+	}{
+		{"GRASP_SERVICE_SIGNER_FILE", p.GRASPServiceSignerFile, true},
+		{"GRASP_CI_COORDINATOR_SIGNER_FILE", p.GRASPCICoordinatorSignerFile, true},
+		{"GRASP_CI_ACT_SIGNER_FILE", p.GRASPCIActSignerFile, true},
+		{"GRASP_BLOSSOM_KEEPER_SIGNER_FILE", p.GRASPBlossomKeeperSignerFile, true},
+		{"GRASP_CI_SECRET_STORAGE_KEY_FILE", p.GRASPCISecretStorageKeyFile, false},
+		{"GRASP_CI_OPERATOR_SECRETS_FILE", p.GRASPCIOperatorSecretsFile, false},
+	} {
+		if x.path == "" {
+			continue
+		}
+		if !filepath.IsAbs(x.path) {
+			return fmt.Errorf("%s must be absolute", x.key)
+		}
+		info, err := os.Lstat(x.path)
+		if err != nil || !info.Mode().IsRegular() || info.Mode().Perm()&0o077 != 0 {
+			return fmt.Errorf("%s must be an owner-only regular file", x.key)
+		}
+		for _, other := range files {
+			if os.SameFile(info, other) {
+				return fmt.Errorf("%s must be a separate file", x.key)
+			}
+		}
+		files = append(files, info)
+		if !x.signer {
+			continue
+		}
+		f, err := os.OpenFile(x.path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+		if err != nil {
+			return fmt.Errorf("cannot open %s", x.key)
+		}
+		actual, err := f.Stat()
+		if err != nil || !os.SameFile(info, actual) || actual.Mode().Perm()&0o077 != 0 {
+			_ = f.Close()
+			return fmt.Errorf("%s changed during validation", x.key)
+		}
+		data, err := io.ReadAll(io.LimitReader(f, 257))
+		_ = f.Close()
+		if err != nil || len(data) > 256 {
+			return fmt.Errorf("cannot read %s", x.key)
+		}
+		typ, v, err := nip19.Decode(strings.TrimSpace(string(data)))
+		clear(data)
+		sk, ok := v.(nostr.SecretKey)
+		var scalar btcec.ModNScalar
+		invalidScalar := scalar.SetBytes((*[32]byte)(&sk)) != 0 || scalar.IsZero()
+		scalar.Zero()
+		if err != nil || typ != "nsec" || !ok || invalidScalar {
+			return fmt.Errorf("%s must contain a valid nsec", x.key)
+		}
+		pub := sk.Public()
+		if previous, ok := pubkeys[pub]; ok {
+			return fmt.Errorf("%s must not reuse the %s signer", x.key, previous)
+		}
+		pubkeys[pub] = x.key
+	}
+	return nil
+}
+
+func validatePRSRoot(root string, forbidden ...string) error {
+	if !filepath.IsAbs(root) || filepath.Clean(root) != root {
+		return fmt.Errorf("GRASP_PRS_ROOT must be a clean absolute directory")
+	}
+	for path := root; ; path = filepath.Dir(path) {
+		info, err := os.Lstat(path)
+		if !os.IsNotExist(err) {
+			if err != nil || !info.IsDir() || info.Mode().Perm()&0o022 != 0 {
+				return fmt.Errorf("GRASP_PRS_ROOT must not traverse symlinks or group/world-writable directories")
+			}
+			if st, ok := info.Sys().(*syscall.Stat_t); !ok || (st.Uid != 0 && int(st.Uid) != os.Geteuid()) {
+				return fmt.Errorf("GRASP_PRS_ROOT has an unsafe owner")
+			}
+		}
+		if filepath.Dir(path) == path {
+			break
+		}
+	}
+	for _, path := range forbidden {
+		if path == "" {
+			continue
+		}
+		abs, err := filepath.Abs(path)
+		if err != nil {
+			return fmt.Errorf("cannot resolve protected path for GRASP_PRS_ROOT")
+		}
+		other, _, err := resolveDirectoryAncestor(abs)
+		if err != nil {
+			return fmt.Errorf("cannot inspect protected path for GRASP_PRS_ROOT")
+		}
+		if parityContains(root, other) || parityContains(other, root) {
+			return fmt.Errorf("GRASP_PRS_ROOT overlaps Gitea, relay or bridge database storage")
+		}
+	}
+	return nil
+}
+
+// Resolve symlinks in the existing prefix without creating a scratch directory.
+func resolveDirectoryAncestor(path string) (string, os.FileInfo, error) {
+	prefix := path
+	for {
+		info, err := os.Stat(prefix)
+		if err == nil {
+			actual, err := filepath.EvalSymlinks(prefix)
+			rel, _ := filepath.Rel(prefix, path)
+			if rel != "." && !info.IsDir() {
+				return "", nil, fmt.Errorf("ancestor is not a directory")
+			}
+			return filepath.Join(actual, rel), info, err
+		}
+		parent := filepath.Dir(prefix)
+		if !os.IsNotExist(err) || parent == prefix {
+			return "", nil, err
+		}
+		if _, err := os.Lstat(prefix); !os.IsNotExist(err) {
+			return "", nil, fmt.Errorf("invalid path component")
+		}
+		prefix = parent
+	}
+}
+
+func parityContains(parent, child string) bool {
+	rel, err := filepath.Rel(parent, child)
+	return err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(os.PathSeparator))
+}

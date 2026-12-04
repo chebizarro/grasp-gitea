@@ -343,7 +343,16 @@ func (s *PostgresStore) ensureSchema() error {
 			return fmt.Errorf("postgres schema: %w", err)
 		}
 	}
-	return nil
+	// Keep shared CI schema installation atomic under the existing bootstrap lock.
+	tx, err := conn.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("begin Postgres parity schema: %w", err)
+	}
+	defer tx.Rollback()
+	if err := applyParityDDL(ctx, tx, strings.ReplaceAll(parityCISchema, " BLOB", " BYTEA")); err != nil {
+		return fmt.Errorf("migrate Postgres parity schema: %w", err)
+	}
+	return tx.Commit()
 }
 
 func ts(t time.Time) string { return t.UTC().Format(time.RFC3339) }

@@ -627,6 +627,22 @@ func Open(path string) (*SQLiteStore, error) {
 		return nil, fmt.Errorf("migrate purgatory ordering: %w", err)
 	}
 
+	for _, col := range []struct{ name, definition string }{
+		{"coordinate", "TEXT"},
+		{"origin", "TEXT NOT NULL DEFAULT 'client'"},
+		{"expires_at", "BIGINT"},
+		{"soft_expired", "BOOLEAN NOT NULL DEFAULT FALSE CHECK (soft_expired IN (FALSE, TRUE))"},
+	} {
+		if err := ensureSQLiteColumn(db, "purgatory_events", col.name, col.definition); err != nil {
+			_ = db.Close()
+			return nil, fmt.Errorf("migrate purgatory %s: %w", col.name, err)
+		}
+	}
+	if err := migrateSQLiteParity(db); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("migrate SQLite parity schema: %w", err)
+	}
+
 	// Migration: hidden-PAT rows created before Gitea's numeric token id was
 	// tracked. CREATE TABLE IF NOT EXISTS cannot add it to an existing table,
 	// and without it PAT finalization and every PAT scan fail.
