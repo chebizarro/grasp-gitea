@@ -36,6 +36,7 @@ type Server struct {
 	private                 *privateBoundary
 	privateRequired         bool
 	contributorGit          http.Handler
+	pendingGitLanding       func(context.Context, string, string) (bool, error)
 	pendingGit              func(http.ResponseWriter, *http.Request, string, string, string) bool
 	provisioner             *provisioner.Service
 	publisher               *publisher.Service
@@ -120,7 +121,12 @@ func (s *Server) SetGiteaProxy(p *giteaproxy.Proxy) {
 // SetContributorGit installs the advertised GRASP-06 smart-HTTP service.
 func (s *Server) SetContributorGit(handler http.Handler) { s.contributorGit = handler }
 
-// SetPendingGit wires the write-only initial-push staging path in GRASP-02.
+// SetPendingGitLanding installs the optional pending empty-repo landing predicate.
+func (s *Server) SetPendingGitLanding(fn func(context.Context, string, string) (bool, error)) {
+	s.pendingGitLanding = fn
+}
+
+// SetPendingGit wires the bounded pending transport in GRASP-02.
 func (s *Server) SetPendingGit(fn func(http.ResponseWriter, *http.Request, string, string, string) bool) {
 	s.pendingGit = fn
 }

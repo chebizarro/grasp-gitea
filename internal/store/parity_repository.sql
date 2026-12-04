@@ -19,6 +19,7 @@ CREATE TABLE IF NOT EXISTS repo_admission (
     received_at BIGINT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS repo_admission_phase ON repo_admission(phase, received_at, event_id);
+CREATE INDEX IF NOT EXISTS repo_admission_coordinate_revision ON repo_admission(coordinate, kind, created_at DESC, event_id);
 CREATE TABLE IF NOT EXISTS repo_event_index (
     coordinate TEXT NOT NULL,
     event_id TEXT NOT NULL,

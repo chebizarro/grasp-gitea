@@ -118,14 +118,24 @@ type HeldAnnouncement struct {
 // HeldAnnouncements reads only durable holds, selecting the winning pending
 // revision per coordinate and excluding a newer visible revision.
 func (s *SQLiteStore) HeldAnnouncements(ctx context.Context, now time.Time) ([]HeldAnnouncement, error) {
-	return s.heldAnnouncements(ctx, now, "", "")
+	return s.heldAnnouncements(ctx, now, "", "", "")
 }
 
 func (s *SQLiteStore) HeldAnnouncementCandidates(ctx context.Context, now time.Time, id, identifier string) ([]HeldAnnouncement, error) {
-	return s.heldAnnouncements(ctx, now, id, identifier)
+	return s.heldAnnouncements(ctx, now, id, identifier, "")
 }
 
-func (s *SQLiteStore) heldAnnouncements(ctx context.Context, now time.Time, id, identifier string) ([]HeldAnnouncement, error) {
+func (s *SQLiteStore) HeldAnnouncementAt(ctx context.Context, now time.Time, coordinate string) ([]HeldAnnouncement, error) {
+	return s.heldAnnouncements(ctx, now, "", "", coordinate)
+}
+
+func (s *SQLiteStore) heldAnnouncements(ctx context.Context, now time.Time, id, identifier, coordinate string) ([]HeldAnnouncement, error) {
+	args := []any{id, id, identifier, identifier, now.UnixMilli()}
+	byCoordinate := ""
+	if coordinate != "" {
+		byCoordinate = " AND a.coordinate=?"
+		args = append(args, coordinate)
+	}
 	rows, err := s.db.QueryContext(ctx, `SELECT a.event_id,a.coordinate,a.kind,a.created_at,a.raw_event,a.phase,a.disposition,a.generation,a.received_at,a.origin,a.source_relay,a.parent_ids,a.replacement_key,COALESCE(p.expires_at,a.received_at+1800000),p.soft_expired FROM repo_admission a
 	JOIN purgatory_events p ON p.event_id=a.event_id
 	WHERE a.kind=30617 AND a.phase='held' AND a.coordinate<>''
@@ -133,7 +143,7 @@ func (s *SQLiteStore) heldAnnouncements(ctx context.Context, now time.Time, id, 
 	AND COALESCE(p.expires_at,a.received_at+1800000)+CASE WHEN p.soft_expired THEN 0 ELSE 86400000 END>?
 	AND NOT EXISTS (SELECT 1 FROM repo_admission newer WHERE newer.coordinate=a.coordinate AND newer.kind=30617 AND newer.phase IN ('intent','held','active','suppressed','expired')
 	AND (newer.created_at>a.created_at OR newer.created_at=a.created_at AND newer.event_id<a.event_id))
-	ORDER BY a.event_id`, id, id, identifier, identifier, now.UnixMilli())
+	`+byCoordinate+` ORDER BY a.event_id`, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -203,6 +213,14 @@ func (s *SQLiteStore) ReapHydrationExpirations(ctx context.Context, now time.Tim
 		return err
 	}
 	return tx.Commit()
+}
+
+// PendingInitialHydration distinguishes first bootstrap from an existing view
+// explicitly suppressed while a replacement proves archive content.
+func (s *SQLiteStore) PendingInitialHydration(ctx context.Context, coordinate string) (bool, error) {
+	var pending bool
+	err := s.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM repo_lifecycle WHERE coordinate=? AND visibility='pending' AND active_announcement_id IS NULL)`, coordinate).Scan(&pending)
+	return pending, err
 }
 
 func (s *SQLiteStore) PendingHydration(ctx context.Context, coordinate string) (bool, error) {

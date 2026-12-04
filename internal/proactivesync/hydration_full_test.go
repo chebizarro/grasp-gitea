@@ -137,18 +137,52 @@ func TestGRASP02PendingFirstPush(t *testing.T) {
 	provision := provisioner.New(cfg, db, db, nil, gitea.NewClient(forge.URL, "fixture"), nil, nil, h.sync.logger)
 	h.SetAnnouncementProvisioner(provision.HandleParityAnnouncement)
 	apiServer.SetPendingGit(h.ServePendingGit)
+	apiServer.SetPendingGitLanding(h.PendingLanding)
+	if accepted, err := admission.Submit(ctx, repoadmission.Input{Event: ann}); accepted || err != nil {
+		t.Fatalf("expected announcement hold: %v %v", accepted, err)
+	}
 	local := filepath.Join(dir, "local")
-	fixtureGit(t, dir, "init", "-b", "main", local)
+	fixtureGit(t, dir, "clone", clone, local)
+	if got := fixtureGit(t, local, "for-each-ref"); got != "" {
+		t.Fatalf("pending clone contained refs: %s", got)
+	}
+	if _, err := os.Stat(admission.HydrationStage(ann.ID)); !os.IsNotExist(err) {
+		t.Fatalf("pending clone created staging: %v", err)
+	}
+	if got := fixtureGit(t, local, "branch", "--show-current"); got != "main" {
+		t.Fatalf("pending protocol v2 clone HEAD: %s", got)
+	}
+	for ev := range admission.Query(ctx, nostr.Filter{IDs: []nostr.ID{ann.ID}}, 1) {
+		t.Fatalf("held announcement was returned by REQ: %s", ev.ID)
+	}
+	if n, err := admission.Count(ctx, nostr.Filter{IDs: []nostr.ID{ann.ID}}); n != 0 || err != nil {
+		t.Fatalf("held announcement became visible: %d %v", n, err)
+	}
+	for _, tc := range []struct {
+		url  string
+		want int
+	}{
+		{clone, 200},
+		{clone + "/info/refs?service=git-receive-pack", 404},
+		{server.URL + "/" + mapping.Npub + "/unknown.git/info/refs?service=git-upload-pack", 404},
+	} {
+		resp, err := server.Client().Get(tc.url)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != tc.want {
+			t.Fatalf("%s: HTTP %d, want %d", tc.url, resp.StatusCode, tc.want)
+		}
+	}
 	commit := func(message string) string {
 		fixtureGit(t, local, "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "--allow-empty", "-m", message)
 		return fixtureGit(t, local, "rev-parse", "HEAD")
 	}
 	wrong, oid := commit("wrong initial target"), commit("signed initial target")
 	state := hydrationEvent(t, nostr.KindRepositoryState, clock(), nostr.Tag{"d", "repo"}, nostr.Tag{"refs/heads/main", oid})
-	for _, ev := range []nostr.Event{ann, state} {
-		if accepted, err := admission.Submit(ctx, repoadmission.Input{Event: ev}); accepted || err != nil {
-			t.Fatalf("expected hold for %d: %v %v", ev.Kind, accepted, err)
-		}
+	if accepted, err := admission.Submit(ctx, repoadmission.Input{Event: state}); accepted || err != nil {
+		t.Fatalf("expected state hold: %v %v", accepted, err)
 	}
 	if _, _, ok, err := admission.PendingGitOffer(ctx, nostrauthz.RepositoryCoordinate{OwnerPubkey: author.Hex(), RepoID: "repo"}); !ok || err != nil {
 		t.Fatalf("no staged receive offer: %v %v", ok, err)
@@ -158,9 +192,32 @@ func TestGRASP02PendingFirstPush(t *testing.T) {
 		t.Fatal(err)
 	}
 	resp.Body.Close()
-	if resp.StatusCode != 404 {
+	if resp.StatusCode != 200 {
 		t.Fatalf("held upload-pack HTTP %d", resp.StatusCode)
 	}
+	t.Run("PendingReadsDoNotConsumePushSlots", func(t *testing.T) {
+		for range cap(h.pendingReadSlots) {
+			h.pendingReadSlots <- struct{}{}
+		}
+		defer func() {
+			for range cap(h.pendingReadSlots) {
+				<-h.pendingReadSlots
+			}
+		}()
+		for _, tc := range []struct {
+			service string
+			status  int
+		}{{"upload", 503}, {"receive", 200}} {
+			resp, err := server.Client().Get(clone + "/info/refs?service=git-" + tc.service + "-pack")
+			if err != nil {
+				t.Fatal(err)
+			}
+			resp.Body.Close()
+			if resp.StatusCode != tc.status {
+				t.Fatalf("%s: HTTP %d, want %d", tc.service, resp.StatusCode, tc.status)
+			}
+		}
+	})
 	t.Run("BodyDoesNotHoldExecutionSlot", func(t *testing.T) {
 		stalled := stalledReceive{make(chan struct{}), make(chan struct{})}
 		request := httptest.NewRequest(http.MethodPost, clone+"/git-receive-pack", stalled)
@@ -220,6 +277,9 @@ func TestGRASP02PendingFirstPush(t *testing.T) {
 		t.Fatal("unsafe loopback clone or premature provisioning")
 	}
 	fixtureGit(t, local, "push", clone, "HEAD:refs/heads/main")
+	if got := fixtureGit(t, local, "ls-remote", clone); got != "" {
+		t.Fatalf("pending view leaked staged refs: %s", got)
+	}
 	for pass := range 4 {
 		rows, e := db.HydrationQueue(ctx, 1)
 		if e != nil {
@@ -253,6 +313,11 @@ func TestGRASP02PendingFirstPush(t *testing.T) {
 	}
 	if got := fixtureGit(t, dir, "--git-dir", path, "rev-parse", "refs/heads/main"); got != oid {
 		t.Fatalf("pushed tip = %s", got)
+	}
+	final := filepath.Join(dir, "verified-clone")
+	fixtureGit(t, dir, "clone", "--branch", "main", "file://"+path, final)
+	if got := fixtureGit(t, final, "rev-parse", "HEAD"); got != oid {
+		t.Fatalf("verified clone tip: %s", got)
 	}
 	if relayReads.Load() != 0 || giteaAttempts.Load() != 2 {
 		t.Fatalf("due provisioning made relay calls or skipped recovery: relay=%d provision=%d", relayReads.Load(), giteaAttempts.Load())

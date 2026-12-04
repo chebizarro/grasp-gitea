@@ -727,6 +727,7 @@ func main() {
 	}
 	if hydrator != nil {
 		apiServer.SetPendingGit(hydrator.ServePendingGit)
+		apiServer.SetPendingGitLanding(hydrator.PendingLanding)
 	}
 	apiServer.SetPolicyStore(policies)
 	apiServer.SetAffiliationStore(sharedStore)

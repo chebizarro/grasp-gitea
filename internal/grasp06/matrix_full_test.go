@@ -304,7 +304,7 @@ func TestGRASP06SubmissionMatrix(t *testing.T) {
 		t.Fatal(err)
 	}
 	c := coord("hosted")
-	m := store.Mapping{Npub: nip19.EncodeNpub(pub(2)), Pubkey: c.OwnerPubkey, RepoID: c.RepoID, Owner: "org", RepoName: "repo", GiteaRepoID: 1, HookInstalled: true}
+	m := store.Mapping{Npub: nip19.EncodeNpub(pub(2)), Pubkey: c.OwnerPubkey, RepoID: c.RepoID, Owner: "org", RepoName: "Repo", GiteaRepoID: 1, HookInstalled: true}
 	if err := db.UpsertMapping(ctx, m); err != nil {
 		t.Fatal(err)
 	}

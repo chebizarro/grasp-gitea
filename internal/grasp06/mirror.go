@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"path/filepath"
+	"strings"
 
 	"github.com/sharegap/grasp-gitea/internal/repoadmission"
 )
@@ -62,7 +63,10 @@ func (s *Service) Mirror(ctx context.Context, item repoadmission.FeedItem, repos
 		if err != nil || !visible || !writable {
 			return err
 		}
-		path := filepath.Join(repositories, mapping.Owner, mapping.RepoName+".git")
+		// Gitea stores the physical owner and repository in lower case even
+		// when its API retains the display name. This is not an alias for
+		// a contributor identifier, whose spelling remains exact.
+		path := filepath.Join(repositories, strings.ToLower(mapping.Owner), strings.ToLower(mapping.RepoName)+".git")
 		if err = realDir(filepath.Dir(path), false); err != nil {
 			return err
 		}
