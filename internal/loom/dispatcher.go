@@ -70,6 +70,7 @@ type DispatchStore interface {
 }
 
 type DispatcherConfig struct {
+	SharedClaims       *store.CIClaims
 	Enabled            bool
 	MaxDuration        time.Duration
 	CommandTemplate    string
@@ -84,6 +85,7 @@ type DispatcherConfig struct {
 }
 
 type Dispatcher struct {
+	sharedClaims    *store.CIClaims
 	enabled         bool
 	maxDuration     time.Duration
 	commandTemplate string
@@ -129,8 +131,9 @@ func NewDispatcher(cfg DispatcherConfig, pool *WorkerPool, st DispatchStore, sig
 		wallet = wallets[0]
 	}
 	d := &Dispatcher{
-		enabled:     cfg.Enabled && pool != nil && st != nil && signer != nil && len(cfg.RelayURLs) > 0,
-		maxDuration: cfg.MaxDuration, commandTemplate: strings.TrimSpace(cfg.CommandTemplate),
+		sharedClaims: cfg.SharedClaims,
+		enabled:      cfg.Enabled && pool != nil && st != nil && signer != nil && len(cfg.RelayURLs) > 0,
+		maxDuration:  cfg.MaxDuration, commandTemplate: strings.TrimSpace(cfg.CommandTemplate),
 		paymentToken: strings.TrimSpace(cfg.StaticPaymentToken), contextPrefix: cfg.ContextPrefix,
 		paymentMode: mode, mintURL: strings.TrimSpace(cfg.MintURL), maxPayment: cfg.MaxPayment, wallet: wallet,
 		relayURLs: append([]string(nil), cfg.RelayURLs...), ttl: cfg.JobTTL, maxJobs: cfg.MaxJobs,
@@ -170,7 +173,28 @@ func (d *Dispatcher) Dispatch(ctx context.Context, req DispatchRequest) (handled
 	}
 
 	now := time.Now().UTC()
-	workerPub, paymentToken, err := d.preparePayment(ctx, key, now)
+	claim := func() error {
+		if d.sharedClaims == nil {
+			return nil
+		}
+		coordinate := req.OwnerPubkey + ":" + req.RepoID
+		won, err := d.sharedClaims.Claim(ctx, store.CIClaim{
+			RunID: key, Key: store.LegacyCIKey(coordinate, req.SourceEventID, req.CommitSHA, req.WorkflowPath, req.Trigger),
+			Coordinate: coordinate, TriggerID: req.SourceEventID, Commit: req.CommitSHA, Workflow: req.WorkflowPath,
+			Backend: "legacy-loom", Document: `{"schema_version":1}`,
+		})
+		if err != nil {
+			return err
+		}
+		if !won {
+			return errLoomClaimOwned
+		}
+		return nil
+	}
+	workerPub, paymentToken, err := d.preparePayment(ctx, key, now, claim)
+	if errors.Is(err, errLoomClaimOwned) {
+		return true, nil
+	}
 	if errors.Is(err, errNoLoomWorker) {
 		return false, nil
 	}
@@ -203,11 +227,16 @@ func (d *Dispatcher) Dispatch(ctx context.Context, req DispatchRequest) (handled
 	return true, d.publishAttempt(ctx, stored)
 }
 
-func (d *Dispatcher) preparePayment(ctx context.Context, key string, now time.Time) (string, string, error) {
+var errLoomClaimOwned = errors.New("legacy workflow already has an execution owner")
+
+func (d *Dispatcher) preparePayment(ctx context.Context, key string, now time.Time, claim func() error) (string, string, error) {
 	if d.paymentMode != "cashu" {
 		worker, ok := d.pool.Select(now, d.maxDuration, d.paymentToken != "")
 		if !ok {
 			return "", "", errNoLoomWorker
+		}
+		if err := claim(); err != nil {
+			return "", "", err
 		}
 		return worker.Event.PubKey.Hex(), d.paymentToken, nil
 	}
@@ -215,6 +244,9 @@ func (d *Dispatcher) preparePayment(ctx context.Context, key string, now time.Ti
 	if spend, err := d.store.GetLoomCashuSpend(ctx, key); err == nil {
 		if spend.State != "ready" || spend.Token == "" {
 			return "", "", fmt.Errorf("Cashu spend %s is reserved without a durable token; refusing a second payment", key)
+		}
+		if err := claim(); err != nil {
+			return "", "", err
 		}
 		return spend.WorkerPub, spend.Token, nil
 	} else if !errors.Is(err, sql.ErrNoRows) {
@@ -232,6 +264,9 @@ func (d *Dispatcher) preparePayment(ctx context.Context, key string, now time.Ti
 	}
 	if amount > d.maxPayment {
 		return "", "", fmt.Errorf("Cashu payment %d exceeds configured per-job maximum %d", amount, d.maxPayment)
+	}
+	if err := claim(); err != nil {
+		return "", "", err
 	}
 	spend, claimed, err := d.store.ReserveLoomCashuSpend(ctx, store.LoomCashuSpend{
 		DispatchKey: key, WorkerPub: worker.Event.PubKey.Hex(), WorkerAdID: worker.Event.ID.Hex(), MintURL: mustNormalizeMint(d.mintURL),

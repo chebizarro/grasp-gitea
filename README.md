@@ -35,6 +35,8 @@ HTTP without ever holding Gitea credentials.
   - hardened compose overlay (`deploy/docker-compose.hardening.yml`)
   - full-proxy compose overlay (`deploy/docker-compose.fullproxy.yml`)
 - experimental Hive-CI trigger/execution path for owner-authored workflows; the standard image does **not** bundle `act` or a container runtime, so operators must explicitly provide `HIVE_CI_ACT_PATH` and its runtime before enabling it
+
+`GRASP_CI_STATE_MODE=single` (default) supports one executing bridge. Before enabling multiple executing bridges, stop legacy CI admission and drain in-flight work, then configure `GRASP_CI_STATE_MODE=shared` on all of them against the same Postgres database. Do not replay pre-cutover triggers into a fresh shared ledger. Shared claims prevent duplicate starts; they do not make the legacy Loom job, wallet, or Gitea delivery stores shared. Keep those stores with their original bridge. An expired local claim is recovered with its recorded outcome, or reported as unknown if no outcome was retained. A Loom claim with an ambiguous dispatch or payment is not reassigned or retried locally.
 - admin API:
   - `GET /health` (liveness only)
   - `GET /ready` (readiness: store, plus Gitea reachability in full-proxy mode; unauthenticated, for healthchecks)

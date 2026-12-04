@@ -499,8 +499,17 @@ func main() {
 			defer loomWallet.Close()
 		}
 	}
+	var ciClaims *store.CIClaims
+	if cfg.GRASPCIStateMode == "shared" {
+		if postgresStore == nil {
+			logger.Error("shared CI execution requires Postgres")
+			os.Exit(1)
+		}
+		ciClaims = postgresStore.CIClaims()
+	}
 	loomDispatcher := loom.NewDispatcher(loom.DispatcherConfig{
-		Enabled: remoteRequested, MaxDuration: cfg.LoomJobMaxDuration,
+		SharedClaims: ciClaims,
+		Enabled:      remoteRequested, MaxDuration: cfg.LoomJobMaxDuration,
 		CommandTemplate: cfg.LoomJobCmdTemplate, StaticPaymentToken: cfg.LoomStaticPaymentToken,
 		PaymentMode: cfg.LoomPaymentMode, MintURL: cfg.LoomMintURL, MaxPayment: cfg.LoomCashuMaxPayment,
 		ContextPrefix: cfg.LoomStatusContextPrefix, RelayURLs: loomRelayURLs,
@@ -522,6 +531,7 @@ func main() {
 		RunTimeout:    cfg.HiveCIRunTimeout,
 		MaxConcurrent: cfg.HiveCIMaxConcurrent,
 	}, st, cfg.GiteaRepositoriesDir, logger)
+	hiveRunner.SetSharedClaims(ciClaims)
 	hiveRunner.SetPolicyStore(policies)
 	hiveRunner.SetStatusSink(statusSink, cfg.LoomStatusContextPrefix)
 	hiveRunner.SetWorkflowAuthorizer(proactiveSyncSvc)

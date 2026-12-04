@@ -487,3 +487,52 @@ func TestDispatcherCreatesTriggerSpanAndStampsTraceparent(t *testing.T) {
 		t.Fatalf("trigger span parent/trace = %s/%s, want %s/%s", triggerSpan.Parent().SpanID(), triggerSpan.SpanContext().TraceID(), parent.SpanContext().SpanID(), parent.SpanContext().TraceID())
 	}
 }
+
+func TestDispatchersShareExecutionClaim(t *testing.T) {
+	ctx := context.Background()
+	open := func() *store.SQLiteStore {
+		st, err := store.Open(filepath.Join(t.TempDir(), "loom.db"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { st.Close() })
+		return st
+	}
+	ledger := open()
+	worker, operator := nostr.Generate(), nostr.Generate()
+	now := time.Now().UTC()
+	pool := NewWorkerPool(WorkerPoolConfig{Allowlist: []string{worker.Public().Hex()}, AdTTL: time.Hour})
+	if err := pool.HandleEvent(signedWorkerAd(t, worker, now, "act", "0"), now); err != nil {
+		t.Fatal(err)
+	}
+	publications := make(chan nostr.Kind, 8)
+	makeDispatcher := func() *Dispatcher {
+		d := NewDispatcher(DispatcherConfig{Enabled: true, RelayURLs: []string{"wss://relay.invalid"}, SharedClaims: ledger.CIClaims()}, pool, open(), testDispatchSigner{operator}, nil)
+		d.publish = func(_ context.Context, ev *nostr.Event) error { publications <- ev.Kind; return nil }
+		return d
+	}
+	a, b := makeDispatcher(), makeDispatcher()
+	start := make(chan struct{})
+	type result struct {
+		handled bool
+		err     error
+	}
+	results := make(chan result, 2)
+	req := testDispatchRequest(operator.Public().Hex())
+	for _, d := range []*Dispatcher{a, b} {
+		go func() { <-start; handled, err := d.Dispatch(ctx, req); results <- result{handled, err} }()
+	}
+	close(start)
+	for range 2 {
+		r := <-results
+		if !r.handled || r.err != nil {
+			t.Errorf("dispatch = %+v", r)
+		}
+	}
+	if len(publications) != 2 {
+		t.Fatalf("expected one signed event pair, got %d publications", len(publications))
+	}
+	if first, second := <-publications, <-publications; first != relay.KindHiveWorkflowRun || second != relay.KindLoomJobRequest {
+		t.Fatalf("publication kinds = %d, %d", first, second)
+	}
+}
