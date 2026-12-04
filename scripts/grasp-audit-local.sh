@@ -27,22 +27,34 @@ stop_group() {
  local pid=$1
  [[ -n $pid ]] || return 0
  kill -TERM -- "-$pid" 2>/dev/null || kill -TERM "$pid" 2>/dev/null || :
+ # Let compilers, hooks and other descendants stop before deleting their
+ # working tree. Do not wait indefinitely for a child that ignores TERM.
+ python3 - "$pid" <<'PY'
+import os, signal, sys, time
+pid = int(sys.argv[1])
+deadline = time.monotonic() + 2
+try:
+    while time.monotonic() < deadline:
+        os.killpg(pid, 0)
+        time.sleep(0.025)
+    os.killpg(pid, signal.SIGKILL)
+except ProcessLookupError:
+    pass
+PY
  wait "$pid" 2>/dev/null || :
- # Discard descendants that outlived their leader.
- kill -KILL -- "-$pid" 2>/dev/null || :
 }
 cleanup() {
  local rc=$?
  trap - EXIT
  trap '' INT TERM HUP
- docker rm -fv "$builder" "$forge" >/dev/null 2>&1 || :
  stop_group "$child_pid"
  stop_group "$bridge_pid"
+ docker rm -fv "$builder" "$forge" >/dev/null 2>&1 || :
  local remaining
  if remaining=$(docker ps -aq --filter "label=$label" 2>/dev/null) && [[ -n $remaining ]]; then
   printf 'cleanup could not remove task containers: %s\n' "$remaining" >&2
  fi
- python3 - "$run" <<'PY'
+ python3 - "$run" <<'PY' || printf 'cleanup could not remove temporary tree: %s\n' "$run" >&2
 import pathlib, shutil, sys
 p = pathlib.Path(sys.argv[1])
 if not p.is_absolute() or not p.name.startswith('grasp-audit-local.'):
