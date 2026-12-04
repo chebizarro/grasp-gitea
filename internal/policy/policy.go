@@ -370,6 +370,9 @@ func (s *Store) validate(doc Document) error {
 	if doc.ProfileSync.Enabled && s.boot.GiteaAdminUser == "" {
 		return errors.New("profile_sync.enabled requires immutable GITEA_ADMIN_USER")
 	}
+	if s.boot.GRASP05Enabled && !doc.FullProxy.Enabled {
+		return errors.New("full_proxy.enabled is required for GRASP-05 read-only repository administration")
+	}
 	if s.boot.BridgeTokensEnabled && !doc.FullProxy.Enabled {
 		return errors.New("full_proxy.enabled is required while bridge tokens are enabled")
 	}

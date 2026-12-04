@@ -120,8 +120,6 @@ func (i *Installer) renderHook(npub, repoID string, migrationAware bool) (string
 	}
 	if i.archiveAccess {
 		guard += archiveHookExport
-	} else {
-		guard += "unset GRASP_HOOK_ARCHIVE_ACCESS\n"
 	}
 	return fmt.Sprintf("#!/bin/sh\n%sexport GRASP_HOOK_RELAY_URL='%s'\nexport GRASP_REPO_NPUB='%s'\nexport GRASP_REPO_ID='%s'\nexec '%s' \"$@\"\n", guard, hookRelayURL, npub, repoID, i.hookBinaryPath), nil
 }

@@ -263,6 +263,17 @@ func (p *subscriptionPlanner) run(ctx context.Context, self []string) error {
 				}
 			}
 			mu.Lock()
+			if item.Visible && strings.HasPrefix(item.TransitionID, "relist:") {
+				coord := item.Coordinate.String()
+				if err := p.admission.WalkVisibleCoordinates(ctx, nostr.Filter{Kinds: anchorKinds}, func(anchor nostr.Event, c string) {
+					if c == coord {
+						index[anchor.ID.Hex()] = acceptedTarget{anchor, c}
+					}
+				}); err != nil {
+					mu.Unlock()
+					return err
+				}
+			}
 			_, known := index[item.EventID]
 			_, knownMailbox := mailboxIndex[item.EventID]
 			delete(index, item.EventID)

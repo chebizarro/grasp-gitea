@@ -245,7 +245,9 @@ func startEmbeddedRelay(ctx context.Context, cfg config.Config, policies *policy
 			return err
 		}
 		return provision.WithRepositoryPlacement(owner, c.RepoID, fn)
-	}, repoadmission.WithHydration(cfg.GRASP02Enabled), repoadmission.WithHydrationStaging(filepath.Join(filepath.Dir(cfg.DBPath), "git-hydration")), repoadmission.WithMailboxRepositoryPolicy(rules.MailboxRepositoryEligible))
+	}, repoadmission.WithHydration(cfg.GRASP02Enabled), repoadmission.WithHydrationStaging(filepath.Join(filepath.Dir(cfg.DBPath), "git-hydration")),
+		repoadmission.WithMailboxRepositoryPolicy(rules.MailboxRepositoryEligible),
+		repoadmission.WithArchiveTransition(provision.ApplyArchiveTransition), repoadmission.WithArchiveReserve(provision.ChargeArchive))
 	legacy := rules
 	legacy.Query = func(_ context.Context, f nostr.Filter, limit int) iter.Seq[nostr.Event] {
 		return db.QueryEvents(f, limit)
@@ -284,6 +286,11 @@ func startEmbeddedRelay(ctx context.Context, cfg config.Config, policies *policy
 		ticker := time.NewTicker(30 * time.Second)
 		defer ticker.Stop()
 		for {
+			if cfg.GRASP05Enabled {
+				if err := admission.Recover(workerCtx); err != nil && workerCtx.Err() == nil {
+					logger.Warn("retry archive admission intents", "error", err)
+				}
+			}
 			if err := admission.Promote(workerCtx, func(ev nostr.Event) { r.BroadcastEvent(ev) }); err != nil && workerCtx.Err() == nil {
 				logger.Warn("purgatory sweep failed", "error", err)
 			}

@@ -204,6 +204,14 @@ func (h *Hydrator) hydrateAnnouncement(ctx context.Context, job store.HydrationW
 	// such a state is available, one advertised tip is enough to prove content.
 	wants := purgatory.RequiredSHAs(&state.Event)
 	sources := append(tagValues(state.Event.Tags, "clone"), tagValues(ev.Tags, "clone")...)
+	eligibility, err := h.admission.CurrentGitDemand(ctx, a)
+	if err != nil {
+		return retry(), false, err
+	}
+	if len(eligibility.ArchiveSources) > 0 {
+		sources = eligibility.ArchiveSources
+	}
+	hasProof := func() bool { return repoadmission.HasArchiveProof(ctx, stage, eligibility.ArchiveSources) }
 	stageTip := func() string { return h.stageContent(ctx, stage) }
 	authorize := func(ctx context.Context, source string) error {
 		current, ann, err := h.admission.CurrentHeldAnnouncement(ctx, a.ID)
@@ -212,6 +220,19 @@ func (h *Hydrator) hydrateAnnouncement(ctx context.Context, job store.HydrationW
 		}
 		if current.SoftExpired || !current.Expires.After(h.now()) {
 			return errors.New("announcement stage expired")
+		}
+		fresh, err := h.admission.CurrentGitDemand(ctx, a)
+		if err != nil {
+			return err
+		}
+		if !slices.Equal(fresh.ArchiveSources, eligibility.ArchiveSources) {
+			return errors.New("archive source policy changed during hydration")
+		}
+		if len(fresh.ArchiveSources) > 0 {
+			if source == "" && repoadmission.HasArchiveProof(ctx, stage, fresh.ArchiveSources) || source != "" && slices.Contains(fresh.ArchiveSources, source) {
+				return nil
+			}
+			return errors.New("approved archive clone source has not proved repository data")
 		}
 		if source == "" || slices.Contains(tagValues(ann.Tags, "clone"), source) {
 			return nil
@@ -228,10 +249,12 @@ func (h *Hydrator) hydrateAnnouncement(ctx context.Context, job store.HydrationW
 		}
 		return errors.New("announcement clone source no longer authorized")
 	}
-	complete := func() bool { return (len(wants) > 0 || stageTip() != "") && len(h.missing(ctx, stage, wants)) == 0 }
+	complete := func() bool {
+		return hasProof() && (len(wants) > 0 || stageTip() != "") && len(h.missing(ctx, stage, wants)) == 0
+	}
 	runGitWaves(ctx, boundedSources(sources, job.Attempts), func(ctx context.Context, source string) {
 		missing := h.missing(ctx, stage, wants)
-		if len(wants) > 0 && len(missing) == 0 {
+		if len(wants) > 0 && len(missing) == 0 && hasProof() {
 			return
 		}
 		_ = h.git.pass(ctx, source, missing, func() error { return authorize(ctx, source) }, func(objects string, oids []string) error {
@@ -255,6 +278,11 @@ func (h *Hydrator) hydrateAnnouncement(ctx context.Context, job store.HydrationW
 				if len(h.missing(ctx, stage, []string{oid})) > 0 {
 					continue
 				}
+				if len(eligibility.ArchiveSources) > 0 {
+					if _, err := hydrationGit(ctx, h.sync.logger, stage, gitOutputLimit, "update-ref", repoadmission.ArchiveProofRef(source), oid); err != nil {
+						return err
+					}
+				}
 				_, err := hydrationGit(ctx, h.sync.logger, stage, gitOutputLimit, "update-ref", repoadmission.HydrationContentRef, oid)
 				return err
 			}
@@ -266,11 +294,16 @@ func (h *Hydrator) hydrateAnnouncement(ctx context.Context, job store.HydrationW
 			return retry(), false, err
 		}
 	}
-	if stageTip() == "" {
+	if stageTip() == "" || !hasProof() {
 		return retry(), false, nil
 	}
 	if err := authorize(ctx, ""); err != nil {
 		return retry(), false, err
+	}
+	if eligibility.Disposition == "archive" && h.archive != nil {
+		if err := h.archive.ChargeArchive(ctx, job.Coordinate, eligibility.RepoPath, filepath.Join(stage, "objects"), true); err != nil {
+			return retry(), false, err
+		}
 	}
 	if err := h.provision(ctx, &ev, a.Source); err != nil {
 		return retry(), false, err
@@ -282,6 +315,11 @@ func (h *Hydrator) hydrateAnnouncement(ctx context.Context, job store.HydrationW
 	if err := h.admission.WithGitDestination(ctx, demand, func(path string) error {
 		stageLock.Lock()
 		defer stageLock.Unlock()
+		if demand.Disposition == "archive" && h.archive != nil {
+			if err := h.archive.ChargeArchive(ctx, job.Coordinate, path, filepath.Join(stage, "objects"), true); err != nil {
+				return err
+			}
+		}
 		return installJobObjects(ctx, filepath.Join(stage, "objects"), filepath.Join(path, "objects"))
 	}); err != nil {
 		return retry(), false, err

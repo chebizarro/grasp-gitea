@@ -18,6 +18,40 @@ func marker(dir, owner, repo string) string {
 	return filepath.Join(dir, fmt.Sprintf("%x", sha256.Sum256([]byte(key))))
 }
 
+func Owned(dir, owner, repo, coordinate string) (bool, error) {
+	raw, err := os.ReadFile(marker(dir, owner, repo))
+	if os.IsNotExist(err) {
+		return false, nil
+	}
+	return err == nil && string(raw) == coordinate, err
+}
+
+func CoordinatePending(dir, coord string) (bool, error) {
+	entries, err := os.ReadDir(dir)
+	if os.IsNotExist(err) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	for _, entry := range entries {
+		if strings.HasPrefix(entry.Name(), ".") {
+			continue
+		}
+		body, err := os.ReadFile(filepath.Join(dir, entry.Name()))
+		if os.IsNotExist(err) {
+			continue
+		}
+		if err != nil {
+			return false, err
+		}
+		if string(body) == coord {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
 func Pending(dir, owner, repo string) (bool, error) {
 	_, err := os.Lstat(marker(dir, owner, repo))
 	if os.IsNotExist(err) {

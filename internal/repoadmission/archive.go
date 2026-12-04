@@ -2,14 +2,29 @@ package repoadmission
 
 import (
 	"context"
+	"crypto/sha256"
+	"fmt"
 	"net/url"
+	"os/exec"
 	"slices"
 
 	"fiatjaf.com/nostr"
+	"fiatjaf.com/nostr/nip19"
 	"github.com/sharegap/grasp-gitea/internal/config"
 	"github.com/sharegap/grasp-gitea/internal/nostrauthz"
 	"github.com/sharegap/grasp-gitea/internal/nostrverify"
+	"github.com/sharegap/grasp-gitea/internal/store"
 )
+
+// WithArchiveTransition installs the idempotent Gitea half of the journaled
+// transition. Recovery runs it again if the process exits before finalization.
+func WithArchiveTransition(fn func(context.Context, store.AdmissionRecord) error) Option {
+	return func(s *Service) { s.archiveTransition = fn }
+}
+
+func WithArchiveReserve(fn func(context.Context, string, string, string, bool) error) Option {
+	return func(s *Service) { s.archiveReserve = fn }
+}
 
 func (s *Service) ArchiveAccessEnabled() bool { return s.ledger.ArchiveAccessEnabled() }
 
@@ -22,6 +37,15 @@ func (p Rules) archiveLists() config.ArchiveLists {
 		return p.ArchiveLists()
 	}
 	return config.ArchiveLists{Blacklist: p.Config.GRASPRepoBlacklist, Whitelist: p.Config.GRASPArchiveWhitelist, Services: p.Config.GRASPArchiveServices}
+}
+
+func matchesLegacyCoordinate(entries []string, c nostrauthz.RepositoryCoordinate) bool {
+	pk, err := nostr.PubKeyFromHex(c.OwnerPubkey)
+	if err != nil {
+		return false
+	}
+	npub := nip19.EncodeNpub(pk)
+	return slices.Contains(entries, npub) || slices.Contains(entries, npub+"/"+c.RepoID) || slices.Contains(entries, c.RepoID)
 }
 
 func ArchiveBlacklist(lists func() config.ArchiveLists) func(string) bool {
@@ -40,8 +64,11 @@ func (p Rules) announcementDisposition(ctx context.Context, ev nostr.Event, c no
 			return "maintainer", nil
 		}
 		lists := p.archiveLists()
-		if p.Config.GRASPArchiveAll || matchesCoordinate(lists.Whitelist, c) || archiveServiceMatch(ev, lists.Services) {
+		if p.Config.GRASPArchiveAll || matchesCoordinate(lists.Whitelist, c) || len(archiveServiceSources(ev, lists.Services)) != 0 {
 			return "archive", nil
+		}
+		if p.currentListed(ctx, ev) {
+			return "delisted", nil
 		}
 	}
 	return "", rejected("blocked: announcement does not list this service")
@@ -53,16 +80,10 @@ func (p Rules) listedMaintainer(ctx context.Context, ev nostr.Event) bool {
 	if p.Query == nil || p.Listed == nil {
 		return false
 	}
-	f := nostr.Filter{Kinds: []nostr.Kind{nostr.KindRepositoryAnnouncement}, Tags: nostr.TagMap{"d": {ev.Tags.GetD()}}}
-	// A de-listing replacement cannot inherit write access through another
-	// root's maintainer tag. It must independently qualify for archive.
-	self := f
-	self.Authors = []nostr.PubKey{ev.PubKey}
-	for prior := range p.Query(ctx, self, 1) {
-		if self.Matches(prior) && p.Listed(prior) && nostrverify.ValidateEventIDAndSignature(&prior) == nil {
-			return false
-		}
+	if p.currentListed(ctx, ev) {
+		return false
 	}
+	f := nostr.Filter{Kinds: []nostr.Kind{nostr.KindRepositoryAnnouncement}, Tags: nostr.TagMap{"d": {ev.Tags.GetD()}}}
 	for root := range p.Query(ctx, f, 500) {
 		if root.PubKey == ev.PubKey || !f.Matches(root) || !p.Listed(root) || nostrverify.ValidateEventIDAndSignature(&root) != nil {
 			continue
@@ -79,20 +100,59 @@ func (p Rules) listedMaintainer(ctx context.Context, ev nostr.Event) bool {
 	return false
 }
 
-func archiveServiceMatch(ev nostr.Event, services []string) bool {
-	if len(services) == 0 {
+func (p Rules) currentListed(ctx context.Context, ev nostr.Event) bool {
+	if p.Query == nil || p.Listed == nil {
 		return false
 	}
+	f := nostr.Filter{Kinds: []nostr.Kind{nostr.KindRepositoryAnnouncement}, Authors: []nostr.PubKey{ev.PubKey}, Tags: nostr.TagMap{"d": {ev.Tags.GetD()}}}
+	for prior := range p.Query(ctx, f, 1) {
+		if f.Matches(prior) && p.Listed(prior) && nostrverify.ValidateEventIDAndSignature(&prior) == nil {
+			return true
+		}
+	}
+	return false
+}
+
+func (p Rules) archiveProofSources(ev nostr.Event, c nostrauthz.RepositoryCoordinate) []string {
+	lists := p.archiveLists()
+	if p.Config.GRASPArchiveAll || matchesCoordinate(lists.Whitelist, c) {
+		return nil
+	}
+	return archiveServiceSources(ev, lists.Services)
+}
+
+func ArchiveProofRef(source string) string {
+	return fmt.Sprintf("refs/grasp-hydration/archive-proof/%x", sha256.Sum256([]byte(source)))
+}
+
+func HasArchiveProof(ctx context.Context, stage string, sources []string) bool {
+	if len(sources) == 0 {
+		return true
+	}
+	for _, source := range sources {
+		if exec.CommandContext(ctx, "git", "--git-dir", stage, "rev-parse", "--verify", ArchiveProofRef(source)+"^{object}").Run() == nil {
+			return true
+		}
+	}
+	return false
+}
+
+func archiveServiceSources(ev nostr.Event, services []string) []string {
+	if len(services) == 0 {
+		return nil
+	}
+	path := "/" + nip19.EncodeNpub(ev.PubKey) + "/" + url.PathEscape(ev.Tags.GetD()) + ".git"
+	var matched []string
 	for _, tag := range ev.Tags {
 		if len(tag) < 2 || tag[0] != "clone" {
 			continue
 		}
 		for _, raw := range tag[1:] {
 			u, err := url.Parse(raw)
-			if err == nil && u.User == nil && (u.Scheme == "https" || u.Scheme == "http") && slices.Contains(services, config.ArchiveServiceHostname(u.Hostname())) {
-				return true
+			if err == nil && u.User == nil && u.RawQuery == "" && !u.ForceQuery && u.Fragment == "" && u.EscapedPath() == path && (u.Scheme == "https" || u.Scheme == "http") && slices.Contains(services, config.ArchiveServiceHostname(u.Hostname())) {
+				matched = append(matched, raw)
 			}
 		}
 	}
-	return false
+	return matched
 }

@@ -186,7 +186,7 @@ func (s *Service) PendingGitOffer(ctx context.Context, coordinate nostrauthz.Rep
 const HydrationContentRef = "refs/grasp-hydration/content"
 
 func (s *Service) announcementGitReady(ctx context.Context, d Decision) bool {
-	if d.RepoPath == "" {
+	if d.RepoPath == "" || !HasArchiveProof(ctx, s.HydrationStage(d.input.Event.ID), d.ArchiveSources) {
 		return false
 	}
 	if out, err := exec.CommandContext(ctx, "git", "--git-dir", d.RepoPath, "for-each-ref", "--count=1", "--format=%(objectname)", "refs/heads/", "refs/tags/", "refs/nostr/").Output(); err == nil && s.objectType(ctx, d.RepoPath, strings.TrimSpace(string(out))) != "" {
@@ -268,6 +268,8 @@ func HydrationDue(origin Origin, receivedAt time.Time) time.Time {
 }
 
 type GitDemand struct {
+	ArchiveSources      []string
+	Disposition         string
 	Event               nostr.Event
 	Coordinate          nostrauthz.RepositoryCoordinate
 	RepoPath            string
@@ -318,7 +320,7 @@ func (s *Service) CurrentGitDemand(ctx context.Context, a store.AdmissionRecord)
 	if key(d.Coordinate) != a.Coordinate {
 		return GitDemand{}, rejected("hydration coordinate changed")
 	}
-	return GitDemand{Event: ev, Coordinate: d.Coordinate, RepoPath: d.RepoPath, Generation: d.PlacementGeneration, Held: held, Origin: origin, ReceivedAt: received, SourceRelay: a.Source, PendingAnnouncement: d.pendingAnnouncement}, nil
+	return GitDemand{ArchiveSources: d.ArchiveSources, Disposition: d.Disposition, Event: ev, Coordinate: d.Coordinate, RepoPath: d.RepoPath, Generation: d.PlacementGeneration, Held: held, Origin: origin, ReceivedAt: received, SourceRelay: a.Source, PendingAnnouncement: d.pendingAnnouncement}, nil
 }
 
 // WithGitDestination is the local installation gate, not the fetch gate.

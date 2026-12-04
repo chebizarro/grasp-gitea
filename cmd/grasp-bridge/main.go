@@ -416,7 +416,15 @@ func main() {
 	}
 
 	if err := refreshArchiveHooks(context.Background(), cfg.GRASP05Enabled, st, hookInstaller); err != nil {
-		logger.Error("failed to install archive access guard", "error", err)
+		if !errors.Is(err, errArchiveHooksIncomplete) {
+			logger.Error("failed to install archive access guard", "error", err)
+			os.Exit(1)
+		}
+		logger.Warn("archive access unavailable for incomplete mappings", "error", err)
+	}
+
+	if err := provisionerSvc.ConfigureArchiveBudget(context.Background()); err != nil {
+		logger.Error("archive capacity ledger unavailable", "error", err)
 		os.Exit(1)
 	}
 
@@ -487,12 +495,9 @@ func main() {
 			logger.Error("GRASP-02 cannot run without embedded admission")
 			os.Exit(1)
 		}
-		hydrator = proactivesync.NewHydrator(proactiveSyncSvc, admission, st, cfg.ProactiveSyncInterval)
-		hydrator.SetAnnouncementProvisioner(hydrationProvisioner(cfg.GRASP05Enabled, provisionerSvc, admission))
-		hydrator.SetReady(profiles.git.Store)
+		hydrator = newParityHydrator(cfg, proactiveSyncSvc, admission, st, provisionerSvc, profiles)
 		if cfg.GRASP05Enabled {
 			go notifyArchivePolicyChanges(ctx, policies, admission, st, logger)
-			profiles.archive.Store(true)
 		}
 	}
 	go func() {

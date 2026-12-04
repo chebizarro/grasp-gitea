@@ -43,8 +43,9 @@ func TestGRASP05ArchiveAdmission(t *testing.T) {
 
 func testArchiveDisposition(t *testing.T) {
 	now := time.Now()
-	ann := hydrationEvent(t, nostr.KindRepositoryAnnouncement, now, nostr.Tag{"d", "repo"}, nostr.Tag{"clone", "https://MiRrOr.Example.:443/path.git"})
-	npub := nip19.EncodeNpub(ann.PubKey)
+	identity := hydrationEvent(t, nostr.KindRepositoryAnnouncement, now)
+	npub := nip19.EncodeNpub(identity.PubKey)
+	ann := hydrationEvent(t, nostr.KindRepositoryAnnouncement, now, nostr.Tag{"d", "repo"}, nostr.Tag{"clone", "https://MiRrOr.Example.:443/" + npub + "/repo.git"})
 	root := nostr.Event{Kind: nostr.KindRepositoryAnnouncement, CreatedAt: ann.CreatedAt, Tags: nostr.Tags{{"d", "repo"}, {"maintainers", ann.PubKey.Hex()}}}
 	if err := root.Sign([32]byte{31: 18}); err != nil {
 		t.Fatal(err)
@@ -116,10 +117,16 @@ func testArchiveDisposition(t *testing.T) {
 		if repoadmission.ArchiveBlacklist(rules.ArchiveLists)(c.String()) {
 			t.Fatal("live owner blacklist matched another owner's identifier")
 		}
+		rules.Config.GRASP05Enabled = false
+		rules.Config.GRASPRepoBlacklist = lists.Blacklist
+		if _, err := rules.Evaluate(t.Context(), repoadmission.Input{Event: lookalike}); err == nil || !strings.Contains(err.Error(), "blacklisted") {
+			t.Fatalf("W5-off blacklist matcher changed: %v", err)
+		}
 	})
 }
 
 func testArchiveHydration(t *testing.T) {
+	const identifier = "Repo"
 	ctx, cancel := context.WithTimeout(t.Context(), 45*time.Second)
 	defer cancel()
 	dir := t.TempDir()
@@ -151,6 +158,7 @@ func testArchiveHydration(t *testing.T) {
 	clock := func() time.Time { return time.UnixMilli(simulated.Load()) }
 	gitURL := peer.URL + "/peer.git"
 	subscribed, disconnected := make(chan struct{}, 1), make(chan struct{}, 1)
+	connected := make(chan struct{}, 1)
 	var retained atomic.Pointer[nostr.Event]
 	signal := func(ch chan struct{}) {
 		select {
@@ -169,6 +177,7 @@ func testArchiveHydration(t *testing.T) {
 			return
 		}
 		defer conn.CloseNow()
+		signal(connected)
 		defer signal(disconnected)
 		for {
 			_, raw, err := conn.Read(ctx)
@@ -180,7 +189,7 @@ func testArchiveHydration(t *testing.T) {
 				continue
 			}
 			var f nostr.Filter
-			if err = json.Unmarshal(frame[2], &f); err == nil && slices.Contains(f.Kinds, nostr.KindRepositoryState) && slices.Contains(f.Tags["d"], "repo") {
+			if err = json.Unmarshal(frame[2], &f); err == nil && slices.Contains(f.Kinds, nostr.KindRepositoryState) && slices.Contains(f.Tags["d"], identifier) {
 				if slices.Contains(f.Kinds, nostr.KindRepositoryAnnouncement) {
 					signal(subscribed)
 				}
@@ -204,18 +213,19 @@ func testArchiveHydration(t *testing.T) {
 	}))
 	defer relayPeer.Close()
 	remoteRelay := "ws" + strings.TrimPrefix(relayPeer.URL, "http")
-	ann := hydrationEvent(t, nostr.KindRepositoryAnnouncement, start, nostr.Tag{"d", "repo"}, nostr.Tag{"clone", gitURL}, nostr.Tag{"relays", remoteRelay})
-	state := hydrationEvent(t, nostr.KindRepositoryState, start, nostr.Tag{"d", "repo"}, nostr.Tag{"refs/heads/main", oid}, nostr.Tag{"HEAD", "ref: refs/heads/main"})
+	ann := hydrationEvent(t, nostr.KindRepositoryAnnouncement, start, nostr.Tag{"d", identifier}, nostr.Tag{"clone", gitURL}, nostr.Tag{"relays", remoteRelay})
+	state := hydrationEvent(t, nostr.KindRepositoryState, start, nostr.Tag{"d", identifier}, nostr.Tag{"refs/heads/main", oid}, nostr.Tag{"HEAD", "ref: refs/heads/main"})
 	npub, owner := nip19.EncodeNpub(ann.PubKey), ann.PubKey.Hex()[:39]
-	coord := nostrauthz.RepositoryCoordinate{OwnerPubkey: ann.PubKey.Hex(), RepoID: "repo"}
+	coord := nostrauthz.RepositoryCoordinate{OwnerPubkey: ann.PubKey.Hex(), RepoID: identifier}
 	repoPath := filepath.Join(dir, owner, "repo.git")
 	backendGit := serveGit(dir)
 	var nativeWrites, unmappedWriteStatus atomic.Int64
-	var created atomic.Bool
+	var created, archived, failArchive atomic.Bool
+	failArchive.Store(true)
 	var bridgeHandler http.Handler
 	forge := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
-		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/orgs":
+		case (r.Method == http.MethodPost && r.URL.Path == "/api/v1/orgs") || (r.Method == http.MethodGet && r.URL.Path == "/api/v1/orgs/"+owner):
 			w.Header().Set("Content-Type", "application/json")
 			_, _ = w.Write([]byte(`{}`))
 		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/orgs/"+owner+"/repos":
@@ -241,8 +251,26 @@ func testArchiveHydration(t *testing.T) {
 				return
 			}
 			w.Header().Set("Content-Type", "application/json")
-			_, _ = w.Write([]byte(`{"id":11,"name":"repo"}`))
+			_ = json.NewEncoder(w).Encode(map[string]any{"id": 11, "name": identifier, "archived": archived.Load()})
+		case r.Method == http.MethodPatch && r.URL.Path == "/api/v1/repos/"+owner+"/repo":
+			var patch struct {
+				Archived bool `json:"archived"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&patch); err != nil {
+				http.Error(w, err.Error(), 400)
+				return
+			}
+			if patch.Archived && failArchive.Load() {
+				http.Error(w, "archive rejected by fixture", 503)
+				return
+			}
+			archived.Store(patch.Archived)
+			w.WriteHeader(204)
 		case r.URL.Path == "/api/v1/repos/"+owner+"/repo/contents/file":
+			if archived.Load() {
+				http.Error(w, "Gitea archived", 423)
+				return
+			}
 			nativeWrites.Add(1)
 			w.WriteHeader(http.StatusNoContent)
 		default:
@@ -250,7 +278,7 @@ func testArchiveHydration(t *testing.T) {
 		}
 	}))
 	defer forge.Close()
-	cfg := config.Config{ParityConfig: config.ParityConfig{GRASP02Enabled: true, GRASP05Enabled: true, GRASPArchiveReadOnly: true, GRASPArchiveWhitelist: []string{"repo"}}, GiteaRepositoriesDir: dir, GiteaURL: forge.URL, ClonePrefix: forge.URL, GraspRelayURL: "wss://local.test", FullProxyEnabled: true, AdminAPIToken: "fixture", DBPath: filepath.Join(dir, "ledger.sqlite")}
+	cfg := config.Config{ParityConfig: config.ParityConfig{GRASP02Enabled: true, GRASP05Enabled: true, GRASPArchiveReadOnly: true, GRASPArchiveWhitelist: []string{identifier}, GRASPArchiveMaxRepos: 3, GRASPArchiveMaxBytes: 8 << 20}, GiteaRepositoriesDir: dir, GiteaURL: forge.URL, ClonePrefix: forge.URL, GraspRelayURL: "wss://local.test", FullProxyEnabled: true, AdminAPIToken: "fixture", DBPath: filepath.Join(dir, "ledger.sqlite")}
 	service := New(dir, nil, nil)
 	apiServer := api.New(cfg, nil, nil, db, service.logger)
 	bridge := httptest.NewServer(apiServer.Handler())
@@ -277,6 +305,9 @@ func testArchiveHydration(t *testing.T) {
 	installer := hooks.NewInstaller(dir, hookPath, cfg.GraspRelayURL)
 	installer.SetArchiveAccess(true)
 	provision := provisioner.New(cfg, db, db, nil, gitea.NewClient(forge.URL, "fixture"), installer, nil, service.logger)
+	if err := provision.ConfigureArchiveBudget(ctx); err != nil {
+		t.Fatal(err)
+	}
 	var admission *repoadmission.Service
 	rules := repoadmission.Rules{Config: cfg.ParityConfig, Ledger: db, ArchiveLists: lists, RepositoriesDir: dir, Listed: provision.IsListedAnnouncement, Query: func(c context.Context, f nostr.Filter, n int) iter.Seq[nostr.Event] { return admission.Query(c, f, n) }, ResolveState: func(c context.Context, ev *nostr.Event) (store.Mapping, error) {
 		for range admission.Query(c, nostr.Filter{Kinds: []nostr.Kind{nostr.KindRepositoryAnnouncement}, Authors: []nostr.PubKey{ev.PubKey}, Tags: nostr.TagMap{"d": {ev.Tags.GetD()}}}, 1) {
@@ -284,8 +315,15 @@ func testArchiveHydration(t *testing.T) {
 		}
 		return store.Mapping{}, nostrauthz.ErrAuthorityUnavailable
 	}}
-	admission = repoadmission.New(db, lm, rules.Evaluate, nil, repoadmission.WithClock(clock), repoadmission.WithHydration(true), repoadmission.WithHydrationStaging(filepath.Join(dir, "staging")))
+	admission = repoadmission.New(db, lm, rules.Evaluate, func(c nostrauthz.RepositoryCoordinate, fn func() error) error {
+		pk, err := nostr.PubKeyFromHex(c.OwnerPubkey)
+		if err != nil {
+			return err
+		}
+		return provision.WithRepositoryPlacement(pk, c.RepoID, fn)
+	}, repoadmission.WithClock(clock), repoadmission.WithHydration(true), repoadmission.WithHydrationStaging(filepath.Join(dir, "staging")), repoadmission.WithArchiveTransition(provision.ApplyArchiveTransition), repoadmission.WithArchiveReserve(provision.ChargeArchive))
 	h := NewHydrator(service, admission, db, time.Hour)
+	h.SetArchiveAccounting(provision)
 	h.now = clock
 	h.git.budget.now = clock
 	h.git.client = peer.Client()
@@ -343,7 +381,7 @@ func testArchiveHydration(t *testing.T) {
 			t.Fatalf("%s %s: %d want %d: %s", method, path, rec.Code, want, rec.Body.String())
 		}
 	}
-	canonical := "/" + npub + "/repo.git"
+	canonical := "/" + npub + "/" + identifier + ".git"
 	native := "/" + owner + "/repo.git"
 	edit := "/api/v1/repos/" + owner + "/repo/contents/file"
 	httpStatus(http.MethodGet, canonical+"/info/refs?service=git-receive-pack", 404)
@@ -360,6 +398,13 @@ func testArchiveHydration(t *testing.T) {
 		}
 	}
 	runJob()
+	if _, visible, err := admission.Visible(ctx, ann); err != nil || visible {
+		t.Fatalf("archive exposed after failed native PATCH: %v %v", visible, err)
+	}
+	httpStatus(http.MethodGet, native+"/info/refs?service=git-upload-pack", 404)
+	failArchive.Store(false)
+	simulated.Add(time.Minute.Milliseconds())
+	runJob()
 	runJob()
 	assertVisible := func(ev nostr.Event, want bool) {
 		t.Helper()
@@ -370,6 +415,29 @@ func testArchiveHydration(t *testing.T) {
 	}
 	assertVisible(ann, true)
 	assertVisible(state, true)
+	m, err := db.GetMapping(ctx, npub, identifier)
+	if err != nil || !m.HookInstalled || m.RepoName != "repo" {
+		t.Fatalf("case-preserving coordinate with normalized placement: %+v %v", m, err)
+	}
+	collision := hydrationEvent(t, nostr.KindRepositoryAnnouncement, clock(), nostr.Tag{"d", "repo"}, nostr.Tag{"clone", gitURL})
+	if err := provision.HandleAdmittedParityAnnouncement(ctx, &collision, remoteRelay, "archive"); err == nil || !strings.Contains(err.Error(), "already exists") {
+		t.Fatalf("case-fold collision adopted existing repo: %v", err)
+	}
+	if !archived.Load() {
+		t.Fatal("archive visible before Gitea locked native mutations")
+	}
+	direct, err := http.NewRequestWithContext(ctx, http.MethodPut, forge.URL+edit, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := forge.Client().Do(direct)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != 423 {
+		t.Fatalf("native editor bypass still writable: %d", resp.StatusCode)
+	}
 	if err := h.sync.ApplyGitFeed(ctx, admission, repoadmission.FeedItem{Event: state, Coordinate: coord, Visible: true}); err != nil {
 		t.Fatal(err)
 	}
@@ -383,6 +451,15 @@ func testArchiveHydration(t *testing.T) {
 	}
 	httpStatus(http.MethodPut, edit, 403)
 	httpStatus(http.MethodPatch, "/api/v1/repositories/11", 403)
+	httpStatus(http.MethodPut, "/api/v1/teams/5/repos/"+owner+"/repo", 403)
+	httpStatus(http.MethodPost, "/org/"+owner+"/teams/people/action/repo/addall", 403)
+	r := httptest.NewRequest(http.MethodPost, "/org/"+owner+"/teams/people/action/repo/remove", strings.NewReader("repoid=11"))
+	r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	rec := httptest.NewRecorder()
+	apiServer.Handler().ServeHTTP(rec, r)
+	if rec.Code != 403 {
+		t.Fatalf("team form bypass: %d %s", rec.Code, rec.Body.String())
+	}
 	tokenPath := filepath.Join(dir, "hook-token")
 	if err := os.WriteFile(tokenPath, []byte("fixture"), 0600); err != nil {
 		t.Fatal(err)
@@ -397,19 +474,23 @@ func testArchiveHydration(t *testing.T) {
 		t.Fatalf("blocked mutation reached Gitea or creation guard was absent: reaches=%d creation status=%d", nativeWrites.Load(), unmappedWriteStatus.Load())
 	}
 	wait(subscribed, "archive repository active state subscription")
-	listed := hydrationEvent(t, nostr.KindRepositoryAnnouncement, clock(), nostr.Tag{"d", "repo"}, nostr.Tag{"clone", bridge.URL + canonical}, nostr.Tag{"relays", cfg.GraspRelayURL, remoteRelay})
+	wait(connected, "initial relay connection")
+	listed := hydrationEvent(t, nostr.KindRepositoryAnnouncement, clock(), nostr.Tag{"d", identifier}, nostr.Tag{"clone", bridge.URL + canonical}, nostr.Tag{"relays", cfg.GraspRelayURL, remoteRelay})
 	submit(listed, true)
 	assertVisible(ann, false)
 	assertVisible(listed, true)
 	if row, err := db.Admission(ctx, listed.ID.Hex()); err != nil || row.Disposition != "listed" {
 		t.Fatalf("listed replacement: %+v %v", row, err)
 	}
+	if archived.Load() {
+		t.Fatal("listed replacement did not clear Gitea archive flag")
+	}
 	httpStatus(http.MethodPut, edit, 204)
 	if nativeWrites.Load() != 1 {
 		t.Fatal("listed mutation did not reach Gitea")
 	}
 	doc := policies.Document()
-	doc.Archive.Blacklist = []string{npub + "/repo"}
+	doc.Archive.Blacklist = []string{npub + "/" + identifier}
 	raw, err := json.Marshal(doc)
 	if err != nil {
 		t.Fatal(err)
@@ -436,6 +517,79 @@ func testArchiveHydration(t *testing.T) {
 	httpStatus(http.MethodGet, canonical+"/info/refs?service=git-upload-pack", 404)
 	httpStatus(http.MethodGet, native+"/info/refs?service=git-upload-pack", 404)
 	httpStatus(http.MethodGet, "/api/v1/repos/"+owner+"/repo", 404)
+	updatePolicy := func() {
+		t.Helper()
+		raw, err := json.Marshal(doc)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(policyFile, raw, 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err := policies.Reload(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	doc.Archive.Blacklist = nil
+	updatePolicy()
+	wait(connected, "relay scope after blacklist reversal")
+	assertVisible(listed, true)
+	assertVisible(state, true)
+	httpStatus(http.MethodGet, canonical+"/info/refs?service=git-upload-pack", 200)
+
+	announce := func(local bool) nostr.Event {
+		simulated.Add(time.Second.Milliseconds())
+		tags := []nostr.Tag{{"d", identifier}, {"clone", gitURL}, {"relays", remoteRelay}}
+		if local {
+			tags = append(tags, nostr.Tag{"clone", bridge.URL + canonical}, nostr.Tag{"relays", cfg.GraspRelayURL})
+		}
+		return hydrationEvent(t, nostr.KindRepositoryAnnouncement, clock(), tags...)
+	}
+	withArchive := announce(false)
+	submit(withArchive, true)
+	if !archived.Load() {
+		t.Fatal("eligible de-list did not lock Gitea")
+	}
+	assertVisible(withArchive, true)
+	httpStatus(http.MethodPut, edit, 403)
+	incumbent := announce(true)
+	submit(incumbent, true)
+	doc.Archive.Whitelist = nil
+	updatePolicy()
+	withoutArchive := announce(false)
+	if ok, err := admission.Submit(ctx, repoadmission.Input{Event: withoutArchive, Origin: repoadmission.Sync}); ok || !errors.Is(err, repoadmission.ErrRejected) {
+		t.Fatalf("ineligible de-list: accepted=%v err=%v", ok, err)
+	}
+	wait(disconnected, "de-listed repository scope retirement")
+	assertVisible(incumbent, false)
+	assertVisible(withoutArchive, false)
+	assertVisible(state, false)
+	if !archived.Load() {
+		t.Fatal("de-listed repository remained writable in Gitea")
+	}
+	httpStatus(http.MethodGet, canonical+"/info/refs?service=git-upload-pack", 404)
+	httpStatus(http.MethodGet, native+"/info/refs?service=git-upload-pack", 404)
+	if ok, _ := admission.Submit(ctx, repoadmission.Input{Event: incumbent, Origin: repoadmission.Sync}); ok {
+		t.Fatal("older listed replay reopened a de-listed repository")
+	}
+	assertVisible(incumbent, false)
+	relist := announce(true)
+	submit(relist, true)
+	assertVisible(relist, true)
+	if archived.Load() {
+		t.Fatal("newer re-list did not reopen Gitea")
+	}
+	doc.Archive.Services = []string{"localhost"}
+	updatePolicy()
+	simulated.Add(time.Second.Milliseconds())
+	unproved := hydrationEvent(t, nostr.KindRepositoryAnnouncement, clock(), nostr.Tag{"d", identifier}, nostr.Tag{"clone", "https://localhost" + canonical}, nostr.Tag{"relays", remoteRelay})
+	submit(unproved, false)
+	assertVisible(relist, false)
+	assertVisible(unproved, false)
+	if !archived.Load() {
+		t.Fatal("unproved service-only withdrawal left the previous listing writable")
+	}
+	httpStatus(http.MethodGet, canonical+"/info/refs?service=git-upload-pack", 404)
 	if got := fixtureGit(t, repoPath, "rev-parse", "refs/heads/main"); got != oid || gitRequests.Load() == 0 {
 		t.Fatalf("blacklist deleted data or no real Git transfer: tip %q, peer requests %d", got, gitRequests.Load())
 	}

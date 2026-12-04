@@ -79,10 +79,14 @@ func (p Rules) restrict(c nostrauthz.RepositoryCoordinate) error {
 	if key(c) == "" || !p.parity() {
 		return nil
 	}
-	if matchesCoordinate(p.archiveLists().Blacklist, c) {
+	match := matchesCoordinate
+	if !p.Config.GRASP05Enabled {
+		match = matchesLegacyCoordinate
+	}
+	if match(p.archiveLists().Blacklist, c) {
 		return rejected("blocked: repository is blacklisted")
 	}
-	if len(p.Config.GRASPRepoWhitelist) > 0 && !matchesCoordinate(p.Config.GRASPRepoWhitelist, c) {
+	if len(p.Config.GRASPRepoWhitelist) > 0 && !match(p.Config.GRASPRepoWhitelist, c) {
 		return rejected("blocked: repository is not whitelisted")
 	}
 	if p.Allowed != nil && !p.Allowed(c) {
@@ -137,6 +141,10 @@ func (p Rules) Evaluate(ctx context.Context, in Input) (d Decision, err error) {
 			d.Disposition, err = p.announcementDisposition(ctx, ev, d.Coordinate)
 			if err != nil {
 				return d, err
+			}
+			if d.Disposition == "archive" {
+				d.ArchiveSources = p.archiveProofSources(ev, d.Coordinate)
+				d.SuspendsListing = len(d.ArchiveSources) > 0 && p.currentListed(ctx, ev)
 			}
 		}
 		if p.Config.GRASP02Enabled && parity && key(d.Coordinate) != "" {
