@@ -273,6 +273,18 @@ func guardPostgresTakeover(ctx context.Context, sqliteStore, postgresStore authS
 	return errors.New("refusing empty Postgres auth-store takeover: SQLite contains identities, tokens, or signer grants; migrate the SQLite auth state before setting POSTGRES_DSN, or set POSTGRES_ALLOW_EMPTY_TAKEOVER=true to intentionally start fresh")
 }
 
+// W0 has no private ingress boundary. Never start legacy public listeners
+// when the operator explicitly asked for a private service.
+func validateParityBoot(cfg *config.Config) error {
+	if err := cfg.ValidateParityStartup(); err != nil {
+		return err
+	}
+	if cfg.GRASP08Enabled {
+		return errors.New("GRASP08_ENABLED cannot start: the private relay and Git boundary is not installed")
+	}
+	return nil
+}
+
 func main() {
 	logger := slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelInfo}))
 	telemetryProvider, telemetryErr := telemetry.Init(context.Background())
@@ -298,6 +310,10 @@ func main() {
 		os.Exit(1)
 	}
 	policies.ApplyTo(&cfg)
+	if err := validateParityBoot(&cfg); err != nil {
+		logger.Error("invalid parity configuration", "error", err)
+		os.Exit(1)
+	}
 	seedImport, seededFromEnv := policies.SeedImport()
 	if seededFromEnv {
 		logger.Info("authorized environment policy seed persisted", "audit_id", seedImport.AuditID, "authorized_by", seedImport.AuthorizedBy, "considered_variables", seedImport.ConsideredVariables)

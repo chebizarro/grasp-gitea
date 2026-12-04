@@ -17,6 +17,7 @@ import (
 )
 
 type Config struct {
+	ParityConfig
 	// PolicyPath is the immutable boot coordinate for the persisted mutable
 	// policy projection. Legacy policy env values only seed this file once.
 	PolicyPath           string
@@ -438,6 +439,16 @@ func Load() (Config, error) {
 		}
 	}
 
+	if err := cfg.loadParity(); err != nil {
+		return Config{}, err
+	}
+	// Persisted policy supplies the effective embedded relay, external relays,
+	// and trigger allowlist; the bridge validates those after applying it.
+	if !hasPersistedPolicy {
+		if err := cfg.ValidateParityStartup(); err != nil {
+			return Config{}, err
+		}
+	}
 	return cfg, nil
 }
 

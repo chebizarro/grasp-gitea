@@ -1,0 +1,80 @@
+{
+  "schema_version": 1,
+  "references": {
+    "grasp": {
+      "source": "nostr://_@danconwaydev.com/grasp",
+      "commit": "f35b4f9a4ed2f0aaaf46926e4b1733c79e21b377"
+    },
+    "ngit-grasp": {
+      "source": "nostr://danconwaydev.com/relay.ngit.dev/ngit-grasp",
+      "commit": "9807a7a89473548c860523c043dc4858d4699a70"
+    },
+    "ngit-ci": {
+      "source": "nostr://danconwaydev.com/relay.ngit.dev/ngit-ci",
+      "commit": "8b2b76914e343b316f608989e3e334065f6961b2",
+      "historical_act_tag": "v0.2.2",
+      "historical_act_commit": "66d5db182658f133c64090b042c02ebd73ad4dbf"
+    },
+    "grasp-audit": {
+      "source": "ngit-grasp/grasp-audit",
+      "commit": "9807a7a89473548c860523c043dc4858d4699a70",
+      "tree": "e725985e36eba572b174e4ddf9c23e04c02c9433"
+    },
+    "ngit": {
+      "source": "https://github.com/DanConwayDev/ngit-cli",
+      "tag": "v2.6.3",
+      "commit": "a923f6417d236b5472d502cb447c2da5d6b17666"
+    },
+    "act": {
+      "source": "https://github.com/nektos/act",
+      "tag": "v0.2.99",
+      "commit": "9ae6f10002ba61c3af7112d2a2df1458e22d872a",
+      "tested_asset": "act_Darwin_arm64.tar.gz",
+      "sha256": "53e650238211e6af86458c252e896dac30497eb16fecf08dd7fef4d9ce6eec5b",
+      "execution_pin_status": "investigated_not_approved"
+    }
+  },
+  "fixtures": {
+    "file": "nip-c1.jsonl",
+    "format": "one signed NIP-01 event envelope plus expectation and context per JSON line",
+    "count": 46,
+    "clock": "each event's created_at unless a case explicitly tests a different binding"
+  },
+  "compatibility": [
+    {
+      "reference": "ngit-grasp@9807a7a:src/nostr/policy/related.rs:105-163; src/nostr/builder.rs:918-930",
+      "decision": "Use exact kind, author and d on the same currently visible addressable event. Accept promoted non-repository address targets, including 39842, but not held events. Upstream groups authors by kind and matches d across the pooled results; do not reproduce that match.",
+      "cases": [
+        "address-quote-only",
+        "address-quote-held",
+        "address-quote-cross-author",
+        "address-quote-cross-author-single",
+        "address-quote-offering"
+      ]
+    },
+    {
+      "reference": "ngit-ci@8b2b769:NIP.md:101-116; crates/nix-provider-protocol/src/cancellation.rs:109-197",
+      "decision": "9847/9849 have outer e and p, with the repository binding in the embedded exact allocation; do not require an outer common a tag despite the general list in plan \u00a74.8. Preserve stock provider wire format. Admission can consider the outer event-ID reference independently of the provider's proof check.",
+      "cases": [
+        "allocation-cancel",
+        "allocation-force"
+      ]
+    },
+    {
+      "reference": "ngit-ci@8b2b769:NIP.md:1121-1159; crates/nix-provider-protocol/src/result.rs:728-754",
+      "decision": "The pinned Rust JobResult parser is for allocated Nix results and requires the allocation quote. NIP-C1 and D6 omit that quote for local and Loom act results; the Nix parser is not the oracle for act.",
+      "cases": [
+        "job-result-act-pr",
+        "job-result-act-with-allocation"
+      ]
+    },
+    {
+      "reference": "ngit-ci@8b2b769:NIP.md:331-351",
+      "decision": "19844 item shapes are a specific exception to the plan's generic trailing-field tolerance: a/p are standard public list items and must be deduplicated, without a marker field.",
+      "cases": [
+        "readiness",
+        "readiness-duplicates"
+      ]
+    }
+  ]
+}
