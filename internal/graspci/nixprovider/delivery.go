@@ -109,15 +109,10 @@ func (d Delivery) run(ctx context.Context, a SignedAllocation, alreadyReceived b
 		if alreadyReceived || busy > 0 || !time.Now().Before(b.Expires.Time()) {
 			return nil
 		}
-		anyReady := false
-		for _, bits := range ready {
-			if bits == 3 {
-				anyReady = true
-				break
+		for _, endpoint := range endpoints {
+			if ready[endpoint] != 3 {
+				return nil
 			}
-		}
-		if !anyReady {
-			return nil
 		}
 		allowed, err := d.MayPublish(life)
 		if err != nil || !allowed {
@@ -170,9 +165,11 @@ func (d Delivery) run(ctx context.Context, a SignedAllocation, alreadyReceived b
 				ready[n.endpoint] &^= 1 << n.stream
 			}
 			if ready[n.endpoint] == 3 && pendingFirst {
-				pendingFirst = false
 				if err := publish(); err != nil {
 					return err
+				}
+				if busy > 0 {
+					pendingFirst = false
 				}
 			}
 		case r := <-receipts:
@@ -286,27 +283,31 @@ func (d Delivery) receive(ctx context.Context, endpoint string, filter nostr.Fil
 		return err
 	}
 	defer sub.Close()
-	watchdog, cancel := context.WithTimeout(ctx, 30*time.Second)
-	defer cancel()
-	read := watchdog
+	read, stopCatchup := context.WithTimeout(ctx, 30*time.Second)
+	defer func() { stopCatchup() }()
 	for {
 		f, err := sub.Next(read)
 		if err != nil {
+			stopCatchup()
 			return err
 		}
 		if !handle(f) {
+			stopCatchup()
 			return context.Cause(ctx)
 		}
 		switch f.Type {
 		case "EOSE":
+			stopCatchup()
 			read = ctx
 		case "CLOSED":
 			retry, cancel := context.WithTimeout(ctx, 30*time.Second)
 			err = sub.RetryAuth(retry, f.Reason)
 			cancel()
+			stopCatchup()
 			if err != nil {
 				return err
 			}
+			read, stopCatchup = context.WithTimeout(ctx, 30*time.Second)
 		}
 	}
 }

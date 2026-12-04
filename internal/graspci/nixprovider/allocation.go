@@ -79,7 +79,7 @@ func BuildAllocation(now nostr.Timestamp, selected Candidate, r AllocationReques
 			trigger = t[1]
 		case "E":
 			prBound = true
-		case "w", "r", "K", "P", "e", "k", "p":
+		case "w", "r", "K", "P", "e", "k", "p", "issue", "release", "release-asset":
 		default:
 			return result, fmt.Errorf("unexpected allocation common tag %q", t[0])
 		}
@@ -87,6 +87,9 @@ func BuildAllocation(now nostr.Timestamp, selected Candidate, r AllocationReques
 	}
 	prBound = prBound || trigger == workflow.PullRequest
 	j := r.Job
+	if err := workflow.ValidateSecretNames(j.Secrets); err != nil {
+		return result, err
+	}
 	if len(j.Secrets) != len(r.Secrets) || len(j.Secrets) > 0 && (!selected.secretApproved || prBound) {
 		return result, fmt.Errorf("allocation secret authorization failed")
 	}
@@ -174,9 +177,9 @@ func BuildAllocation(now nostr.Timestamp, selected Candidate, r AllocationReques
 	ev := nostr.Event{Kind: wire.Allocation, CreatedAt: now, Tags: tags}
 	if len(j.Secrets) > 0 {
 		values := make(map[string]string, len(j.Secrets))
-		for _, name := range slices.Clone(j.Secrets) {
+		for _, name := range j.Secrets {
 			value, ok := r.Secrets[name]
-			if !ok || len(value) == 0 || len(value) > 65535 {
+			if !ok || len(value) == 0 || len(value) > 16<<10 {
 				return result, fmt.Errorf("required allocation secret missing or oversized")
 			}
 			values[name] = string(value)

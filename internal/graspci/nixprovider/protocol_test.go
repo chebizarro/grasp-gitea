@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -95,6 +96,31 @@ func providerTags(t *testing.T, a SignedAllocation, inbox string) nostr.Tags {
 		}
 	}
 	return append(tags, nostr.Tag{"q", a.ID.Hex(), inbox, allocation.PubKey.Hex(), "job-allocation"})
+}
+
+// Optional external cross-check against the pinned Rust protocol crate. The
+// checker reads exact signed JSON on stdin; it is not a Nix VM/provider test.
+func rustCheck(t *testing.T, a SignedAllocation, extra map[string]nostr.Event) {
+	t.Helper()
+	checker := os.Getenv("NGIT_CI_WIRE_CHECKER")
+	if checker == "" {
+		return
+	}
+	data := map[string]any{"allocation": json.RawMessage(a.Raw), "advertisement": json.RawMessage(a.Advertisement)}
+	for role, event := range extra {
+		data[role] = event
+	}
+	raw, err := json.Marshal(data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, checker)
+	cmd.Stdin = bytes.NewReader(raw)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("Rust protocol parser rejected signed traffic: %v: %s", err, out)
+	}
 }
 
 func TestPinnedProviderEvidence(t *testing.T) {
@@ -225,6 +251,7 @@ func TestNixProviderWireInterop(t *testing.T) {
 	a, provider, _, _ = allocationFixture(t, endpoint, false)
 	tags := append(providerTags(t, a, a.InboxRelays[0]), nostr.Tag{"conclusion", "success"}, nostr.Tag{"started_at", fmt.Sprint(nostr.Now())})
 	result = signed(t, provider, wire.JobResult, nostr.Now(), tags)
+	rustCheck(t, a, map[string]nostr.Event{"result": result})
 	client, err := relay.NewClientForEndpoint(endpoint, server.Client().Transport, nil)
 	if err != nil {
 		t.Fatal(err)
@@ -321,12 +348,14 @@ func TestNixProviderRestartAndCancellation(t *testing.T) {
 		if err != nil || ev.Kind != kind || !bytes.Equal([]byte(ev.Content), a.Raw) {
 			t.Fatalf("wrong cancellation proof: %v", err)
 		}
+		rustCheck(t, a, map[string]nostr.Event{"cancellation": ev})
 	}
 	now := allocation.CreatedAt
 	tags := providerTags(t, a, source)
 	steps := nostr.Tags{{"started_at", fmt.Sprint(now)}, {"step", "test", "Test", "1", "99", "success", "artifacts-ready"}, {"artifact", "https://blob.example/" + strings.Repeat("a", 64), "report.txt", "report", "test"}}
 	live := signed(t, provider, wire.JobProgress, now+1, append(append(slicesOf(tags), steps...), nostr.Tag{"d", a.ID.Hex()}, nostr.Tag{"expiration", fmt.Sprint(now + 1801)}))
 	terminal := signed(t, provider, wire.JobResult, a.LatestStart+5, append(append(slicesOf(tags), steps...), nostr.Tag{"conclusion", "failure"}, nostr.Tag{"output", "status", "failed"}))
+	rustCheck(t, a, map[string]nostr.Event{"progress": live, "result": terminal})
 	v := NewValidator()
 	prev, err := v.Validate(t.Context(), a, live, source, now+1, nil)
 	if err != nil || !prev.Steps["test"].Ready {

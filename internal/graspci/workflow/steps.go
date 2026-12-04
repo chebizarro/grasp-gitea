@@ -61,7 +61,7 @@ func (s Steps) validate(system string, secrets []string) error {
 			if err != nil || sys != system || len(previous) != 0 || step.Run != "" || step.Cleanup != "" || step.If != nil || step.ContinueOnError != nil || len(step.Artifacts) != 0 {
 				return fmt.Errorf("invalid build step %q", step.ID)
 			}
-			if err := validateSecrets(step.Secrets); err != nil {
+			if err := ValidateSecretNames(step.Secrets); err != nil {
 				return err
 			}
 			for _, key := range step.Secrets {

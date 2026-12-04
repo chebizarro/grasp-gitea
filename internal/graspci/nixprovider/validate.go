@@ -81,7 +81,13 @@ func (v Validator) Validate(ctx context.Context, a SignedAllocation, ev nostr.Ev
 			}
 		}
 	}
-	if !containsRelay(b.InboxRelays, inbox) || !containsRelay(b.ResultRelays, runRelay) {
+	var pinnedRunRelay string
+	for _, t := range allocation.Tags {
+		if at(t, 0) == "q" && at(t, 1) == b.Workflow {
+			pinnedRunRelay = at(t, 2)
+		}
+	}
+	if len(byName["q"]) != 2 || !containsRelay(b.InboxRelays, inbox) || !containsRelay([]string{pinnedRunRelay}, runRelay) {
 		return out, fmt.Errorf("provider quotes an unpinned relay")
 	}
 	var pinnedEnvironment nostr.Tag
@@ -103,7 +109,14 @@ func (v Validator) Validate(ctx context.Context, a SignedAllocation, ev nostr.Ev
 	environment := byName["x"]
 	// The pinned Rust JobProgress signer omits x even when the allocation had
 	// one. A terminal result must repeat it; a present progress x must match.
-	requireEnvironment := ev.Kind == wire.JobResult && pinnedEnvironment != nil
+	executed := len(byName["started_at"]) > 0
+	if ev.Kind == wire.JobResult && pinnedEnvironment != nil && !executed && (len(byName["exit_code"]) > 0 || slices.Contains([]string{"success", "failure", "neutral", "timed_out"}, job.Conclusion)) {
+		return out, fmt.Errorf("environment-bound execution omitted started_at")
+	}
+	requireEnvironment := ev.Kind == wire.JobResult && pinnedEnvironment != nil && executed
+	if ev.Kind == wire.JobResult && !executed && len(environment) != 0 {
+		return out, fmt.Errorf("not-started result cannot claim an executed environment")
+	}
 	if len(environment) > 1 || len(environment) == 0 && requireEnvironment || len(environment) == 1 && (pinnedEnvironment == nil || at(environment[0], 1) != at(pinnedEnvironment, 1) || at(environment[0], 2) != at(pinnedEnvironment, 2)) {
 		return out, fmt.Errorf("provider environment differs from allocation")
 	}
@@ -222,6 +235,7 @@ func (v Validator) Validate(ctx context.Context, a SignedAllocation, ev nostr.Ev
 		}
 	}
 	seenOutputs := map[string]bool{}
+	totalOutput := 0
 	for _, kind := range []string{"output", "output-omitted"} {
 		for _, t := range byName[kind] {
 			name := at(t, 1)
@@ -230,7 +244,8 @@ func (v Validator) Validate(ctx context.Context, a SignedAllocation, ev nostr.Ev
 			}
 			seenOutputs[name] = true
 			if kind == "output" {
-				if len(t[2]) > 8192 {
+				totalOutput += len(t[2])
+				if len(t[2]) > 8192 || totalOutput > 64<<10 {
 					return Observation{}, fmt.Errorf("oversized public output")
 				}
 				out.Outputs[name] = t[2]
@@ -240,7 +255,7 @@ func (v Validator) Validate(ctx context.Context, a SignedAllocation, ev nostr.Ev
 		}
 	}
 	out.NotStarted = job.Conclusion == "startup_failure" && !out.HasStarted && len(out.Steps) == 0 && len(out.Artifacts) == 0 && len(out.Outputs) == 0 && (previous == nil || !previous.HasStarted)
-	if ev.Kind == wire.JobResult && !out.NotStarted && len(seenOutputs) != len(outputPaths) {
+	if ev.Kind == wire.JobResult && len(seenOutputs) != len(outputPaths) {
 		return Observation{}, fmt.Errorf("result did not account for all declared outputs")
 	}
 	return out, nil

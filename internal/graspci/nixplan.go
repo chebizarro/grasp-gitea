@@ -23,7 +23,8 @@ type NixSource struct {
 	Commits        []string
 	Trigger        workflow.Trigger
 	PRBound        bool
-	// Thread holds the verified concrete E/K/P and e/k/p PR bindings, if any.
+	// Thread holds verified PR bindings, or the signed issue/release context
+	// tags derived from the accepted activity and repository binding.
 	Thread               nostr.Tags
 	Clones, ResultRelays []string
 }
@@ -87,6 +88,9 @@ func (p NixPlanner) planSource(ctx context.Context, t Trigger, s NixSource) ([]W
 	}
 	if s.Commit != s.Commits[0] || len(s.Clones) == 0 || len(s.ResultRelays) == 0 {
 		return nil, errors.New("incomplete Nix source binding")
+	}
+	if peeled, err := workflow.PeelCommit(ctx, s.GitDir, s.Commits); err != nil || peeled != s.Commit {
+		return nil, errors.New("workflow source did not peel to the bound commit")
 	}
 	destinations := make([]string, 0, len(s.ResultRelays))
 	for _, endpoint := range s.ResultRelays {

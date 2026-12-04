@@ -26,6 +26,27 @@ type File struct {
 
 type treeEntry struct{ mode, kind, oid, name string }
 
+// PeelCommit verifies each advertised object is a commit or annotated tag,
+// and that all objects peel to one exact commit in the admitted object database.
+func PeelCommit(ctx context.Context, gitDir string, objects []string) (string, error) {
+	if len(objects) == 0 || len(objects) > 32 {
+		return "", fmt.Errorf("invalid workflow source object count")
+	}
+	var commit string
+	for _, oid := range objects {
+		if !objectID.MatchString(oid) {
+			return "", fmt.Errorf("invalid workflow source object ID")
+		}
+		raw, err := gitOutput(ctx, gitDir, 256, "rev-parse", "--verify", "--end-of-options", oid+"^{commit}")
+		next := strings.TrimSuffix(string(raw), "\n")
+		if err != nil || !objectID.MatchString(next) || commit != "" && commit != next {
+			return "", fmt.Errorf("workflow source objects do not identify one available commit")
+		}
+		commit = next
+	}
+	return commit, nil
+}
+
 // Discover reads immediate workflow files from one immutable Git tree. A
 // preferred tree with no workflows still suppresses the legacy tree.
 func Discover(ctx context.Context, gitDir, commit string) ([]File, error) {

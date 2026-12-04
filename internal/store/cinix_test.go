@@ -167,8 +167,58 @@ func TestNixLedgerFencedReservationAndReadyEdges(t *testing.T) {
 	if ok, err := reserve(blocked.ledger, blocked.lease, blocked.allocation); err != nil || !ok {
 		t.Fatalf("completion did not free capacity: %v %v", ok, err)
 	}
+	if ok, err := blocked.ledger.ResumeNixRun(ctx, current); err != nil || !ok {
+		t.Fatalf("resume remote scheduler: %v %v", ok, err)
+	}
+	if jobs, err := blocked.ledger.NixReadyJobs(ctx, current.RunID, 10); err != nil || len(jobs) != 1 || jobs[0] != "next" {
+		t.Fatalf("scheduler lost the thawed job: %v %v", jobs, err)
+	}
 	var frozen string
 	if err := db.db.QueryRowContext(ctx, `SELECT frozen_evidence FROM ci_edges WHERE run_id=? AND job_id='next'`, owner.lease.RunID).Scan(&frozen); err != nil || frozen != result.ID.Hex() {
 		t.Fatalf("step evidence not frozen atomically: %q %v", frozen, err)
+	}
+	for _, kind := range []nostr.Kind{wire.WorkflowCancel, wire.WorkflowForce} {
+		lease, _, _, ok, err := blocked.ledger.RefreshLease(ctx, blocked.lease)
+		if err != nil || !ok {
+			t.Fatalf("refresh cancellation lease: %v %v", ok, err)
+		}
+		control := nostr.Event{Kind: kind, CreatedAt: now, Tags: nostr.Tags{{"p", coordinator.Hex()}, {"a", repository}, {"r", lease.RunID}}}
+		if err := control.Sign(coord); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := wire.ParseControl(&control); err != nil {
+			t.Fatal(err)
+		}
+		controlRaw, err := json.Marshal(control)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if added, err := blocked.ledger.CancelRun(ctx, lease.RunID, lease.Revision, ParityCIControl{EventID: control.ID.Hex(), Coordinate: repository, Author: coordinator.Hex(), Kind: int(kind), CreatedAt: now.Time().UnixMilli(), SourceRelay: endpoint, RawEvent: controlRaw}); err != nil || !added {
+			t.Fatalf("cancel run: %v %v", added, err)
+		}
+		lease, _, _, ok, err = blocked.ledger.RefreshLease(ctx, blocked.lease)
+		if err != nil || !ok {
+			t.Fatalf("refresh cancelling lease: %v %v", ok, err)
+		}
+		cancel, err := nixprovider.BuildCancellation(blocked.allocation, now, kind == wire.WorkflowForce, func(e *nostr.Event) error { return e.Sign(coord) })
+		if err != nil {
+			t.Fatal(err)
+		}
+		cancelRaw, err := json.Marshal(cancel)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if added, err := blocked.ledger.QueueNixCancellation(ctx, lease, blocked.allocation.ID.Hex(), cancelRaw); err != nil || !added {
+			t.Fatalf("queue cancellation: %v %v", added, err)
+		}
+		var queued []byte
+		if err := db.db.QueryRowContext(ctx, `SELECT payload FROM ci_outbox WHERE event_id=? AND destination=?`, cancel.ID.Hex(), endpoint).Scan(&queued); err != nil || !bytes.Equal(queued, cancelRaw) {
+			t.Fatalf("cancellation outbox changed signed bytes: %v", err)
+		}
+	}
+	var mode string
+	var reserved int
+	if err := db.db.QueryRowContext(ctx, `SELECT cancellation_state,capacity_reserved FROM ci_allocations WHERE allocation_id=?`, blocked.allocation.ID.Hex()).Scan(&mode, &reserved); err != nil || mode != "forced" || reserved != 1 {
+		t.Fatalf("cancellation intent falsely established cleanup: %s %d %v", mode, reserved, err)
 	}
 }

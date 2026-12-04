@@ -273,9 +273,12 @@ func (c *Catalog) DiscoverRelay(ctx context.Context, d Dialer, endpoint string, 
 		return err
 	}
 	defer sub.Close()
+	read, stopCatchup := context.WithTimeout(ctx, 30*time.Second)
+	defer func() { stopCatchup() }()
 	for {
-		frame, err := sub.Next(ctx)
+		frame, err := sub.Next(read)
 		if err != nil {
+			stopCatchup()
 			return err
 		}
 		switch frame.Type {
@@ -284,6 +287,8 @@ func (c *Catalog) DiscoverRelay(ctx context.Context, d Dialer, endpoint string, 
 				invalid(err)
 			}
 		case "EOSE":
+			stopCatchup()
+			read = ctx
 			if onEOSE != nil {
 				onEOSE()
 				onEOSE = nil
@@ -292,9 +297,11 @@ func (c *Catalog) DiscoverRelay(ctx context.Context, d Dialer, endpoint string, 
 			authCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 			err := sub.RetryAuth(authCtx, frame.Reason)
 			cancel()
+			stopCatchup()
 			if err != nil {
 				return err
 			}
+			read, stopCatchup = context.WithTimeout(ctx, 30*time.Second)
 		}
 	}
 }

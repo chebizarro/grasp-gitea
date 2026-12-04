@@ -20,7 +20,7 @@ const maxJobs = 256
 
 var safeName = regexp.MustCompile(`^[a-zA-Z0-9_-]+$`)
 var sha256Hex = regexp.MustCompile(`^[0-9a-f]{64}$`)
-var secretName = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
+var secretName = regexp.MustCompile(`^[A-Z_][A-Z0-9_]*$`)
 
 func validName(s string) bool { return len(s) <= 128 && safeName.MatchString(s) }
 
@@ -297,7 +297,7 @@ func (j *Job) validate(id string, w *Workflow) error {
 		return err
 	}
 	j.Requirements = w.Requirements.Overlay(j.Requirements)
-	if err := validateSecrets(j.Secrets); err != nil {
+	if err := ValidateSecretNames(j.Secrets); err != nil {
 		return err
 	}
 	switch {
@@ -394,10 +394,16 @@ func validCommand(s string) bool {
 	}
 	return true
 }
-func validateSecrets(names []string) error {
+
+// ValidateSecretNames applies the provider boundary too, so a reserved name
+// fails before an allocation is prepared.
+func ValidateSecretNames(names []string) error {
+	if len(names) > 100 {
+		return fmt.Errorf("too many secret declarations")
+	}
 	seen := map[string]bool{}
 	for _, name := range names {
-		if !secretName.MatchString(name) || len(name) > 128 || seen[name] {
+		if !secretName.MatchString(name) || len(name) > 64 || seen[name] || slices.Contains([]string{"PATH", "HOME", "CI", "DOCKER_HOST", "XDG_CONFIG_HOME", "XDG_CACHE_HOME"}, name) || strings.HasPrefix(name, "NGIT_CI_") || strings.HasPrefix(name, "RUNNER_") || strings.HasPrefix(name, "ACTIONS_") {
 			return fmt.Errorf("invalid or duplicate secret declaration")
 		}
 		seen[name] = true

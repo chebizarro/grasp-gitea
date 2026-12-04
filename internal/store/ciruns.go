@@ -124,16 +124,8 @@ func (s *ParityCILedger) queueWithGraph(ctx context.Context, run ParityCIRun, pu
 			return false, err
 		}
 	}
-	for _, edge := range edges {
-		if edge.Run == "" {
-			edge.Run = run.RunID
-		}
-		if edge.Job == "" || edge.Name == "" || (edge.Step != "" && edge.PrerequisiteJob == "") {
-			return false, errors.New("invalid Nix CI plan edge")
-		}
-		if _, err := tx.ExecContext(ctx, c.query(`INSERT INTO ci_edges(run_id, job_id, dependency_name, prerequisite_run_id, prerequisite_job_id, prerequisite_step_id) VALUES($1,$2,$3,$4,NULLIF($5,''),NULLIF($6,''))`), run.RunID, edge.Job, edge.Name, edge.Run, edge.PrerequisiteJob, edge.Step); err != nil {
-			return false, err
-		}
+	if err := s.insertNixEdges(ctx, tx, run, jobs, edges); err != nil {
+		return false, err
 	}
 	if err := s.insertCITransitionStatus(ctx, tx, run.RunID, 0, status); err != nil {
 		return false, err
@@ -219,6 +211,9 @@ func (s *ParityCILedger) ConcludeWithStatus(ctx context.Context, lease ParityCIL
 		return false, err
 	}
 	if err := s.insertPublications(ctx, tx, publish); err != nil {
+		return false, err
+	}
+	if _, err := tx.ExecContext(ctx, c.query(`UPDATE ci_edges SET frozen_evidence=$1 WHERE prerequisite_run_id=$1 AND prerequisite_job_id IS NULL AND frozen_evidence IS NULL`), lease.RunID); err != nil {
 		return false, err
 	}
 	if err := s.insertCITransitionStatus(ctx, tx, lease.RunID, lease.Revision+1, status); err != nil {

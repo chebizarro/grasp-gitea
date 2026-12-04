@@ -6,6 +6,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
+	"slices"
 	"time"
 
 	"fiatjaf.com/nostr"
@@ -13,6 +15,61 @@ import (
 )
 
 var ErrCINixCapacityBusy = errors.New("CI Nix provider capacity busy")
+
+func (s *ParityCILedger) insertNixEdges(ctx context.Context, tx *sql.Tx, run ParityCIRun, jobs []string, edges []CIPlanEdge) error {
+	if len(edges) == 0 {
+		return nil
+	}
+	c := s.claims
+	foreign := map[string]bool{}
+	local := map[string]bool{}
+	for _, id := range jobs {
+		local[id] = true
+	}
+	for _, edge := range edges {
+		if edge.Run != "" && edge.Run != run.RunID {
+			foreign[edge.Run] = true
+		}
+	}
+	for _, id := range slices.Sorted(maps.Keys(foreign)) {
+		// Match scope and lock the prerequisite before reading its frozen evidence.
+		// Otherwise a result could commit just before the indexed edge is inserted.
+		ok, err := ciChanged(tx.ExecContext(ctx, c.query(`UPDATE ci_runs SET fence=fence WHERE run_id=$1 AND coordinator_pubkey=$2 AND coordinate=$3 AND backend='nix'`), id, s.coordinator, run.Coordinate))
+		if err != nil {
+			return err
+		}
+		if !ok {
+			return fmt.Errorf("unbound Nix prerequisite run")
+		}
+	}
+	for _, edge := range edges {
+		if edge.Run == "" {
+			edge.Run = run.RunID
+		}
+		if !local[edge.Job] || edge.Name == "" || edge.Step != "" && edge.PrerequisiteJob == "" || edge.Run == run.RunID && !local[edge.PrerequisiteJob] {
+			return fmt.Errorf("invalid Nix CI plan edge")
+		}
+		var frozen sql.NullString
+		if foreign[edge.Run] {
+			var err error
+			switch {
+			case edge.PrerequisiteJob == "":
+				err = tx.QueryRowContext(ctx, c.query(`SELECT CASE WHEN state='concluded' THEN run_id ELSE NULL END FROM ci_runs WHERE run_id=$1`), edge.Run).Scan(&frozen)
+			case edge.Step != "":
+				err = tx.QueryRowContext(ctx, c.query(`SELECT COALESCE((SELECT e.event_id FROM ci_ready_evidence e WHERE e.run_id=$1 AND e.job_id=$2 AND e.step_id=$3 ORDER BY e.attempt DESC LIMIT 1),j.result_id) FROM ci_jobs j WHERE j.run_id=$1 AND j.job_id=$2`), edge.Run, edge.PrerequisiteJob, edge.Step).Scan(&frozen)
+			default:
+				err = tx.QueryRowContext(ctx, c.query(`SELECT result_id FROM ci_jobs WHERE run_id=$1 AND job_id=$2`), edge.Run, edge.PrerequisiteJob).Scan(&frozen)
+			}
+			if err != nil {
+				return err
+			}
+		}
+		if _, err := tx.ExecContext(ctx, c.query(`INSERT INTO ci_edges(run_id,job_id,dependency_name,prerequisite_run_id,prerequisite_job_id,prerequisite_step_id,frozen_evidence) VALUES($1,$2,$3,$4,NULLIF($5,''),NULLIF($6,''),$7)`), run.RunID, edge.Job, edge.Name, edge.Run, edge.PrerequisiteJob, edge.Step, frozen); err != nil {
+			return err
+		}
+	}
+	return nil
+}
 
 type CINixAllocation struct {
 	ID, RunID, JobID, Provider, AdvertisementID        string
@@ -33,6 +90,14 @@ func (s *ParityCILedger) lockNixRun(ctx context.Context, tx *sql.Tx, lease Parit
 	// A real write acquires the SQLite writer lock before reading capacity and
 	// serializes PostgreSQL changes against cancellation of this same run.
 	return ciChanged(tx.ExecContext(ctx, c.query(`UPDATE ci_runs SET fence=fence WHERE run_id=$1 AND revision=$2 AND fence=$3 AND lease_owner=$4 AND coordinator_pubkey=$5 AND lease_until>DB_NOW AND backend='nix' AND `+states), lease.RunID, lease.Revision, lease.Fence, c.owner, s.coordinator))
+}
+
+// ResumeNixRun resumes the remote scheduler after Recover transferred the
+// observation fence. Existing signed allocations are unchanged and pending
+// jobs still have to reserve through their own atomic transition.
+func (s *ParityCILedger) ResumeNixRun(ctx context.Context, lease ParityCILease) (bool, error) {
+	c := s.claims
+	return ciChanged(c.db.ExecContext(ctx, c.query(`UPDATE ci_runs SET state='active' WHERE run_id=$1 AND revision=$2 AND fence=$3 AND lease_owner=$4 AND coordinator_pubkey=$5 AND lease_until>DB_NOW AND backend='nix' AND state='interrupted'`), lease.RunID, lease.Revision, lease.Fence, c.owner, s.coordinator))
 }
 
 // ReserveNixAllocation grants one attempt only while the caller holds the
@@ -237,6 +302,22 @@ func (s *ParityCILedger) NixAllocations(ctx context.Context, runID string) ([]CI
 		result = append(result, row)
 	}
 	return result, rows.Err()
+}
+
+// LatestNixProgress retrieves the exact last accepted progress separately
+// from the expiration of its relay snapshot. It only supplies continuity
+// validation on restart, not a new live observation.
+func (s *ParityCILedger) LatestNixProgress(ctx context.Context, runID, allocation string) (raw []byte, endpoint string, err error) {
+	c := s.claims
+	timestamp := `CAST(json_extract(CAST(e.raw_event AS TEXT),'$.created_at') AS INTEGER)`
+	if !c.sqlite {
+		timestamp = `CAST(convert_from(e.raw_event,'UTF8')::jsonb->>'created_at' AS BIGINT)`
+	}
+	err = c.db.QueryRowContext(ctx, c.query(`SELECT e.raw_event,e.observed_relay FROM ci_evidence e JOIN ci_runs r ON r.run_id=e.run_id WHERE e.run_id=$1 AND e.allocation_id=$2 AND r.coordinator_pubkey=$3 AND e.evidence_type='progress' ORDER BY `+timestamp+` DESC,e.event_id LIMIT 1`), runID, allocation, s.coordinator).Scan(&raw, &endpoint)
+	if errors.Is(err, sql.ErrNoRows) {
+		err = nil
+	}
+	return
 }
 
 type CINixEvidence struct {
