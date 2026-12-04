@@ -53,6 +53,79 @@ The three GRASP-06 mirror cases did not reach their assertions: `prs_push_mirror
 
 The four Go gates (`go vet ./...`, `go vet -tags full ./...`, `go test -count=1 ./...`, and `go test -tags full -count=1 ./...`) each exited `0`. Interrupting the audit script during Cargo compilation with `SIGTERM` returned `143` and removed its private temporary tree.
 
+## Post-W7 rebase: fixture variance control
+
+Rebased onto `main` at `e9cbb48` (W7 merge `276a025`) before these runs. Main already contained archive mode (W5) and the Nix coordinator (W12), and now also contains the GRASP-08 private service (W7), which touched `internal/api/`, `internal/repoadmission/policy.go` and `service.go`, `cmd/grasp-bridge/`, and `cmd/grasp-pre-receive/`. The runs below used rebased tip `e7fa8f7`, with GRASP-02 and GRASP-06 enabled, and GRASP-08 off. The Rust audit checkout remained at `9807a7a`.
+
+```sh
+for p in 24210 24220 24230; do
+  scripts/grasp-audit-local.sh /Users/bizarro/Documents/Dev/ngit-grasp 02,06 "$p" >"audit-$p.json"
+done
+```
+
+| Revision / run | Port base | Exit | GRASP-01 pass/fail/skip | GRASP-06 pass/fail/skip | Total pass/fail/skip |
+|---|---:|---:|---:|---:|---:|
+| `e7fa8f7` / `isolated-6baa6b71` | 24210 | 1 | 19/43/0 | 8/3/1 | 27/46/1 |
+| `e7fa8f7` / `isolated-9685a2d4` | 24220 | 1 | 19/43/0 | 8/3/1 | 27/46/1 |
+| `e7fa8f7` / `isolated-ad6ffbc4` | 24230 | 1 | 19/43/0 | 8/3/1 | 27/46/1 |
+| `d0ae3d1` control / `isolated-71c38d99` | 24240 | 1 | 19/43/0 | 8/3/1 | 27/46/1 |
+
+Compared the audit JSON by `(spec, check ID)` rather than just totals. **No check changed outcome across the three rebased runs or the same-script `d0ae3d1` control.** For the control, the byte-identical script from `e7fa8f7` was used to build and start `d0ae3d1`, the pre-security branch revision (already on W5/W12, before W7). Against historical `isolated-9e20274a`, the six pass-to-fail changes in `isolated-fbe34e01` are exactly:
+
+```text
+accept_comment_via_A_tag
+accept_issue_via_a_tag
+accept_kind1_via_q_tag
+accept_valid_repo_announcement
+create_subscription
+test_clone_url_format
+```
+
+All six stopped at `ValidRepoServed` → `OwnerStateDataPushed`, before the check's own assertion. In particular, the issue, comment and kind-1 events are constructed and sent *after* that fixture (`grasp-audit/src/specs/grasp01/event_acceptance_policy.rs:597–713`); they were not rejected by the contributor-reference change. The announcement, subscription and clone-URL checks also require the fixture before their assertions (`event_acceptance_policy.rs:151–170`, `nip01_smoke.rs:114–129`, `git_clone.rs:173–191`). The exact same failure set before the security patches and before W7 rules those changes out as the cause of the six observed outcome changes. The authenticated profile was never exercised by these public-mode runs.
+
+**Stable pass set** (also passed in the historical enabled run):
+
+```text
+GRASP-01
+announcement_not_served_before_git_data
+bare_repo_exists_for_purgatory_announcement
+nip11_curation_field
+nip11_document_exists
+nip11_repo_acceptance_criteria_field
+nip11_supported_grasps_field
+reject_invalid_event_id
+reject_invalid_signature
+reject_orphan_issue
+reject_orphan_kind1
+reject_repo_announcement_missing_clone_tag
+reject_repo_announcement_missing_relays_tag
+test_404_for_nonexistent_repo
+test_bare_repo_created_on_announcement
+test_basic_git_clone
+test_filter_capability_advertised
+test_sha1_capabilities_advertised
+test_webpage_served_for_existing_repo
+websocket_connection
+
+GRASP-06
+commit_mismatch_deletes_ref_and_blocks_promotion
+nip11_advertises_grasp_06_when_enabled
+pr_event_accepted_via_relaxation_is_held_in_purgatory
+pr_event_accepted_when_clone_tag_names_prs_endpoint
+pr_event_rejected_when_clone_tag_does_not_name_prs_endpoint
+prs_fetch_unknown_path_serves_empty_repo
+prs_push_other_refs_rejected
+prs_push_refs_nostr_event_id_accepted
+```
+
+**Unstable against the historical enabled run:** the six listed above. The set unstable within this same-script series is empty; repeatability of an early fixture miss is not evidence of a bridge regression when the old revision repeats it too.
+
+**Timing evidence.** After a successful push, `ngit-grasp/grasp-audit/src/fixtures.rs:1508–1534` sleeps 200 ms and calls `is_event_on_relay` once. That is an exact-ID fetch that completes at EOSE (`src/client.rs:273–279,344–357`), not a wait for the held state to appear. Bridge receive-pack verifies and stages the objects, queues hydration, and sends the Git result (`internal/proactivesync/pending_receive.go:221–265`). Provisioning, object install and announcement promotion run in the worker (`announcement_hydration.go:308–334`); state release is a separate hydration step (`hydration.go:316–334,508–512`). A successful push does not say that both relay transitions have finished.
+
+In a separate run on `e7fa8f7` with `RUST_LOG=nostr_sdk::relay::inner=debug` (`isolated-9b503cf0`, port base `24250`, exit `1`, same `27/46/1`), the audit's post-push `CLOSE` and the ledger's visible `repo_feed.recorded_at` were joined by exact signed state ID. `FinishAdmission` writes that timestamp in the same transaction that activates the event and updates its visibility index (`internal/store/repoadmission.go:249–289`). Across 34 fixture states captured by a read-only SQLite snapshot, **all 34 became active after the audit had closed its post-push fetch**, by 24–121 ms (median 43 ms). For example, `b65aa669…` closed at `22:13:21.671395Z` and its visible transition was recorded at `22:13:21.729Z`. This is evidence of a fixture timing miss, not just a matching error string. The existing `TestGRASP02PendingFirstPush` verifies the sequence through admission and a normal clone without requiring a 200 ms deadline. No admission rule, mirror gate, audit sleep, or test assertion was changed. The event-driven fix for the audit fixture is to keep a scoped exact-ID `REQ` open past EOSE until the state arrives, with a failure deadline rather than a fixed sleep; that belongs to the separate audit-conformance work.
+
+The four gates on rebased `e7fa8f7` all exited `0`: `go vet ./...`, `go vet -tags full ./...`, `go test -count=1 ./...`, and `go test -tags full -count=1 ./...`. No disposable audit containers, volumes, or temporary trees remained after the runs.
+
 ## Original qualification runs
 
 ```sh
