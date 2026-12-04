@@ -1,12 +1,16 @@
 package api
 
 import (
+	"context"
+	"crypto/subtle"
 	"database/sql"
 	"encoding/json"
 	"net/http"
 	"strings"
 
 	"fiatjaf.com/nostr"
+	"github.com/sharegap/grasp-gitea/internal/auth"
+	"github.com/sharegap/grasp-gitea/internal/nostrauthz"
 	"github.com/sharegap/grasp-gitea/internal/publisher"
 )
 
@@ -41,6 +45,31 @@ func (s *Server) proposeRepositoryState(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	writeJSON(w, http.StatusAccepted, map[string]string{"status": "queued", "digest": digest})
+}
+
+func (s *Server) SetHeldPRTip(fn func(context.Context, nostrauthz.RepositoryCoordinate, nostr.ID) (string, error)) {
+	s.heldPRTip = fn
+}
+
+func (s *Server) heldPullRequestTip(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	if s.apiToken == "" || subtle.ConstantTimeCompare([]byte(r.Header.Get("Authorization")), []byte("Bearer "+auth.HeldPRHookToken(s.apiToken))) != 1 {
+		http.Error(w, "invalid Git hook credential", http.StatusUnauthorized)
+		return
+	}
+	q := r.URL.Query()
+	c, err := nostrauthz.ParseRepositoryCoordinate("30617:" + q.Get("pubkey") + ":" + q.Get("repo_id"))
+	id, idErr := nostr.IDFromHex(q.Get("id"))
+	if err != nil || idErr != nil {
+		http.Error(w, "invalid Git hook coordinate or event ID", http.StatusBadRequest)
+		return
+	}
+	tip, err := s.heldPRTip(r.Context(), c, id)
+	if err != nil {
+		http.Error(w, "PR tip unavailable", http.StatusServiceUnavailable)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"commit": tip})
 }
 
 func (s *Server) proposedRepositoryState(w http.ResponseWriter, r *http.Request) {

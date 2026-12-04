@@ -538,6 +538,12 @@ func (s *Service) Commit(ctx context.Context, decision Decision) (accepted bool,
 			return errors.New("repository placement changed during Git checks")
 		}
 		d.Requirements, d.Held = checked.Requirements, checked.Held
+		ev := d.input.Event
+		if s.hydration && d.contributor == nil && d.RepoPath != "" && len(d.Requirements) == 1 && (ev.Kind == nostr.KindGitPullRequest || ev.Kind == nostr.KindGitPullRequestUpdate) {
+			if _, err := discardMismatchedPRRef(ctx, d.RepoPath, ev.ID, d.Requirements[0]); err != nil {
+				return err
+			}
+		}
 		if d.contributor != nil && !d.Held {
 			release, err := d.contributor.Prepare(ctx, d.input.Event, d.Coordinate)
 			if err != nil {

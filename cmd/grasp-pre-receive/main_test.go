@@ -12,7 +12,46 @@ import (
 
 	"fiatjaf.com/nostr"
 	"fiatjaf.com/nostr/nip34"
+	"github.com/sharegap/grasp-gitea/internal/auth"
 )
+
+func TestHeldPRTipCheck(t *testing.T) {
+	token := t.TempDir() + "/token"
+	if err := os.WriteFile(token, []byte("hook-token\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("GRASP_HOOK_ADMIN_TOKEN_FILE", token)
+	owner, id, tip := strings.Repeat("a", 64), strings.Repeat("b", 64), strings.Repeat("c", 40)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		q := r.URL.Query()
+		if r.URL.Path != "/repository-state/held-pr-tip" || r.Header.Get("Authorization") != "Bearer "+auth.HeldPRHookToken("hook-token") || q.Get("pubkey") != owner || q.Get("repo_id") != "demo" {
+			http.Error(w, "wrong request", http.StatusUnauthorized)
+			return
+		}
+		switch q.Get("id") {
+		case id:
+			_ = json.NewEncoder(w).Encode(map[string]string{"commit": tip})
+		case strings.Repeat("e", 64):
+			_ = json.NewEncoder(w).Encode(map[string]string{"commit": ""})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+	t.Setenv("GRASP_HOOK_ADMIN_URL", server.URL)
+	if err := checkHeldPRTip(t.Context(), owner, "demo", id, tip); err != nil {
+		t.Fatalf("matching signed tip refused: %v", err)
+	}
+	if err := checkHeldPRTip(t.Context(), owner, "demo", id, strings.Repeat("d", 40)); err == nil || !strings.Contains(err.Error(), "declared tip") {
+		t.Fatalf("mismatched held tip: %v", err)
+	}
+	if err := checkHeldPRTip(t.Context(), owner, "demo", strings.Repeat("e", 64), tip); err != nil {
+		t.Fatalf("unclaimed PR ref refused: %v", err)
+	}
+	if err := checkHeldPRTip(t.Context(), owner, "demo", strings.Repeat("f", 64), tip); err == nil {
+		t.Fatal("missing hook route treated as an authenticated no-match")
+	}
+}
 
 func TestFetchProposedRepositoryState(t *testing.T) {
 	key := nostr.Generate()

@@ -13,11 +13,13 @@ import (
 	"strings"
 	"time"
 
+	"fiatjaf.com/nostr"
 	"github.com/sharegap/grasp-gitea/internal/archiveplacement"
 	"github.com/sharegap/grasp-gitea/internal/config"
 	"github.com/sharegap/grasp-gitea/internal/giteaproxy"
 	"github.com/sharegap/grasp-gitea/internal/metrics"
 	"github.com/sharegap/grasp-gitea/internal/nip05resolve"
+	"github.com/sharegap/grasp-gitea/internal/nostrauthz"
 	"github.com/sharegap/grasp-gitea/internal/policy"
 	"github.com/sharegap/grasp-gitea/internal/provisioner"
 	"github.com/sharegap/grasp-gitea/internal/publisher"
@@ -55,6 +57,8 @@ type Server struct {
 	repositoryInspector     giteaproxy.RepositoryInspector
 	domainAffiliationMaxAge time.Duration
 	rootRelayHandler        http.Handler
+	completeGitReceive      func(context.Context, store.Mapping) error
+	heldPRTip               func(context.Context, nostrauthz.RepositoryCoordinate, nostr.ID) (string, error)
 	signerAuthorizer        SignerAuthorizer
 	policyStore             *policy.Store
 	tenantOperator          TenantOperator
@@ -133,6 +137,10 @@ func (s *Server) SetPendingGit(fn func(http.ResponseWriter, *http.Request, strin
 	s.pendingGit = fn
 }
 
+func (s *Server) SetGitReceiveCompletion(fn func(context.Context, store.Mapping) error) {
+	s.completeGitReceive = fn
+}
+
 // SetRepositoryInspector installs the live Gitea repository metadata source
 // used to fail closed when building public domain catalogs.
 func (s *Server) SetRepositoryInspector(inspector giteaproxy.RepositoryInspector) {
@@ -181,6 +189,9 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/signer/authorize", method(http.MethodPost, s.requireAuth(s.signerAuthorize)))
 	mux.HandleFunc("/repository-state/propose", method(http.MethodPost, s.requireAuth(s.proposeRepositoryState)))
 	mux.HandleFunc("/repository-state/proposed", method(http.MethodGet, s.requireAuth(s.proposedRepositoryState)))
+	if s.heldPRTip != nil {
+		mux.HandleFunc("/repository-state/held-pr-tip", method(http.MethodGet, s.heldPullRequestTip))
+	}
 	if s.archivePlacementDir != "" {
 		mux.HandleFunc("/repository-state/push-access", method(http.MethodGet, s.requireAuth(s.repositoryPushAccess)))
 	}

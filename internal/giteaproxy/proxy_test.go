@@ -165,6 +165,64 @@ func linkedPrincipal() auth.TokenPrincipal {
 
 // --- Mapped npub (public GRASP) surface -------------------------------------
 
+func TestMappedGitCompletesBeforeSendingReceiveReport(t *testing.T) {
+	finished := make(chan struct{})
+	const unpack = "000eunpack ok\n"
+	const refs = "0017ok refs/heads/main\n0000"
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/x-git-receive-pack-result")
+		_, _ = w.Write([]byte(unpack))
+		w.(http.Flusher).Flush()
+		_, _ = w.Write([]byte(refs))
+		close(finished)
+	}))
+	defer backend.Close()
+	proxy, err := New(Config{GiteaURL: backend.URL}, nil, stubInspector{id: 7}, nil, discardLogger())
+	if err != nil {
+		t.Fatal(err)
+	}
+	w := httptest.NewRecorder()
+	m := mapped(7)
+	called := false
+	m.ReceiveComplete = func(ctx context.Context) error {
+		select {
+		case <-finished:
+		default:
+			t.Fatal("completion ran before the backend finished writing")
+		}
+		if w.Body.Len() != 0 {
+			t.Fatal("receive result was sent before completion")
+		}
+		called = true
+		return nil
+	}
+	r := httptest.NewRequest(http.MethodPost, "/npub1owner/repo.git/git-receive-pack", nil)
+	proxy.ServeMappedGit(w, r, m, "git-receive-pack")
+	if !called || w.Code != http.StatusOK || w.Body.String() != unpack+refs {
+		t.Fatalf("receive response: called=%v status=%d body=%q", called, w.Code, w.Body.String())
+	}
+}
+
+func TestReceiveReportCommitDetection(t *testing.T) {
+	pkt := func(s string) string { return fmt.Sprintf("%04x%s", len(s)+4, s) }
+	const unpack = "unpack ok\n"
+	const okRef = "ok refs/heads/main\n"
+	const ngRef = "ng refs/heads/next hook declined\n"
+	for _, tc := range []struct {
+		wire string
+		want bool
+	}{
+		{pkt(unpack) + pkt(ngRef) + "0000", false},
+		{pkt(unpack) + pkt(ngRef) + pkt(okRef) + "0000", true},
+		{pkt("\x02"+pkt(okRef)) + pkt("\x01"+pkt(unpack)+pkt(ngRef)+"0000") + "0000", false},
+		{pkt("\x01"+pkt(unpack)) + pkt("\x01"+pkt(okRef)+"0000") + "0000", true},
+	} {
+		if got := receiveReportCommitted([]byte(tc.wire)); got != tc.want {
+			t.Fatalf("wire %q: committed=%v, want %v", tc.wire, got, tc.want)
+		}
+	}
+}
+
 func TestMappedGitAnonymousPublicRepoUsesServiceIdentity(t *testing.T) {
 	env := newProxyEnv(t, Config{
 		GitBackendUser: "grasp-bridge", GitBackendPassword: "service-secret",

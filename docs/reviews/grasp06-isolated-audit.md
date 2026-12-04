@@ -22,15 +22,44 @@ ref=/Users/bizarro/Documents/Dev/ngit-grasp
 scripts/grasp-audit-local.sh "$ref" 02,06,lifecycle 24310 >w14-baseline-enabled.json
 scripts/grasp-audit-local.sh "$ref" off 24320 >w14-baseline-off.json
 scripts/grasp-audit-local.sh "$ref" 02,06,lifecycle 24330 >w14-first.json 2>w14-first.log
+scripts/grasp-audit-local.sh "$ref" 02,06,lifecycle 24340 >w14-hosted.json 2>w14-hosted.log
+scripts/grasp-audit-local.sh "$ref" 02,06,lifecycle 24350 >w14-target.json 2>w14-target.log
+scripts/grasp-audit-local.sh "$ref" off 24360 >w14-off.json 2>w14-off.log
+scripts/grasp-audit-local.sh "$ref" 02,06,lifecycle 24370 >w14-receive.json 2>w14-receive.log
+for p in 24380 24390 24400; do
+  RUST_LOG=nostr_sdk::relay::inner=debug timeout 300 scripts/grasp-audit-local.sh "$ref" 02,06,lifecycle "$p" >"w14-final-$p.json" 2>"w14-final-$p.log"
+done
+scripts/grasp-audit-local.sh "$ref" off 24360 >w14-final-off.json 2>w14-final-off.log
 ```
 
 | Stage / run | Exit | GRASP-01 pass/fail/skip | GRASP-06 pass/fail/skip | Total pass/fail/skip |
 |---|---:|---:|---:|---:|
 | Target baseline `isolated-2c6b6c4b` | 1 | 19/43/0 | 8/3/1 | 27/46/1 |
 | Off baseline `isolated-58effbcb` | 1 | 10/52/0 | 1/0/11 | 11/52/11 |
-| Local first-push completion + public root CORS | 1 | 44/18/0 | 10/1/1 | 54/19/1 |
+| Local first-push completion + root CORS, `isolated-aac9885e` | 1 | 44/18/0 | 10/1/1 | 54/19/1 |
+| Disposable hosted Git credentials, `isolated-9c74ddf5` | 1 | 48/14/0 | 10/1/1 | 58/15/1 |
+| Deny-only pending receive + mismatched-ref cleanup, `isolated-bb2ab167` | 1 | 51/11/0 | 10/1/1 | 61/12/1 |
+| Off control with root CORS, `isolated-e5c429b3` | 1 | 14/48/0 | 1/0/11 | 15/48/11 |
+| Mapped receive completion + held-PR check, `isolated-ee268f92` | 1 | 54/8/0 | 11/0/1 | 65/8/1 |
+| Final target 1/3, `isolated-fbc1f70b` | 1 | 54/8/0 | 11/0/1 | 65/8/1 |
 
-First-push completion uses the normal placement and admission fences, not a shortened hydration deadline. The Go test checks visibility and installed refs immediately after push with no worker, plus durable recovery after a provisioning failure. In the live run all four CORS checks, `send_receive_event`, `create_subscription`, owner-state push, and both forward GRASP-06 mirror assertions passed. The remaining GRASP-06 skip (`prs_namespace_404_when_grasp06_not_advertised`) is not applicable to this configuration. The only parity-off behavior change at this checkpoint is public root CORS; neither private routing nor NIP-11 capability content changed.
+First-push completion uses the normal placement and admission fences, not a shortened hydration deadline. The Go test checks visibility and installed refs immediately after push with no worker, plus durable recovery after a provisioning failure. In the live run all four CORS checks, `send_receive_event`, `create_subscription`, owner-state push, and both forward GRASP-06 mirror assertions passed. The remaining GRASP-06 skip (`prs_namespace_404_when_grasp06_not_advertised`) is not applicable to this configuration. The only parity-off observable change is public root CORS; neither private routing nor NIP-11 capability content changed. The off run changes exactly the four root CORS checks from fail to pass. Legacy provisioning remains asynchronous; neither held-transport fixes nor the canonical mapped-push barrier run with GRASP-02 disabled.
+
+For hosted pushes, the runner provisions disposable Gitea backend and hook credentials instead of using a public write challenge as part of the test. Full builds use the same admission completion after Gitea's receive report and before relaying a successful report. This checks local Git state and current policy only. The result buffer is bounded to 1 MiB; an oversize upstream report is a transport failure, not positive Git acknowledgement. The authenticated pre-receive tip lookup returns only the scalar commit for an ordinary held or active PR at the exact canonical coordinate. Deploy the existing hook admin secret on the protected Git hook network; the new tip endpoint uses a scoped derivative rather than sending the admin bearer. The pre-receive check is not the only fence: completion rechecks known PRs and removes a mismatched late ref using its expected old value. The initial pending path denies updates without signed state at the Git ref level without unpacking their packs. Archive-only and unknown paths do not gain a write offer.
+
+All GRASP-06 mirror checks passed once standard hosted pushes released their holds before returning. Admission-by-reference and `send_receive_event` passed after fixture setup worked; no reference policy was loosened. `deletion_by_event_id_removes_purgatory_state_event` also passed. The table below lists all eight remaining target-mode failures by actual test or fixture dependency.
+
+| Remaining check(s) | Evidence and disposition |
+|---|---|
+| `close_subscription` | `nip01_smoke.rs:173–226` opens two exact-ID subscriptions and expects a future EVENT on the control. The pinned `fiatjaf.com/nostr` `316ef6591fa2` `khatru/handlers.go:309–333` emits EOSE for an ID filter but deliberately registers no live listener when `filter.IDs != nil`. The control therefore cannot receive the live EVENT whether or not CLOSE worked. This is a dependency limitation in live exact-ID REQ, not evidence that the CLOSE handler failed to remove a registered subscription. No alternate filter or dependency fork was substituted. |
+| `state_event_accepted_for_purgatory_announcement` | `purgatory.rs:330–344` uses `abc123` in a signed ref. NIP-34 § Repository State Announcements specifies a `commit-id`; `internal/nostrstate/signed_refs.go` and pending receive require a full object ID so an absent object can be bound unambiguously to the signed state. Do not authorize a Git update from a mutable prefix. |
+| `deletion_by_coordinate_removes_purgatory_state_event` | The audit fails at the reciprocal announcement, with `blocked: announcement does not list this service`, before it sends the deletion. GRASP-01 `01.md:7` requires service listing unless GRASP-05 is implemented. The maintained exception is scoped to GRASP-05 (`internal/repoadmission/archive.go:58–76`); this run does not enable it. The failure is not evidence that coordinate deletion was evaluated. |
+| `test_push_authorized_by_confirmed_maintainer_state` | The fixture at `fixtures.rs:1558–1609` sends a reciprocal announcement for the maintainer's own canonical path, then sends the maintainer's state for the owner. That separate listed path has not received its related Git data, so the reciprocal announcement is held. In `isolated-fbc1f70b`, both reciprocal event `c840dc948e2d…` and its state `86915d34b47d…` received positive `OK`; a subsequent exact-ID `REQ` for the state received only EOSE, not EVENT. The bridge's accepted-only resolver (`cmd/grasp-bridge/embedded_full.go:44–123,253`) does not use held announcements as hosted state authority. No unconfirmed maintainer or held-authority shortcut was added. |
+| `test_push_authorized_by_recursive_maintainer_state`, `accept_maintainer_discovery_announcement_without_service`, `test_head_set_after_state_event_with_existing_commit`, `test_head_set_after_git_push_with_required_oids` | All fail inside the first maintainer fixture above, before the checks' own assertions. Independently, the recursive fixture (`fixtures.rs:1205` onward) deliberately submits a non-listed announcement, which is rejected in this profile for the same reason as the coordinate-deletion setup. These are not observed HEAD failures. |
+
+**Go gates:** `go vet ./...`, `go vet -tags full ./...`, `go test -count=1 ./...`, and `go test -tags full -count=1 ./...` each exited **0**.
+
+**Nostr Protocol Smells review (W14 diff):** No new relay poll, timer-based subscription completion, ignored relay frame, broadened filter, or alteration to curation/reference rules. Receive completion is triggered by local Git completion and goes through the existing durable admission, visibility and placement checks. The held-PR hook is a coordinate-scoped, authenticated local rejection proof, not a public subscription or accepted-feed publication. Review identified races between event admission and Git's ref update, and between durable promotion and Git application; regression coverage checks a late mismatched ref under placement and an interrupted application retried from active admission. The pre-existing exact-ID live REQ limitation described above remains.
 
 ## Security review follow-up
 

@@ -2,6 +2,7 @@ package api
 
 import (
 	"bytes"
+	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -275,12 +276,11 @@ func (s *Server) gitHTTPNpubProxy(w http.ResponseWriter, r *http.Request, npub, 
 		http.Error(w, "git backend unavailable", http.StatusBadGateway)
 		return
 	}
-	s.giteaProxy.ServeMappedGit(w, r, giteaproxy.MappedRepo{
-		Owner:         mapping.Owner,
-		Name:          mapping.RepoName,
-		ExpectedID:    mapping.GiteaRepoID,
-		PrivateMember: s.private != nil,
-	}, gitSubpath)
+	mapped := giteaproxy.MappedRepo{Owner: mapping.Owner, Name: mapping.RepoName, ExpectedID: mapping.GiteaRepoID, PrivateMember: s.private != nil}
+	if s.completeGitReceive != nil {
+		mapped.ReceiveComplete = func(ctx context.Context) error { return s.completeGitReceive(ctx, mapping) }
+	}
+	s.giteaProxy.ServeMappedGit(w, r, mapped, gitSubpath)
 }
 
 func mappedRequestWrites(r *http.Request, gitSubpath string) bool {

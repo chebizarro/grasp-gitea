@@ -434,6 +434,7 @@ func main() {
 	bindArchiveAccess(cfg, policies, st)
 	hookInstaller.SetArchiveAccess(cfg.GRASP05Enabled)
 	hookInstaller.SetPrivateMode(cfg.GRASP08Enabled)
+	hookInstaller.SetHeldPRLookup(cfg.GRASP02Enabled && cfg.AdminAPIToken != "")
 	nip05Resolver := nip05resolve.NewResolver(5 * time.Minute)
 	tenantSvc := tenant.New(sharedStore, giteaClient, cfg.TenantReconciliationEnabled, logger).WithDomainAffiliationMaxAge(cfg.DomainAffiliationMaxAge)
 	provisionerSvc := provisioner.New(cfg, st, sharedStore, tenantSvc, giteaClient, hookInstaller, nip05Resolver, logger)
@@ -729,6 +730,10 @@ func main() {
 	if hydrator != nil {
 		apiServer.SetPendingGit(hydrator.ServePendingGit)
 		apiServer.SetPendingGitLanding(hydrator.PendingLanding)
+		apiServer.SetGitReceiveCompletion(hydrator.CompleteMappedReceive)
+		if !cfg.GRASP08Enabled && cfg.AdminAPIToken != "" {
+			apiServer.SetHeldPRTip(admission.HeldPRTip)
+		}
 	}
 	apiServer.SetPolicyStore(policies)
 	apiServer.SetAffiliationStore(sharedStore)

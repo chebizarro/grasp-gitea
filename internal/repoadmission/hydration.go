@@ -143,6 +143,16 @@ func validateHydrationAnnouncement(ev nostr.Event) error {
 // PendingGitRead permits an empty transport view, not repository or event
 // visibility. Unlike receive-pack this needs no signed state yet.
 func (s *Service) PendingGitRead(ctx context.Context, coordinate nostrauthz.RepositoryCoordinate) (bool, error) {
+	return s.pendingGitView(ctx, coordinate, false)
+}
+
+// PendingGitReceiveDenial allows Git to report a ref-level refusal for an
+// otherwise writable pending path. A read-only archive does not offer writes.
+func (s *Service) PendingGitReceiveDenial(ctx context.Context, coordinate nostrauthz.RepositoryCoordinate) (bool, error) {
+	return s.pendingGitView(ctx, coordinate, true)
+}
+
+func (s *Service) pendingGitView(ctx context.Context, coordinate nostrauthz.RepositoryCoordinate, listedOnly bool) (bool, error) {
 	coord := key(coordinate)
 	if coord == "" || !s.hydration || s.ledger.RepositoryBlacklisted(coord) {
 		return false, nil
@@ -164,11 +174,18 @@ func (s *Service) PendingGitRead(ctx context.Context, coordinate nostrauthz.Repo
 		if hold.SoftExpired || !hold.Expires.After(now) {
 			continue
 		}
-		_, err := s.checkHeldAnnouncement(ctx, hold)
+		ev, err := s.checkHeldAnnouncement(ctx, hold)
 		if errors.Is(err, ErrRejected) {
 			continue
 		}
-		return err == nil, err
+		if err != nil || !listedOnly {
+			return err == nil, err
+		}
+		d, err := s.policy(ctx, Input{Event: ev, Origin: Origin(hold.Origin), SourceRelay: hold.Source, ReceivedAt: time.UnixMilli(hold.Received)})
+		if errors.Is(err, ErrRejected) {
+			continue
+		}
+		return d.Disposition == "listed" && err == nil, err
 	}
 	return false, nil
 }

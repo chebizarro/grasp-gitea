@@ -105,6 +105,74 @@ func (h *Hydrator) ObserveLocalPush(ctx context.Context, m store.Mapping, oid st
 	return nil
 }
 
+// CompleteMappedReceive rechecks locally satisfied holds before the
+// canonical Git response is sent. This never fetches from other services.
+func (h *Hydrator) CompleteMappedReceive(ctx context.Context, m store.Mapping) error {
+	ctx, cancel := context.WithTimeout(ctx, maxHydrationJobTime)
+	defer cancel()
+	c := nostrauthz.RepositoryCoordinate{OwnerPubkey: m.Pubkey, RepoID: m.RepoID}
+	current, err := h.ledger.GetProvisionedMappingByRepoAddr(ctx, c.OwnerPubkey, c.RepoID)
+	if err != nil {
+		return err
+	}
+	if current.Migrating || current.GiteaRepoID != m.GiteaRepoID || current.Owner != m.Owner || current.RepoName != m.RepoName {
+		return repoadmission.ErrRejected
+	}
+	rows, err := h.ledger.HydrationRecords(ctx, c.String())
+	if err != nil {
+		return err
+	}
+	var activeStateChecked bool
+	var mismatch bool
+	for _, row := range rows {
+		if row.Kind == int(nostr.KindRepositoryAnnouncement) {
+			continue
+		}
+		if row.Phase == "active" && row.Kind == int(nostr.KindRepositoryState) {
+			if activeStateChecked {
+				continue
+			}
+			activeStateChecked = true
+		}
+		d, err := h.admission.CurrentGitDemand(ctx, row)
+		if errors.Is(err, repoadmission.ErrRejected) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		if d.RepoPath == "" || d.PendingAnnouncement != "" {
+			continue
+		}
+		if d.Event.Kind == nostr.KindGitPullRequest || d.Event.Kind == nostr.KindGitPullRequestUpdate {
+			removed, err := h.admission.CheckReceivedPR(ctx, d)
+			if errors.Is(err, repoadmission.ErrRejected) {
+				continue
+			}
+			if err != nil {
+				return err
+			}
+			mismatch = mismatch || removed
+		}
+		if len(h.missing(ctx, d.RepoPath, purgatory.RequiredSHAs(&d.Event))) == 0 {
+			if err := h.releaseReceived(ctx, c, d.Event); err != nil && !errors.Is(err, repoadmission.ErrRejected) {
+				return err
+			}
+		}
+	}
+	if mismatch {
+		return errors.New("received a PR ref that conflicts with its signed tip")
+	}
+	return nil
+}
+
+func (h *Hydrator) releaseReceived(ctx context.Context, c nostrauthz.RepositoryCoordinate, ev nostr.Event) error {
+	if err := h.admission.PromoteGitDemand(ctx, ev.ID.Hex()); err != nil {
+		return err
+	}
+	return h.sync.ApplyGitFeed(ctx, h.admission, repoadmission.FeedItem{Event: ev, EventID: ev.ID.Hex(), Coordinate: c, Visible: true})
+}
+
 func (h *Hydrator) Accept(ctx context.Context, item repoadmission.FeedItem) error {
 	if !item.Visible || item.Contributor || item.Coordinate.OwnerPubkey == "" {
 		return nil

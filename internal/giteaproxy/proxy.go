@@ -142,10 +142,11 @@ type planKey struct{}
 // plan is the per-request routing and credential decision.
 type plan struct {
 	// backendPath, when non-empty, replaces the outgoing path.
-	backendPath string
-	cred        credential
-	class       Classification
-	principal   *auth.TokenPrincipal
+	backendPath     string
+	receiveComplete func(context.Context) error
+	cred            credential
+	class           Classification
+	principal       *auth.TokenPrincipal
 	// downstreamUser/PAT is the hidden credential to inject, if any.
 	downstreamUser string
 	downstreamPAT  string
@@ -503,10 +504,11 @@ func (p *Proxy) serveNostrProof(w http.ResponseWriter, r *http.Request, class Cl
 // provisioned, so a deleted-and-recreated repository at the same path is
 // never served under the original NIP-34 coordinate.
 type MappedRepo struct {
-	Owner         string
-	Name          string
-	ExpectedID    int64
-	PrivateMember bool // set only after canonical GRASP-08 authorization
+	Owner           string
+	Name            string
+	ExpectedID      int64
+	PrivateMember   bool // set only after canonical GRASP-08 authorization
+	ReceiveComplete func(context.Context) error
 }
 
 // ServeMappedGit proxies a canonical npub git path to its mapped Gitea
@@ -528,6 +530,9 @@ func (p *Proxy) ServeMappedGit(w http.ResponseWriter, r *http.Request, mapped Ma
 
 	backendPath := "/" + owner + "/" + repoName + ".git/" + gitSubpath
 	pl := plan{backendPath: backendPath, class: class, npubSurface: true}
+	if class.Surface == SurfaceGit && r.Method == http.MethodPost && gitSubpath == "git-receive-pack" {
+		pl.receiveComplete = mapped.ReceiveComplete
+	}
 	cred := p.extractCredential(r)
 	pl.cred = cred
 
@@ -798,6 +803,23 @@ func (p *Proxy) modifyResponse(resp *http.Response) error {
 	if pl != nil && pl.npubSurface {
 		setGitHTTPCORS(resp.Header)
 		sanitizeGitBackendResponse(resp)
+		if pl.receiveComplete != nil && resp.StatusCode == http.StatusOK && resp.Header.Get("Content-Type") == "application/x-git-receive-pack-result" {
+			// The upstream Git process may flush progress before its refs are
+			// committed. Read through EOF before checking local prerequisites,
+			// and withhold the bounded report until admission has completed.
+			const maxReceiveReport = 1 << 20
+			payload, err := io.ReadAll(io.LimitReader(resp.Body, maxReceiveReport+1))
+			_ = resp.Body.Close()
+			resp.Body = io.NopCloser(bytes.NewReader(payload))
+			if err != nil || len(payload) > maxReceiveReport {
+				return errors.New("invalid upstream Git receive report")
+			}
+			if receiveReportCommitted(payload) {
+				if err := pl.receiveComplete(resp.Request.Context()); err != nil {
+					return fmt.Errorf("complete upstream Git receive: %w", err)
+				}
+			}
+		}
 		// A mapped LFS batch response carries transfer hrefs pointing at the
 		// backend origin; rewrite them so the private address never reaches
 		// a public client.

@@ -65,7 +65,8 @@ func refreshArchiveHooks(ctx context.Context, enabled bool, ledger *store.SQLite
 			}
 			continue
 		}
-		if err := installer.RefreshArchiveAccess(m.Owner, m.RepoName, m.Npub, m.RepoID); err != nil {
+		owner, repo := m.PhysicalRepositoryNames()
+		if err := installer.RefreshArchiveAccess(owner, repo, m.Npub, m.RepoID); err != nil {
 			return err
 		}
 	}

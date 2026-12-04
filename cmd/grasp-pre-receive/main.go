@@ -20,6 +20,7 @@ import (
 	"fiatjaf.com/nostr/nip19"
 	"fiatjaf.com/nostr/nip34"
 
+	"github.com/sharegap/grasp-gitea/internal/auth"
 	"github.com/sharegap/grasp-gitea/internal/nostrstate"
 	"github.com/sharegap/grasp-gitea/internal/nostrverify"
 	"github.com/sharegap/grasp-gitea/internal/refsnostr"
@@ -106,6 +107,15 @@ func main() {
 	}
 
 	checker := newRelayNostrRefChecker(ctx, relayURL, privateMode)
+	if !privateMode && os.Getenv("GRASP_HOOK_HELD_PR_LOOKUP") == "1" {
+		visible := checker
+		checker = func(id, tip string) error {
+			if err := visible(id, tip); err != nil {
+				return err
+			}
+			return checkHeldPRTip(ctx, pubkey, repoID, id, tip)
+		}
+	}
 	if err := evaluatePushUpdates(updates, state, checker); err != nil {
 		if ctx.Err() != nil {
 			reject("push verification timed out")
@@ -117,6 +127,42 @@ func main() {
 			reject(err.Error())
 		}
 	}
+}
+
+func checkHeldPRTip(ctx context.Context, pubkey, repoID, eventID, tip string) error {
+	token, err := os.ReadFile(envOrDefault("GRASP_HOOK_ADMIN_TOKEN_FILE", "/run/secrets/grasp-admin-api-token"))
+	if err != nil || strings.TrimSpace(string(token)) == "" {
+		return errors.New("cannot read PR hook credential")
+	}
+	admin := strings.TrimRight(envOrDefault("GRASP_HOOK_ADMIN_URL", "http://grasp-bridge:8090"), "/")
+	q := url.Values{"pubkey": {pubkey}, "repo_id": {repoID}, "id": {eventID}}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, admin+"/repository-state/held-pr-tip?"+q.Encode(), nil)
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Authorization", "Bearer "+auth.HeldPRHookToken(strings.TrimSpace(string(token))))
+	client := http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	res, err := client.Do(req)
+	if err != nil {
+		return err
+	}
+	defer res.Body.Close()
+	if res.StatusCode != http.StatusOK {
+		return fmt.Errorf("PR hold lookup unavailable: status %d", res.StatusCode)
+	}
+	var proof struct {
+		Commit *string `json:"commit"`
+	}
+	if err := json.NewDecoder(io.LimitReader(res.Body, 1024)).Decode(&proof); err != nil {
+		return err
+	}
+	if proof.Commit == nil {
+		return errors.New("invalid PR tip proof")
+	}
+	if *proof.Commit != "" && *proof.Commit != tip {
+		return fmt.Errorf("push rejected: refs/nostr/%s conflicts with the held PR's declared tip", eventID)
+	}
+	return nil
 }
 
 func fetchProposedRepositoryState(ctx context.Context, pubkey string, repoID string) (*nip34.RepositoryState, error) {

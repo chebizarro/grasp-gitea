@@ -103,14 +103,26 @@ for address, port in zip(('127.0.0.1', '127.0.0.1', '0.0.0.0'), sys.argv[1:]):
         s.bind((address, int(port)))
 PY
 mkdir -p "$run/gitea/git/repositories" "$run/state"
+forge_password="Audit-$(openssl rand -hex 20)"
+forge_flags=()
+flags=()
+if has 02; then
+ # Hosted pushes use the same hidden credential and authenticated hook
+ # lookup as the guarded deployment. This token is scoped to this run.
+ hook_token=$(openssl rand -hex 32)
+ printf '%s\n' "$hook_token" >"$run/hook-token"
+ chmod 644 "$run/hook-token" # Gitea's unprivileged hook user; parent is 0700.
+ forge_flags=(-v "$run/hook-token:/run/secrets/grasp-admin-api-token:ro" -e "GRASP_HOOK_ADMIN_URL=http://host.docker.internal:$public")
+ flags=("GIT_BACKEND_USER=auditadmin" "GIT_BACKEND_PASSWORD=$forge_password" "ADMIN_API_TOKEN=$hook_token")
+fi
 managed docker run --rm -d --name "$forge" --label "$label" --add-host host.docker.internal:host-gateway \
  -p "127.0.0.1:$base:3000" -v "$run/gitea:/data" -v "$run/hook:/usr/local/bin/grasp-pre-receive:ro" \
  -e GITEA__repository__ROOT=/data/git/repositories -e GITEA__database__DB_TYPE=sqlite3 \
  -e GITEA__database__PATH=/data/gitea/gitea.db -e GITEA__security__INSTALL_LOCK=true \
- -e "GITEA__server__ROOT_URL=$origin/" -e GITEA__server__DISABLE_SSH=true gitea/gitea:1.24.6 >&2
+ -e "GITEA__server__ROOT_URL=$origin/" -e GITEA__server__DISABLE_SSH=true ${forge_flags[@]+"${forge_flags[@]}"} gitea/gitea:1.24.6 >&2
 managed curl --retry 15 --retry-all-errors --retry-delay 1 --max-time 3 -fsS "http://127.0.0.1:$base/api/v1/version" >&2
 managed docker exec -u git "$forge" gitea admin user create --username auditadmin \
- --password "Audit-$(openssl rand -hex 20)" --email audit@example.test --admin --must-change-password=false >&2
+ --password "$forge_password" --email audit@example.test --admin --must-change-password=false >&2
 token=$(docker exec -u git "$forge" gitea admin user generate-access-token --username auditadmin --token-name local-audit --scopes all --raw)
 cat >"$run/key.go" <<'GO'
 package main
@@ -120,7 +132,6 @@ GO
 umask 077
 managed go run "$run/key.go" >"$run/service-key"
 openssl rand -hex 32 >"$run/audit-key"
-flags=()
 for p in 02 03 05 06; do
  enabled=false
  if has "$p"; then enabled=true; fi
@@ -153,6 +164,9 @@ printf '%q ' "${cmd[@]}" >&2; echo >&2
 rc=0
 managed "${cmd[@]}" >"$run/audit.json" || rc=$?
 cat "$run/audit.json"
+if (( rc != 0 )); then
+ grep '"level":"ERROR"' "$run/bridge.log" | tail -15 >&2 || :
+fi
 python3 - "$run/audit.json" "$rc" >&2 <<'PY' || :
 import json, sys
 print('audit exit:', sys.argv[2])

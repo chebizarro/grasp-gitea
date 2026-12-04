@@ -168,7 +168,7 @@ func testPendingFirstPush(t *testing.T, failProvision bool) {
 		want int
 	}{
 		{clone, 200},
-		{clone + "/info/refs?service=git-receive-pack", 404},
+		{clone + "/info/refs?service=git-receive-pack", 200},
 		{server.URL + "/" + mapping.Npub + "/unknown.git/info/refs?service=git-upload-pack", 404},
 	} {
 		resp, err := server.Client().Get(tc.url)
@@ -185,6 +185,14 @@ func testPendingFirstPush(t *testing.T, failProvision bool) {
 		return fixtureGit(t, local, "rev-parse", "HEAD")
 	}
 	wrong, oid := commit("wrong initial target"), commit("signed initial target")
+	unsigned := exec.CommandContext(ctx, "git", "push", clone, "HEAD:refs/heads/main")
+	unsigned.Dir = local
+	if out, err := unsigned.CombinedOutput(); err == nil || !strings.Contains(string(out), "[remote rejected]") || !strings.Contains(string(out), "signed repository state") {
+		t.Fatalf("unsigned pending push did not give a Git ref rejection: %v %s", err, out)
+	}
+	if _, err := os.Stat(admission.HydrationStage(ann.ID)); !os.IsNotExist(err) {
+		t.Fatalf("unsigned pending push created staging: %v", err)
+	}
 	state := hydrationEvent(t, nostr.KindRepositoryState, clock(), nostr.Tag{"d", "repo"}, nostr.Tag{"refs/heads/main", oid})
 	if accepted, err := admission.Submit(ctx, repoadmission.Input{Event: state}); accepted || err != nil {
 		t.Fatalf("expected state hold: %v %v", accepted, err)
@@ -331,6 +339,54 @@ func testPendingFirstPush(t *testing.T, failProvision bool) {
 	}
 	if relayReads.Load() != 0 || giteaAttempts.Load() != wantAttempts {
 		t.Fatalf("pending push did not use local provisioning: relay=%d provision=%d", relayReads.Load(), giteaAttempts.Load())
+	}
+	coord := nostrauthz.RepositoryCoordinate{OwnerPubkey: author.Hex(), RepoID: "repo"}
+	prOID := commit("signed PR arriving after the event")
+	pr := hydrationEvent(t, nostr.KindGitPullRequest, clock(), nostr.Tag{"a", coord.String()}, nostr.Tag{"c", prOID})
+	ref := "refs/nostr/" + pr.ID.Hex()
+	fixtureGit(t, path, "update-ref", ref, oid)
+	if accepted, err := admission.Submit(ctx, repoadmission.Input{Event: pr}); accepted || err != nil {
+		t.Fatalf("PR expected a hidden hold: %v %v", accepted, err)
+	}
+	if tip, err := admission.HeldPRTip(ctx, coord, pr.ID); err != nil || tip != prOID {
+		t.Fatalf("PR hook did not get the held signed tip: %q %v", tip, err)
+	}
+	other := nostrauthz.RepositoryCoordinate{OwnerPubkey: coord.OwnerPubkey, RepoID: "other"}
+	if tip, err := admission.HeldPRTip(ctx, other, pr.ID); err != nil || tip != "" {
+		t.Fatalf("PR hook leaked a tip across coordinates: %q %v", tip, err)
+	}
+	if got := fixtureGit(t, path, "for-each-ref", "--format=%(objectname)", ref); got != "" {
+		t.Fatalf("mismatched provisional PR ref remains: %s", got)
+	}
+	if got := fixtureGit(t, path, "rev-parse", "refs/heads/main"); got != oid {
+		t.Fatalf("mismatch cleanup changed the hosted branch: %s", got)
+	}
+	mapping, err = db.GetMapping(ctx, mapping.Npub, mapping.RepoID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Model the ref transaction winning a race after event admission.
+	fixtureGit(t, path, "update-ref", ref, oid)
+	if err := h.CompleteMappedReceive(ctx, mapping); err == nil || !strings.Contains(err.Error(), "conflicts with its signed tip") {
+		t.Fatalf("late mismatched ref acknowledged: %v", err)
+	}
+	if got := fixtureGit(t, path, "for-each-ref", "--format=%(objectname)", ref); got != "" {
+		t.Fatalf("late mismatched PR ref remains: %s", got)
+	}
+	fixtureGit(t, path, "fetch", local, prOID)
+	if err := h.CompleteMappedReceive(ctx, mapping); err != nil {
+		t.Fatal(err)
+	}
+	if _, visible, err := admission.Visible(ctx, pr); err != nil || !visible {
+		t.Fatalf("completed mapped receive did not release PR: %v %v", visible, err)
+	}
+	// Model an interrupted application after admission became durable.
+	fixtureGit(t, path, "update-ref", "-d", ref, prOID)
+	if err := h.CompleteMappedReceive(ctx, mapping); err != nil {
+		t.Fatal(err)
+	}
+	if got := fixtureGit(t, path, "rev-parse", ref); got != prOID {
+		t.Fatalf("released PR ref at %s, want %s", got, prOID)
 	}
 }
 
