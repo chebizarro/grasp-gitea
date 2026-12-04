@@ -64,6 +64,7 @@ type Store interface {
 
 // Runner executes act workflows for received NIP-34 push/PR events.
 type Runner struct {
+	sharedClaims    *store.CIClaims
 	enabled         bool
 	localEnabled    bool
 	actPath         string
@@ -283,6 +284,10 @@ func (r *Runner) runForCommit(ctx context.Context, mapping store.Mapping, ev *no
 		if !r.localEnabled {
 			continue
 		}
+		if r.sharedClaims != nil {
+			terminalErrors = errors.Join(terminalErrors, r.runSharedLocal(ctx, mapping, ev, trigger, commit, workflow))
+			continue
+		}
 		key := runKey(ev.ID.Hex(), commit, workflow)
 		if r.markStarted(key) {
 			continue
@@ -298,7 +303,7 @@ func (r *Runner) runForCommit(ctx context.Context, mapping store.Mapping, ev *no
 			// Delivery retries must never acquire execution ownership.
 			continue
 		}
-		success, reason := r.runWorkflow(ctx, mapping, trigger, commit, workflow)
+		success, reason := r.runWorkflow(ctx, mapping, trigger, commit, workflow, nil)
 		terminalState := store.LoomStatusFailure
 		if success {
 			terminalState = store.LoomStatusSuccess
@@ -326,7 +331,7 @@ func (r *Runner) runForCommit(ctx context.Context, mapping store.Mapping, ev *no
 	return terminalErrors
 }
 
-func (r *Runner) runWorkflow(ctx context.Context, mapping store.Mapping, trigger, commit, workflow string) (bool, string) {
+func (r *Runner) runWorkflow(ctx context.Context, mapping store.Mapping, trigger, commit, workflow string, beforeStart func(context.Context) error) (bool, string) {
 	select {
 	case r.runSlots <- struct{}{}:
 		defer func() { <-r.runSlots }()
@@ -364,6 +369,11 @@ func (r *Runner) runWorkflow(ctx context.Context, mapping store.Mapping, trigger
 	}
 	added = true
 
+	if beforeStart != nil {
+		if err := beforeStart(runCtx); err != nil {
+			return false, "verify shared execution ownership: " + err.Error()
+		}
+	}
 	cmd := exec.Command(r.actPath, trigger, "-W", workflow, "--rm")
 	cmd.Dir = worktree
 	cmd.Env = r.workflowEnvironment()
@@ -624,11 +634,25 @@ func (r *Runner) RecoverInterruptedLocalRuns(ctx context.Context) error {
 	if r.statusSink == nil {
 		return fmt.Errorf("HiveCI status sink not configured")
 	}
+	if r.sharedClaims != nil {
+		if err := r.projectSharedLocal(ctx); err != nil {
+			return err
+		}
+	}
 	jobs, err := r.store.ListPendingLocalLoomJobs(ctx)
 	if err != nil {
 		return fmt.Errorf("list interrupted local HiveCI runs: %w", err)
 	}
 	for _, job := range jobs {
+		if r.sharedClaims != nil {
+			shared, err := r.sharedClaims.HasLocalClaim(ctx, job.WorkflowRunID)
+			if err != nil {
+				return fmt.Errorf("check shared HiveCI claim for pending status: %w", err)
+			}
+			if shared {
+				continue // The shared lease and evidence govern recovery.
+			}
+		}
 		statusContext := job.StatusContext
 		if statusContext == "" {
 			statusContext = loom.Context(r.statusPrefix, job.WorkflowPath)
@@ -661,6 +685,11 @@ func (r *Runner) RunTerminalRetries(ctx context.Context) {
 			return
 		case <-ticker.C:
 			r.retryTerminalStatuses(ctx)
+			if r.sharedClaims != nil {
+				if err := r.projectSharedLocal(ctx); err != nil {
+					r.logger.Warn("shared HiveCI status projection failed", "error", err)
+				}
+			}
 		}
 	}
 }
@@ -679,6 +708,9 @@ func (r *Runner) DrainTerminalRetries(ctx context.Context) error {
 		remaining := len(r.terminalRetries)
 		r.mu.Unlock()
 		if remaining == 0 {
+			if r.sharedClaims != nil {
+				return r.projectSharedLocal(ctx)
+			}
 			return nil
 		}
 		select {
@@ -701,7 +733,16 @@ func (r *Runner) retryTerminalStatuses(ctx context.Context) {
 			return
 		}
 		attemptCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
-		err := r.statusSink.Set(attemptCtx, status)
+		var err error
+		if r.sharedClaims != nil {
+			var owned bool
+			owned, err = r.retainSharedTerminal(attemptCtx, status)
+			if err == nil && owned {
+				err = r.projectSharedStatus(attemptCtx, status, 1)
+			}
+		} else {
+			err = r.statusSink.Set(attemptCtx, status)
+		}
 		cancel()
 		if err != nil {
 			r.logger.Warn("HiveCI terminal status persistence retry failed", "run", status.Ref.WorkflowRunID, "error", err)
