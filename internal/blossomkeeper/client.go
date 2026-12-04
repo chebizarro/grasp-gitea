@@ -82,7 +82,7 @@ func (c *Client) request(ctx context.Context, method, path, action, digest strin
 		if err != nil {
 			return nil, errors.New("keeper transport failed")
 		}
-		if i == 0 && encoded != nil && (resp.StatusCode == 400 || resp.StatusCode == 401 || resp.StatusCode == 404 && method != http.MethodDelete) {
+		if i == 0 && encoded != nil && (resp.StatusCode == 400 || resp.StatusCode == 401 || resp.StatusCode == 404) {
 			resp.Body.Close()
 			continue
 		}
@@ -112,7 +112,7 @@ type verifiedBody struct {
 	size int64
 }
 
-func (b *verifiedBody) close() { b.file.Close(); os.Remove(b.file.Name()) }
+func (b *verifiedBody) close() { b.file.Close() }
 
 func (c *Client) fetch(ctx context.Context, source, digest string, limit int64) (*verifiedBody, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, source, nil)
@@ -133,6 +133,12 @@ func (c *Client) fetch(ctx context.Context, source, digest string, limit int64) 
 	f, err := os.CreateTemp("", "grasp-keeper-*")
 	if err != nil {
 		return nil, errors.New("could not spool blob")
+	}
+	// Upload readers share the open descriptor. Unlink now so a killed
+	// process cannot leave partial or verified source bytes in temp storage.
+	if err := os.Remove(f.Name()); err != nil {
+		f.Close()
+		return nil, errors.New("could not unlink blob spool")
 	}
 	body := &verifiedBody{file: f}
 	hash := sha256.New()

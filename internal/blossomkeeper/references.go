@@ -88,6 +88,7 @@ func references(ev nostr.Event) map[string][]string {
 		}
 	}
 	var digest string
+	var conflictingHashes bool
 	var sources []string
 	for _, tag := range ev.Tags {
 		if len(tag) < 2 {
@@ -115,7 +116,13 @@ func references(ev nostr.Event) map[string][]string {
 		if ev.Kind == 1063 || ev.Kind == 30063 {
 			switch tag[0] {
 			case "x":
-				digest = normalizeDigest(tag[1])
+				if hash := normalizeDigest(tag[1]); hash != "" {
+					add(hash, "")
+					if digest != "" && digest != hash {
+						conflictingHashes = true
+					}
+					digest = hash
+				}
 			case "url", "fallback":
 				sources = append(sources, tag[1])
 			}
@@ -128,9 +135,10 @@ func references(ev nostr.Event) map[string][]string {
 			scan(value)
 		}
 	}
-	add(digest, "")
-	for _, source := range sources {
-		add(digest, source)
+	if !conflictingHashes {
+		for _, source := range sources {
+			add(digest, source)
+		}
 	}
 	if !ciKind(ev.Kind) {
 		scan(ev.Content)

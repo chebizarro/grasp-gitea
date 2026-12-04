@@ -233,6 +233,6 @@ func (s *ParityCILedger) BlossomValidatedCI(ctx context.Context, id, signer, coo
 		typ = "progress"
 	}
 	var ok bool
-	err := c.db.QueryRowContext(ctx, c.query(`SELECT EXISTS(SELECT 1 FROM ci_evidence e JOIN ci_runs r ON r.run_id=e.run_id JOIN ci_jobs j ON j.run_id=e.run_id AND j.job_id=e.job_id WHERE e.event_id=$1 AND e.signer=$2 AND r.coordinate=$3 AND e.evidence_type=$4 AND r.coordinator_pubkey=$5)`), id, signer, coordinate, typ, s.coordinator).Scan(&ok)
+	err := c.db.QueryRowContext(ctx, c.query(`SELECT EXISTS(SELECT 1 FROM ci_evidence e JOIN ci_runs r ON r.run_id=e.run_id JOIN ci_jobs j ON j.run_id=e.run_id AND j.job_id=e.job_id WHERE e.event_id=$1 AND e.signer=$2 AND r.coordinate=$3 AND e.evidence_type=$4 AND r.coordinator_pubkey=$5 AND r.family='nix' AND r.backend='nix')`), id, signer, coordinate, typ, s.coordinator).Scan(&ok)
 	return ok, err
 }

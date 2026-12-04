@@ -32,7 +32,8 @@ type Service struct {
 	client    *Client
 	quotas    store.BlossomQuotas
 	log       *slog.Logger
-	// Serialize index decisions with feed ingestion, never network requests.
+	// Serialize index decisions with feed ingestion. DELETE is fenced with
+	// new refs for its duration; no admission lock or SQL transaction spans it.
 	// Run has exactly one worker for remote side effects.
 	mu         sync.Mutex
 	wake       chan struct{}
@@ -276,16 +277,22 @@ func (s *Service) step(ctx context.Context) (bool, error) {
 func (s *Service) drive(ctx context.Context, b store.BlossomBlob) error {
 	s.mu.Lock()
 	count, sources, err := s.sources(ctx, b.Digest)
-	s.mu.Unlock()
 	if err != nil {
+		s.mu.Unlock()
 		return err
 	}
 	if count == 0 {
+		// A new reason must not become durable between the last-ref
+		// decision and deleting the keeper's claim.
+		defer s.mu.Unlock()
+		ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		defer cancel()
 		if err := s.client.release(ctx, b.Digest); err != nil {
 			return err
 		}
 		return s.db.BlossomReleased(ctx, b.Digest)
 	}
+	s.mu.Unlock()
 	present, err := s.client.head(ctx, b.Digest)
 	if err != nil {
 		return err
