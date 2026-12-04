@@ -58,6 +58,17 @@ func TestStaleNixAttemptCannotChangeReplacementOrEdge(t *testing.T) {
 			t.Fatalf("stale evidence froze edge: %v %v", frozen, err)
 		}
 	}
+	if _, err := db.db.ExecContext(ctx, `UPDATE ci_jobs SET state='uncertain' WHERE job_id='up'`); err != nil {
+		t.Fatal(err)
+	}
+	e := CINixEvidence{Allocation: "new", ID: "current-terminal", Signer: "provider", Relay: "wss://relay.example/", Raw: []byte("validated"), ReadySteps: []string{"step"}, Terminal: true, Conclusion: "success"}
+	if ok, err := ledger.AcceptNixEvidence(ctx, l, e); err != nil || !ok {
+		t.Fatalf("current terminal: %v %v", ok, err)
+	}
+	var ready string
+	if err := db.db.QueryRowContext(ctx, `SELECT event_id FROM ci_ready_evidence WHERE run_id='run' AND job_id='up' AND attempt=2 AND step_id='step'`).Scan(&ready); err != nil || ready != e.ID {
+		t.Fatalf("current terminal readiness missing: %q %v", ready, err)
+	}
 }
 
 func TestDisabledNixDeliveryLeavesEffectsDurable(t *testing.T) {

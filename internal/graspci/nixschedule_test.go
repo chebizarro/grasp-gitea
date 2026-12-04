@@ -34,7 +34,7 @@ func TestNixResendRechecksEnvelopePrivileges(t *testing.T) {
 
 func TestChainedNixRestartPreservesAndRebindsGraph(t *testing.T) {
 	build, test, publish := &workflow.Job{}, &workflow.Job{Needs: []string{"build"}}, &workflow.Job{Needs: []string{"test"}}
-	edges := []store.CIPlanEdge{{Job: "test", Name: "build", Run: "original", PrerequisiteJob: "build", Evidence: "build-result"}, {Job: "publish", Name: "test", Run: "original", PrerequisiteJob: "test", Evidence: "test-result"}}
+	edges := []store.CIPlanEdge{{Job: "test", Name: "build", Run: "original", PrerequisiteJob: "build"}, {Job: "publish", Name: "test", Run: "original", PrerequisiteJob: "test", Evidence: "test-result"}}
 	retained, ok := nixRestartGraph(edges, map[string]*workflow.Job{"publish": publish})
 	if !ok || len(retained) != 2 || retained[0] != edges[0] {
 		t.Fatalf("lost retained graph: %+v", retained)

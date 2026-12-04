@@ -416,7 +416,7 @@ func (s *ParityCILedger) AcceptNixEvidence(ctx context.Context, lease ParityCILe
 	if !live && !e.Terminal {
 		return true, tx.Commit()
 	}
-	if !live || liveState == "uncertain" {
+	if !live || liveState == "uncertain" && !e.Terminal {
 		e.ReadySteps = nil
 	}
 	for _, step := range e.ReadySteps {

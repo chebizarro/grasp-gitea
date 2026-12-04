@@ -205,9 +205,12 @@ func (p NixPlanner) PlanRestart(ctx context.Context, t Trigger, signed nostr.Eve
 func nixRestartGraph(edges []store.CIPlanEdge, selected map[string]*workflow.Job) ([]store.CIPlanEdge, bool) {
 	out := slices.Clone(edges)
 	for i, e := range out {
+		if selected[e.Job] == nil {
+			continue
+		}
 		alias, _, _, err := workflow.SplitNeed(e.Name)
 		local := err == nil && alias == "" && e.PrerequisiteJob != ""
-		if selected[e.Job] != nil && local && selected[e.PrerequisiteJob] != nil {
+		if local && selected[e.PrerequisiteJob] != nil {
 			out[i].Run = ""
 			out[i].Evidence = ""
 		} else if e.Evidence == "" {
