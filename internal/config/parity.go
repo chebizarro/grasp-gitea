@@ -427,28 +427,9 @@ func (c *Config) validateParityCredentials() error {
 		if !x.signer {
 			continue
 		}
-		f, err := os.OpenFile(x.path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+		sk, err := readParitySigner(x.path, info)
 		if err != nil {
-			return fmt.Errorf("cannot open %s", x.key)
-		}
-		actual, err := f.Stat()
-		if err != nil || !os.SameFile(info, actual) || actual.Mode().Perm()&0o077 != 0 {
-			_ = f.Close()
-			return fmt.Errorf("%s changed during validation", x.key)
-		}
-		data, err := io.ReadAll(io.LimitReader(f, 257))
-		_ = f.Close()
-		if err != nil || len(data) > 256 {
-			return fmt.Errorf("cannot read %s", x.key)
-		}
-		typ, v, err := nip19.Decode(strings.TrimSpace(string(data)))
-		clear(data)
-		sk, ok := v.(nostr.SecretKey)
-		var scalar btcec.ModNScalar
-		invalidScalar := scalar.SetBytes((*[32]byte)(&sk)) != 0 || scalar.IsZero()
-		scalar.Zero()
-		if err != nil || typ != "nsec" || !ok || invalidScalar {
-			return fmt.Errorf("%s must contain a valid nsec", x.key)
+			return fmt.Errorf("%s: %w", x.key, err)
 		}
 		pub := sk.Public()
 		if previous, ok := pubkeys[pub]; ok {
@@ -461,6 +442,49 @@ func (c *Config) validateParityCredentials() error {
 		}
 	}
 	return nil
+}
+
+// OpenServiceSigner reopens the dedicated service signer and verifies that
+// it still matches the identity validated at boot.
+func (p ParityConfig) OpenServiceSigner() (nostr.SecretKey, error) {
+	info, err := os.Lstat(p.GRASPServiceSignerFile)
+	if err != nil || !info.Mode().IsRegular() || info.Mode().Perm()&0o077 != 0 {
+		return nostr.SecretKey{}, fmt.Errorf("invalid GRASP_SERVICE_SIGNER_FILE")
+	}
+	sk, err := readParitySigner(p.GRASPServiceSignerFile, info)
+	if err != nil {
+		return nostr.SecretKey{}, err
+	}
+	if len(p.admissionOwnerKeys) == 0 || p.admissionOwnerKeys[0] != sk.Public() {
+		return nostr.SecretKey{}, fmt.Errorf("service signer changed after boot validation")
+	}
+	return sk, nil
+}
+
+func readParitySigner(path string, expected os.FileInfo) (nostr.SecretKey, error) {
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return nostr.SecretKey{}, fmt.Errorf("cannot open signer")
+	}
+	defer f.Close()
+	actual, err := f.Stat()
+	if err != nil || !os.SameFile(expected, actual) || actual.Mode().Perm()&0o077 != 0 {
+		return nostr.SecretKey{}, fmt.Errorf("signer changed during validation")
+	}
+	data, err := io.ReadAll(io.LimitReader(f, 257))
+	defer clear(data)
+	if err != nil || len(data) > 256 {
+		return nostr.SecretKey{}, fmt.Errorf("cannot read signer")
+	}
+	typ, v, err := nip19.Decode(strings.TrimSpace(string(data)))
+	sk, ok := v.(nostr.SecretKey)
+	var scalar btcec.ModNScalar
+	invalid := scalar.SetBytes((*[32]byte)(&sk)) != 0 || scalar.IsZero()
+	scalar.Zero()
+	if err != nil || typ != "nsec" || !ok || invalid {
+		return nostr.SecretKey{}, fmt.Errorf("signer must contain a valid nsec")
+	}
+	return sk, nil
 }
 
 func validatePRSRoot(root string, forbidden ...string) error {

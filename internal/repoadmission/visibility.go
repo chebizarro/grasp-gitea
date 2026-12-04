@@ -100,6 +100,12 @@ func (s *Service) walk(ctx context.Context, f nostr.Filter, limit int, visit fun
 	return failure
 }
 
+// WalkVisible is the fallible, uncapped local index view for reconciliation.
+// Callers may bound their snapshot by returning false from visit.
+func (s *Service) WalkVisible(ctx context.Context, f nostr.Filter, visit func(nostr.Event) bool) error {
+	return s.walk(ctx, f, 0, visit)
+}
+
 func (s *Service) Query(ctx context.Context, f nostr.Filter, maxLimit int) iter.Seq[nostr.Event] {
 	if f.Limit > 0 {
 		maxLimit = min(f.Limit, maxLimit)

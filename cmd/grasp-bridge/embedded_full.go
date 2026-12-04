@@ -260,6 +260,14 @@ func startEmbeddedRelay(ctx context.Context, cfg config.Config, policies *policy
 	localURL := fmt.Sprintf("ws://localhost:%d", cfg.EmbeddedRelayPort)
 	drain := wireEmbeddedAdmission(ctx, r, admission, localURL)
 	admission.SetBroadcast(func(ev nostr.Event) { r.BroadcastEvent(ev) })
+	if cfg.GRASP02Enabled {
+		// Boot validation records the dedicated service signer first.
+		if keys := cfg.AdmissionOwnerKeys(); len(keys) > 0 {
+			r.Info.PubKey = &keys[0]
+		}
+		// Do not enable native NIP-77 on this pin: raw NEG-MSG bypasses
+		// OnRequest, and the decoder allocates from unchecked wire lengths.
+	}
 	// Preserve the legacy NIP-11 document without exposing a deletion path.
 	if !cfg.GRASP02Enabled && !cfg.GRASPCIEnabled {
 		r.Info.AddSupportedNIP("9")

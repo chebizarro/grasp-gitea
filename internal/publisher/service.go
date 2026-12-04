@@ -328,7 +328,7 @@ func (s *Service) enqueueOwnerSignedState(ctx context.Context, mapping *store.Ma
 
 	dedupeKey := fmt.Sprintf("repo-state:%d:%s:%s", mapping.GiteaRepoID, mapping.RepoID, digest)
 	scope := fmt.Sprintf("repo:%s/%s", mapping.Owner, mapping.RepoName)
-	if err := s.ownerStateOutbox.Enqueue(ctx, relay.KindRepositoryState, mapping.Pubkey, scope, ev, dedupeKey); err != nil {
+	if err := s.ownerStateOutbox.Enqueue(ctx, int(relay.KindRepositoryState), mapping.Pubkey, scope, ev, dedupeKey); err != nil {
 		return false, err
 	}
 	return true, nil

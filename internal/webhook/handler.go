@@ -34,16 +34,16 @@ import (
 )
 
 const (
-	KindComment       = relay.KindNIP22Comment
-	KindPatch         = relay.KindPatch
-	KindPROpen        = relay.KindPROpen
-	KindPRUpdate      = relay.KindPRUpdate
-	KindIssue         = relay.KindIssue
-	KindStatusOpen    = relay.KindStatusOpen
-	KindStatusApplied = relay.KindStatusApplied
-	KindStatusClosed  = relay.KindStatusClosed
-	KindStatusDraft   = relay.KindStatusDraft
-	KindNIP32Label    = relay.KindNIP32Label
+	KindComment       = int(relay.KindNIP22Comment)
+	KindPatch         = int(relay.KindPatch)
+	KindPROpen        = int(relay.KindPROpen)
+	KindPRUpdate      = int(relay.KindPRUpdate)
+	KindIssue         = int(relay.KindIssue)
+	KindStatusOpen    = int(relay.KindStatusOpen)
+	KindStatusApplied = int(relay.KindStatusApplied)
+	KindStatusClosed  = int(relay.KindStatusClosed)
+	KindStatusDraft   = int(relay.KindStatusDraft)
+	KindNIP32Label    = int(relay.KindNIP32Label)
 
 	pendingActorEventsMaxPerUser = 500
 	pendingActorEventsMaxAge     = 30 * 24 * time.Hour
@@ -593,7 +593,7 @@ func (h *Handler) buildPROpenEvent(mapping store.Mapping, p PullRequestPayload, 
 	}
 
 	return &nostr.Event{
-		Kind:      KindPROpen,
+		Kind:      relay.KindPROpen,
 		CreatedAt: h.eventTimestamp(p.PullRequest.CreatedAt),
 		Tags:      tags,
 		Content:   p.PullRequest.Body,
@@ -621,7 +621,7 @@ func (h *Handler) buildPRUpdateEvent(mapping store.Mapping, p PullRequestPayload
 	}
 
 	return &nostr.Event{
-		Kind:      KindPRUpdate,
+		Kind:      relay.KindPRUpdate,
 		CreatedAt: h.eventTimestamp(p.PullRequest.UpdatedAt),
 		Tags:      tags,
 	}
@@ -636,7 +636,7 @@ func (h *Handler) buildIssueEvent(mapping store.Mapping, p IssuePayload) *nostr.
 		tags = append(tags, nostr.Tag{"subject", p.Issue.Title})
 	}
 	return &nostr.Event{
-		Kind:      KindIssue,
+		Kind:      relay.KindIssue,
 		CreatedAt: h.eventTimestamp(p.Issue.CreatedAt),
 		Tags:      tags,
 		Content:   p.Issue.Body,
@@ -679,7 +679,7 @@ func (h *Handler) buildStatusEvent(mapping store.Mapping, root threadRef, kind i
 
 func (h *Handler) buildCommentEvent(mapping store.Mapping, root threadRef, comment Comment) *nostr.Event {
 	return &nostr.Event{
-		Kind:      KindComment,
+		Kind:      relay.KindNIP22Comment,
 		CreatedAt: h.eventTimestamp(comment.CreatedAt),
 		Tags: nostr.Tags{
 			{"a", repoAddr(mapping)},
@@ -961,7 +961,7 @@ func (h *Handler) handlePatchPush(ctx context.Context, eventID string, p PushPay
 	}
 	if fetched == nil {
 		h.logger.Info("webhook: patch event not found on relays; emitting applied status from push metadata", "event_id", eventID)
-	} else if fetched.Kind != KindPatch {
+	} else if fetched.Kind != relay.KindPatch {
 		h.logger.Warn("webhook: refs/nostr referenced event is not a kind:1617 patch", "event_id", eventID, "kind", fetched.Kind)
 	} else {
 		patch = fetched
@@ -1007,7 +1007,7 @@ func (h *Handler) handlePatchPush(ctx context.Context, eventID string, p PushPay
 	}
 
 	statusEv := &nostr.Event{
-		Kind:      KindStatusApplied,
+		Kind:      relay.KindStatusApplied,
 		CreatedAt: h.eventTimestamp(time.Time{}),
 		Tags:      tags,
 	}
@@ -1040,7 +1040,7 @@ func (h *Handler) buildNIP32LabelEvent(mapping store.Mapping, targetKind int, ta
 		action = "remove"
 	}
 	return &nostr.Event{
-		Kind:      KindNIP32Label,
+		Kind:      relay.KindNIP32Label,
 		CreatedAt: h.eventTimestamp(time.Time{}),
 		Tags: nostr.Tags{
 			{"L", namespace},

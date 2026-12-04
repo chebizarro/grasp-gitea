@@ -273,7 +273,7 @@ func validationLogger() *slog.Logger {
 	return slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelError}))
 }
 
-func signValidationEvent(t *testing.T, sk nostr.SecretKey, kind int, tags nostr.Tags) nostr.Event {
+func signValidationEvent(t *testing.T, sk nostr.SecretKey, kind nostr.Kind, tags nostr.Tags) nostr.Event {
 	t.Helper()
 	ev := nostr.Event{
 		PubKey:    sk.Public(),

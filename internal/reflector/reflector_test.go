@@ -222,7 +222,7 @@ func TestReflectorReflectsIssueCommentStatusAndDedupes(t *testing.T) {
 	if err != nil {
 		t.Fatalf("get reflected issue row: %v", err)
 	}
-	if ref.GiteaRepoID != mapping.GiteaRepoID || ref.GiteaIndex != 1 || ref.Kind != relay.KindIssue || ref.EchoFingerprint != echofp.Issue("Nostr issue title", "issue body") {
+	if ref.GiteaRepoID != mapping.GiteaRepoID || ref.GiteaIndex != 1 || ref.Kind != int(relay.KindIssue) || ref.EchoFingerprint != echofp.Issue("Nostr issue title", "issue body") {
 		t.Fatalf("unexpected reflected issue row: %+v", ref)
 	}
 
@@ -231,7 +231,7 @@ func TestReflectorReflectsIssueCommentStatusAndDedupes(t *testing.T) {
 	restarted := New(st, gitea.NewClient(ts.URL, "tok"), "", slog.New(slog.NewTextHandler(io.Discard, nil)))
 	commentEv := signedEvent(t, actorPriv, relay.KindNIP22Comment, nostr.Tags{
 		{"E", issueEv.ID.Hex(), "", issueEv.PubKey.Hex()},
-		{"K", strconv.Itoa(relay.KindIssue)},
+		{"K", strconv.Itoa(int(relay.KindIssue))},
 	}, "comment body")
 	if err := restarted.HandleEvent(ctx, commentEv, "wss://relay.test"); err != nil {
 		t.Fatalf("reflect comment: %v", err)
@@ -269,7 +269,7 @@ func TestReflectorReflectsIssueCommentStatusAndDedupes(t *testing.T) {
 		NostrEventID: "gitea-origin-root",
 		GiteaRepoID:  mapping.GiteaRepoID,
 		GiteaIndex:   1,
-		Kind:         relay.KindIssue,
+		Kind:         int(relay.KindIssue),
 	}); err != nil {
 		t.Fatalf("record gitea-origin root mapping: %v", err)
 	}
@@ -403,8 +403,8 @@ func TestReflectorAppliesAndRemovesInboundNIP32Label(t *testing.T) {
 }
 
 func TestReflectorTipPatchCreatesPullRequest(t *testing.T) {
-	for _, kind := range []int{relay.KindPatch, relay.KindPROpen} {
-		t.Run(strconv.Itoa(kind), func(t *testing.T) {
+	for _, kind := range []nostr.Kind{relay.KindPatch, relay.KindPROpen} {
+		t.Run(strconv.Itoa(int(kind)), func(t *testing.T) {
 			ctx := context.Background()
 			st, mapping, coord := newReflectorTestStore(t)
 			repo := setupReflectorGitRepo(t)
@@ -448,7 +448,7 @@ func TestReflectorTipPatchCreatesPullRequest(t *testing.T) {
 			if err != nil {
 				t.Fatalf("get reflected PR row: %v", err)
 			}
-			if ref.GiteaRepoID != mapping.GiteaRepoID || ref.GiteaIndex != 1 || ref.HeadBranch != "feature/tip" || ref.Kind != relay.KindPROpen {
+			if ref.GiteaRepoID != mapping.GiteaRepoID || ref.GiteaIndex != 1 || ref.HeadBranch != "feature/tip" || ref.Kind != int(relay.KindPROpen) {
 				t.Fatalf("unexpected reflected row: %+v", ref)
 			}
 		})
@@ -475,7 +475,7 @@ func TestReflectorPRUpdateMovesExistingHeadBranchAndRecordsEchoGuard(t *testing.
 		GiteaRepoID:  mapping.GiteaRepoID,
 		GiteaIndex:   7,
 		HeadBranch:   headBranch,
-		Kind:         relay.KindPROpen,
+		Kind:         int(relay.KindPROpen),
 	}); err != nil {
 		t.Fatalf("record reflected root PR: %v", err)
 	}
@@ -507,10 +507,10 @@ func TestReflectorPRUpdateMovesExistingHeadBranchAndRecordsEchoGuard(t *testing.
 	if err != nil {
 		t.Fatalf("get reflected PR update row: %v", err)
 	}
-	if ref.GiteaRepoID != mapping.GiteaRepoID || ref.GiteaIndex != 7 || ref.HeadBranch != headBranch || ref.Kind != relay.KindPRUpdate || ref.EchoFingerprint != echofp.PRUpdate(newTip) {
+	if ref.GiteaRepoID != mapping.GiteaRepoID || ref.GiteaIndex != 7 || ref.HeadBranch != headBranch || ref.Kind != int(relay.KindPRUpdate) || ref.EchoFingerprint != echofp.PRUpdate(newTip) {
 		t.Fatalf("unexpected reflected PR update row: %+v", ref)
 	}
-	matched, err := st.CheckReflectedGiteaEcho(ctx, mapping.GiteaRepoID, 7, relay.KindPRUpdate, echofp.PRUpdate(newTip), time.Now().UTC(), store.DefaultEchoGuardWindow)
+	matched, err := st.CheckReflectedGiteaEcho(ctx, mapping.GiteaRepoID, 7, int(relay.KindPRUpdate), echofp.PRUpdate(newTip), time.Now().UTC(), store.DefaultEchoGuardWindow)
 	if err != nil {
 		t.Fatalf("check reflected PR-update echo: %v", err)
 	}
@@ -638,7 +638,7 @@ func TestReflectorContentPatchAppliesAndCreatesPullRequest(t *testing.T) {
 	if err != nil {
 		t.Fatalf("get reflected content PR row: %v", err)
 	}
-	if ref.GiteaIndex != 1 || ref.Kind != relay.KindPROpen {
+	if ref.GiteaIndex != 1 || ref.Kind != int(relay.KindPROpen) {
 		t.Fatalf("unexpected reflected content row: %+v", ref)
 	}
 }
@@ -676,7 +676,7 @@ func TestReflectorGarbagePatchFallsBackAndCleansWorktree(t *testing.T) {
 	if err != nil {
 		t.Fatalf("get reflected fallback row: %v", err)
 	}
-	if ref.GiteaIndex != 0 || ref.Kind != relay.KindPatch {
+	if ref.GiteaIndex != 0 || ref.Kind != int(relay.KindPatch) {
 		t.Fatalf("unexpected fallback reflected row: %+v", ref)
 	}
 	rejections := rejectionPub.published()
@@ -819,7 +819,7 @@ func reflectorGitOutput(t *testing.T, dir string, args ...string) string {
 	return string(out)
 }
 
-func signedEvent(t *testing.T, priv string, kind int, tags nostr.Tags, content string) *nostr.Event {
+func signedEvent(t *testing.T, priv string, kind nostr.Kind, tags nostr.Tags, content string) *nostr.Event {
 	t.Helper()
 	pub, err := derivePubHex(priv)
 	if err != nil {

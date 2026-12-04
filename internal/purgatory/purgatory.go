@@ -97,7 +97,7 @@ func New(st Store, release ReleaseFunc, logger *slog.Logger, opts ...Option) *Se
 // branch/tag tips for kind 30618, the PR tip commit (c tag) for 1618/1619.
 // Kinds with no git-object references return an empty slice.
 func RequiredSHAs(ev *nostr.Event) []string {
-	switch int(ev.Kind) {
+	switch ev.Kind {
 	case relay.KindRepositoryState:
 		state := nip34.ParseRepositoryState(*ev)
 		seen := map[string]struct{}{}

@@ -30,7 +30,7 @@ type Rules struct {
 	CoordinateOf    func(context.Context, nostr.Event) (string, bool, error)
 }
 
-func IsCollaboration(kind int) bool {
+func IsCollaboration(kind nostr.Kind) bool {
 	switch kind {
 	case relay.KindPatch, relay.KindPROpen, relay.KindPRUpdate, relay.KindIssue, relay.KindStatusOpen, relay.KindStatusApplied, relay.KindStatusClosed, relay.KindStatusDraft, relay.KindNIP22Comment:
 		return true
@@ -38,7 +38,7 @@ func IsCollaboration(kind int) bool {
 	return false
 }
 func isAnchor(kind nostr.Kind) bool {
-	switch int(kind) {
+	switch kind {
 	case relay.KindPatch, relay.KindPROpen, relay.KindPRUpdate, relay.KindIssue:
 		return true
 	}
@@ -154,7 +154,7 @@ func (p Rules) Evaluate(ctx context.Context, in Input) (d Decision, err error) {
 		}
 		return d, nil
 	}
-	collaboration := IsCollaboration(int(ev.Kind))
+	collaboration := IsCollaboration(ev.Kind)
 	if !collaboration && !parity {
 		return d, rejected("blocked: only GRASP repository and collaboration events are accepted")
 	}

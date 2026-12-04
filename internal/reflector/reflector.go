@@ -113,7 +113,7 @@ func (r *Reflector) HandleAcceptedEvent(ctx context.Context, ev *nostr.Event, re
 }
 
 func (r *Reflector) handle(ctx context.Context, ev *nostr.Event, relayURL string, coord *nostrauthz.RepositoryCoordinate) error {
-	if ev == nil || !isCollaborationKind(int(ev.Kind)) {
+	if ev == nil || !isCollaborationKind(ev.Kind) {
 		return nil
 	}
 	if r == nil || r.store == nil || r.gitea == nil {
@@ -133,9 +133,9 @@ func (r *Reflector) handle(ctx context.Context, ev *nostr.Event, relayURL string
 	}
 
 	if reflected, err := r.store.GetReflectedEvent(ctx, ev.ID.Hex()); err == nil {
-		if reflected.GiteaIndex > 0 && (reflected.Kind == relay.KindIssue || reflected.Kind == relay.KindPROpen) {
+		if reflected.GiteaIndex > 0 && (reflected.Kind == int(relay.KindIssue) || reflected.Kind == int(relay.KindPROpen)) {
 			objectType := "issue"
-			if reflected.Kind == relay.KindPROpen {
+			if reflected.Kind == int(relay.KindPROpen) {
 				objectType = "pr"
 			}
 			if _, rootErr := r.store.GetThreadRootByEventID(ctx, ev.ID.Hex()); errors.Is(rootErr, sql.ErrNoRows) {
@@ -273,7 +273,7 @@ func (r *Reflector) reflectIssue(ctx context.Context, mapping store.Mapping, ev 
 		GiteaIndex:   index,
 		NostrEventID: ev.ID.Hex(),
 		Pubkey:       ev.PubKey.Hex(),
-		Kind:         relay.KindIssue,
+		Kind:         int(relay.KindIssue),
 	}); err != nil {
 		return false, fmt.Errorf("persist reflected issue thread root: %w", err)
 	}
@@ -328,7 +328,7 @@ func (r *Reflector) reflectIssueStatus(ctx context.Context, mapping store.Mappin
 	if err != nil {
 		return false, fmt.Errorf("lookup reflected status root: %w", err)
 	}
-	if root.GiteaRepoID != mapping.GiteaRepoID || root.GiteaIndex == 0 || root.Kind != relay.KindIssue {
+	if root.GiteaRepoID != mapping.GiteaRepoID || root.GiteaIndex == 0 || root.Kind != int(relay.KindIssue) {
 		return false, nil
 	}
 
@@ -362,7 +362,7 @@ func (r *Reflector) reflectIssueStatus(ctx context.Context, mapping store.Mappin
 
 func (r *Reflector) issueStatusAuthorized(ctx context.Context, mapping store.Mapping, ev *nostr.Event, rootID, relayURL string) (bool, error) {
 	thread, err := r.store.GetThreadRootByEventID(ctx, rootID)
-	if err == nil && thread.GiteaRepoID == mapping.GiteaRepoID && thread.Kind == relay.KindIssue && thread.Pubkey == ev.PubKey.Hex() {
+	if err == nil && thread.GiteaRepoID == mapping.GiteaRepoID && thread.Kind == int(relay.KindIssue) && thread.Pubkey == ev.PubKey.Hex() {
 		return true, nil
 	}
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
@@ -445,7 +445,7 @@ func (r *Reflector) reflectLabel(ctx context.Context, mapping store.Mapping, ev 
 		NostrEventID:    ev.ID.Hex(),
 		GiteaRepoID:     mapping.GiteaRepoID,
 		GiteaIndex:      index,
-		Kind:            relay.KindNIP32Label,
+		Kind:            int(relay.KindNIP32Label),
 		EchoFingerprint: labelEchoFingerprint(label, remove),
 	}); err != nil {
 		return false, fmt.Errorf("record reflected label: %w", err)
@@ -566,7 +566,7 @@ func (r *Reflector) reflectPatch(ctx context.Context, mapping store.Mapping, ev 
 		GiteaRepoID:     mapping.GiteaRepoID,
 		GiteaIndex:      index,
 		HeadBranch:      branch,
-		Kind:            relay.KindPROpen,
+		Kind:            int(relay.KindPROpen),
 		EchoFingerprint: echofp.PROpen(title, body),
 	}); err != nil {
 		return false, fmt.Errorf("record reflected patch PR: %w", err)
@@ -577,7 +577,7 @@ func (r *Reflector) reflectPatch(ctx context.Context, mapping store.Mapping, ev 
 		GiteaIndex:   index,
 		NostrEventID: ev.ID.Hex(),
 		Pubkey:       ev.PubKey.Hex(),
-		Kind:         relay.KindPROpen,
+		Kind:         int(relay.KindPROpen),
 	}); err != nil {
 		return false, fmt.Errorf("persist reflected PR thread root: %w", err)
 	}
@@ -599,7 +599,7 @@ func (r *Reflector) reflectPRUpdate(ctx context.Context, mapping store.Mapping, 
 	if err != nil {
 		return false, fmt.Errorf("lookup reflected PR update root: %w", err)
 	}
-	if root.GiteaRepoID != mapping.GiteaRepoID || root.GiteaIndex == 0 || root.Kind != relay.KindPROpen || root.HeadBranch == "" {
+	if root.GiteaRepoID != mapping.GiteaRepoID || root.GiteaIndex == 0 || root.Kind != int(relay.KindPROpen) || root.HeadBranch == "" {
 		r.logger.Info("reflector: PR update root does not reference a reflected PR for this repo", "event", ev.ID.Hex(), "root", rootID, "root_repo", root.GiteaRepoID, "root_index", root.GiteaIndex, "root_kind", root.Kind, "head_branch", root.HeadBranch)
 		return false, nil
 	}
@@ -647,7 +647,7 @@ func (r *Reflector) reflectPRUpdate(ctx context.Context, mapping store.Mapping, 
 			GiteaRepoID:     mapping.GiteaRepoID,
 			GiteaIndex:      root.GiteaIndex,
 			HeadBranch:      root.HeadBranch,
-			Kind:            relay.KindPRUpdate,
+			Kind:            int(relay.KindPRUpdate),
 			EchoFingerprint: echofp.PRUpdate(tip),
 		}); err != nil {
 			return false, fmt.Errorf("record reflected PR update: %w", err)
@@ -991,7 +991,7 @@ func looksLikeFormatPatch(content string) bool {
 	return strings.HasPrefix(content, "From ") && strings.Contains(content, "\ndiff --git ")
 }
 
-func isCollaborationKind(kind int) bool {
+func isCollaborationKind(kind nostr.Kind) bool {
 	switch kind {
 	case relay.KindNIP22Comment,
 		relay.KindPatch,
