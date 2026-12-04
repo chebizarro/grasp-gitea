@@ -20,7 +20,7 @@ import (
 )
 
 type Rules struct {
-	HeldDiscovery   func(context.Context, nostr.Event, func(nostr.Event) bool) bool
+	HeldDiscovery   func(context.Context, nostr.Event, func(nostr.Event) bool) (bool, error)
 	PrivateMember   func(nostr.PubKey) bool
 	Contributor     *ContributorPolicy
 	Config          config.ParityConfig

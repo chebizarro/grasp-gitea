@@ -60,17 +60,17 @@ func (s *Service) HeldStateScopes(ctx context.Context) ([]HeldStateScope, error)
 }
 
 // HeldMaintainerDiscovery checks eligible listed holds without exposing them.
-func (s *Service) HeldMaintainerDiscovery(ctx context.Context, ev nostr.Event, listed func(nostr.Event) bool) bool {
+func (s *Service) HeldMaintainerDiscovery(ctx context.Context, ev nostr.Event, listed func(nostr.Event) bool) (bool, error) {
 	roots, err := s.HeldListedAnnouncements(ctx, ev.Tags.GetD(), listed)
 	if err != nil {
-		return false
+		return false, err
 	}
 	for _, root := range roots {
 		if root.PubKey != ev.PubKey && discoveryLists(root, ev.PubKey) {
-			return true
+			return true, nil
 		}
 	}
-	return false
+	return false, nil
 }
 
 // HeldListedAnnouncements feeds only the internal Git authority and discovery

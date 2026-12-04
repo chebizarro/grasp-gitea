@@ -62,6 +62,12 @@ func TestMaintainerDiscoveryDoesNotHostOrGrantAutomation(t *testing.T) {
 	if ok, err := a.Submit(ctx, Input{Event: replacement}); ok || !errors.Is(err, ErrRejected) {
 		t.Fatalf("blacklist lost to discovery: %v %v", ok, err)
 	}
+	rules.Config.GRASPRepoBlacklist = nil
+	unavailable := errors.New("discovery ledger unavailable")
+	rules.HeldDiscovery = func(context.Context, nostr.Event, func(nostr.Event) bool) (bool, error) { return false, unavailable }
+	if ok, err := a.Submit(ctx, Input{Event: outsider}); ok || !errors.Is(err, unavailable) {
+		t.Fatalf("lookup failure mistaken for a discovery decision: %v %v", ok, err)
+	}
 }
 
 func TestAbbreviatedStateIsInertAndHookUsesCoordinate(t *testing.T) {

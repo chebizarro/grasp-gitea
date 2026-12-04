@@ -285,7 +285,7 @@ func startEmbeddedRelay(ctx context.Context, cfg config.Config, policies *policy
 	archiveLists := bindArchiveAccess(cfg, policies, repoStore)
 	rules := repoadmission.Rules{Config: cfg.ParityConfig, RepositoriesDir: cfg.GiteaRepositoriesDir, Ledger: repoStore, ArchiveLists: archiveLists,
 		Listed: provision.IsListedAnnouncement, ResolveState: resolve, Query: query,
-		HeldDiscovery: func(ctx context.Context, ev nostr.Event, listed func(nostr.Event) bool) bool {
+		HeldDiscovery: func(ctx context.Context, ev nostr.Event, listed func(nostr.Event) bool) (bool, error) {
 			return admission.HeldMaintainerDiscovery(ctx, ev, listed)
 		},
 		WalkVisible: func(ctx context.Context, f nostr.Filter, visit func(nostr.Event) bool) error {

@@ -60,8 +60,14 @@ func (p Rules) announcementDisposition(ctx context.Context, ev nostr.Event, c no
 	if p.Listed != nil && p.Listed(ev) {
 		return "listed", nil
 	}
-	if !p.Config.GRASP08Enabled && (p.Config.GRASP02Enabled || p.Config.GRASP05Enabled) && p.listedMaintainer(ctx, ev) {
-		return "maintainer", nil
+	if !p.Config.GRASP08Enabled && (p.Config.GRASP02Enabled || p.Config.GRASP05Enabled) {
+		member, err := p.listedMaintainer(ctx, ev)
+		if err != nil {
+			return "", err
+		}
+		if member {
+			return "maintainer", nil
+		}
 	}
 	if p.Config.GRASP05Enabled {
 		lists := p.archiveLists()
@@ -77,16 +83,13 @@ func (p Rules) announcementDisposition(ctx context.Context, ev nostr.Event, c no
 
 // A same-identifier announcement can grant discovery, not hosting. A
 // hosted owner's de-list cannot use discovery to retain its old placement.
-func (p Rules) listedMaintainer(ctx context.Context, ev nostr.Event) bool {
-	if p.Query == nil || p.Listed == nil {
-		return false
-	}
-	if p.currentListed(ctx, ev) {
-		return false
+func (p Rules) listedMaintainer(ctx context.Context, ev nostr.Event) (bool, error) {
+	if p.Query == nil || p.Listed == nil || p.currentListed(ctx, ev) {
+		return false, nil
 	}
 	if p.Ledger != nil {
 		if disposition, err := p.Ledger.ArchiveDisposition(ctx, coordinate(ev.PubKey, ev.Tags.GetD()).String()); err != nil || disposition == "archive" {
-			return false
+			return false, err
 		}
 	}
 	f := nostr.Filter{Kinds: []nostr.Kind{nostr.KindRepositoryAnnouncement}, Tags: nostr.TagMap{"d": {ev.Tags.GetD()}}}
@@ -102,21 +105,21 @@ func (p Rules) listedMaintainer(ctx context.Context, ev nostr.Event) bool {
 				continue
 			}
 			_, visible, err := p.Ledger.AdmissionVisibility(ctx, root.ID.Hex())
-			if err != nil || !visible {
+			if err != nil {
+				return false, err
+			}
+			if !visible {
 				continue
 			}
 		}
-		if root.PubKey == ev.PubKey {
-			return true
-		}
-		if discoveryLists(root, ev.PubKey) {
-			return true
+		if root.PubKey == ev.PubKey || discoveryLists(root, ev.PubKey) {
+			return true, nil
 		}
 	}
 	if p.Config.GRASP02Enabled && p.HeldDiscovery != nil {
 		return p.HeldDiscovery(ctx, ev, p.Listed)
 	}
-	return false
+	return false, nil
 }
 
 // Explicit role tags suppress legacy invitations. Ended and malformed role
