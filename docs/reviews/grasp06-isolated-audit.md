@@ -2,6 +2,25 @@
 
 Reference: `ngit-grasp` `9807a7a` (`grasp-audit` 0.3.0), GRASP spec checkout `f35b4f9`; disposable local full-build bridge and Gitea 1.24.6. The reference checkouts were not modified.
 
+## Reproduce locally
+
+From this checkout, with Docker, Go, Cargo, Git, Python 3, curl and OpenSSL available:
+
+```sh
+scripts/grasp-audit-local.sh /path/to/ngit-grasp 02,06 24120 >audit-enabled.json
+scripts/grasp-audit-local.sh /path/to/ngit-grasp off 24130 >audit-off.json
+```
+
+Arguments are the untouched `ngit-grasp` checkout, the comma-separated public profile numbers (or `off`), and the first of three free local ports: Gitea, public bridge, embedded relay. The script builds the full bridge, the Linux hook and the pinned audit, reports nonpassing test IDs on stderr, emits JSON on stdout, and preserves the audit exit code. Signal and exit handlers stop the processes and remove the disposable Docker resources and private temporary tree, including audit-created workspaces. Save stdout outside that tree to retain evidence. The historical absolute paths below are receipts, not retained fixtures.
+
+## Security review follow-up
+
+- Unsigned Git candidates now use the additive `grasp06_candidates` table, unique on `(submitter, identifier, event_id, commit)`. `grasp06_submissions` keeps its existing event-ID key for the immutable signed binding. Legacy staged rows are migrated without renaming Git directories. The new `grasp06_admissions` table persists verified contributor provenance, including legacy event-first holds, independently of Git ref lifetime.
+- Hosted-only reflection and Hive-CI acknowledge an unhosted contribution without blocking the feed. A current visible target announcement still allows normal provisioning retries. The NIP-C1 coordinator already returns an ineligible scope for missing mappings, and the Nix worker reauthorizes at handoff; no changes to either were needed. An unhosted acknowledgement does not create deferred work or make a future hosting decision replay old contributors into automation.
+- Terminal submissions release refs with expected-old guards, compact remaining packs and release quota. Unsigned candidate expiry does not open the served repository. Cleanup failures are isolated, and a mismatched physical ref cannot be advertised. Receive admission accounts for allocated blocks and inodes, bounds packed object count before invoking Git, and applies kernel file-size limits to packed-only scratch and transfer processes.
+- Contributor PRs cannot independently authorize ordinary references for an unhosted target or seed ordinary hydration. Mirroring checks a current visible exact-coordinate announcement under the placement fence. Raw upload negotiation rejects unadvertised wants, omits unadvertised haves and filters Git diagnostics rather than returning local paths.
+- `TestGRASP06SubmissionMatrix` exercises durable consumer acknowledgement and a subsequent hosted event, the actual placement fence, expiry reclaiming capacity, a retained mapping with an expired announcement, and raw Git wants/haves. The Nostr protocol review found no new relay polling, timeout-based subscription closure or ignored relay replies: the announcement lookup is a scoped local admission read and reconciliation is driven by the durable feed and local signals. Upgrade recovery now verifies canonical legacy holds before restoring contributor provenance.
+
 ## Clone before the first push
 
 - `ngit-grasp/grasp-audit/src/fixtures.rs:458,483,1430–1517,2423–2443`: `ValidRepoServed` needs `OwnerStateDataPushed`. With the announcement and signed owner state sent, it clones the canonical repository, creates the pinned commit, pushes `main`, and checks that the state is served. Clone is before first push; success does not require a populated checkout. `grasp-audit/src/git.rs:37–60,67–93` uses a noninteractive Git environment and distinguishes a Git ref refusal from an HTTP/transport error; a 404 is not a successful empty clone or an evaluated push.
@@ -22,7 +41,19 @@ Before this change the enabled held path gave upload discovery 404 with a signed
 - **State and push semantics:** `purgatory.rs:330–344` submits `abc123` as a signed branch OID; bridge state parsing requires full OIDs (`internal/nostrstate` signed-ref parser). The pending write path offers receive-pack only for eligible signed state (`internal/proactivesync/pending_receive.go` and `repoadmission.PendingGitOffer`); without state, it returns HTTP 404 rather than the ref-level denial expected by the audit. No relaxation of either check was made.
 - **Other policy/protocol checks:** all-parity-off follows legacy admission, including immediate announcement visibility and no GRASP-06. The deletion tests are not evidence of enabled lifecycle support; GRASP lifecycle was off in both requested configurations, and some deletion tests failed at repository setup. `close_subscription` in the enabled run waited for an observable closure and timed out; no positive closure receipt was captured. With parity off, it instead failed its hosted fixture setup. This audit records those two failures separately rather than diagnosing both as a relay close fault.
 
-## Final runs
+## Security follow-up qualification
+
+```sh
+scripts/grasp-audit-local.sh /Users/bizarro/Documents/Dev/ngit-grasp 02,06 24150 >audit-enabled.json
+```
+
+Run `isolated-fbe34e01` exited **1**, preserved by the wrapper. Counts (pass/fail/skip): **27/46/1** overall, **19/43/0** GRASP-01, **8/3/1** GRASP-06. The GRASP-01 failures were the same 37 listed under both original runs plus `accept_comment_via_A_tag`, `accept_issue_via_a_tag`, `accept_kind1_via_q_tag`, `accept_valid_repo_announcement`, `create_subscription`, and `test_clone_url_format`; those six failed at `OwnerStateDataPushed` in the enabled follow-up. There were no new failure classes.
+
+The three GRASP-06 mirror cases did not reach their assertions: `prs_push_mirrors_to_announced_repo` and `prs_push_then_pr_event_promotes_and_mirrors` stopped at `OwnerStateDataPushed`; `standard_push_does_not_mirror_to_prs` stopped at `PREvent2GitDataPushed`. `prs_namespace_404_when_grasp06_not_advertised` was skipped because GRASP-06 was enabled. These are distinct from the passing Go matrix, which exercises mirroring under the actual placement fence.
+
+The four Go gates (`go vet ./...`, `go vet -tags full ./...`, `go test -count=1 ./...`, and `go test -tags full -count=1 ./...`) each exited `0`. Interrupting the audit script during Cargo compilation with `SIGTERM` returned `143` and removed its private temporary tree.
+
+## Original qualification runs
 
 ```sh
 r=/Users/bizarro/Library/Caches/grasp-w6-qualification.279nZD
