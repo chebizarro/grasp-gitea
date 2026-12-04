@@ -70,6 +70,7 @@ type Catalog struct {
 	http             *http.Client
 	offers           map[offeringKey]cachedOffering
 	changed          chan struct{}
+	discovery        map[string]bool
 }
 
 func NewCatalog(approved, secrets []nostr.PubKey) (*Catalog, error) {
@@ -90,6 +91,50 @@ func NewCatalog(approved, secrets []nostr.PubKey) (*Catalog, error) {
 		c.secret[k] = true
 	}
 	return c, nil
+}
+
+// RequireDiscovery makes production candidates wait for their source relay's EOSE.
+func (c *Catalog) RequireDiscovery() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.discovery = map[string]bool{}
+	c.wakeLocked()
+}
+func (c *Catalog) discoveryReady(endpoint string, ready bool) {
+	endpoint, err := relay.NormalizeEndpoint(endpoint)
+	if err != nil {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.discovery != nil && c.discovery[endpoint] != ready {
+		c.discovery[endpoint] = ready
+		c.wakeLocked()
+	}
+}
+func (c *Catalog) currentLocked(id nostr.ID, now nostr.Timestamp) bool {
+	for _, o := range c.offers {
+		if o.ID == id && o.ad.Expires > now && o.Available > 0 && o.ad.Isolation == "hardware-vm" && (c.discovery == nil || c.discovery[o.Relay]) && (o.ad.EnvironmentDigest == "" || o.manifest != nil) {
+			return true
+		}
+	}
+	return false
+}
+func (c *Catalog) Current(id nostr.ID, now nostr.Timestamp) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.currentLocked(id, now)
+}
+
+// ReserveCurrent linearizes the local catalog replacement with the ledger write.
+// The callback must only persist the already signed allocation, not perform I/O to peers.
+func (c *Catalog) ReserveCurrent(id nostr.ID, now nostr.Timestamp, write func() (bool, error)) (bool, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if !c.currentLocked(id, now) {
+		return false, nil
+	}
+	return write()
 }
 
 // Changed returns a broadcast generation. Take it before selecting to avoid
@@ -218,7 +263,9 @@ func (c *Catalog) Candidates(now nostr.Timestamp, want Selection, reservations R
 	c.mu.Lock()
 	offers := make([]cachedOffering, 0, len(c.offers))
 	for _, o := range c.offers {
-		offers = append(offers, o)
+		if c.discovery == nil || c.discovery[o.Relay] {
+			offers = append(offers, o)
+		}
 	}
 	c.mu.Unlock()
 	var result []Candidate
@@ -283,6 +330,8 @@ func (c *Catalog) DiscoverRelay(ctx context.Context, d Dialer, endpoint string, 
 		return err
 	}
 	defer sub.Close()
+	c.discoveryReady(endpoint, false)
+	defer c.discoveryReady(endpoint, false)
 	read, stopCatchup := context.WithTimeout(ctx, 30*time.Second)
 	defer func() { stopCatchup() }()
 	for {
@@ -297,6 +346,7 @@ func (c *Catalog) DiscoverRelay(ctx context.Context, d Dialer, endpoint string, 
 				invalid(err)
 			}
 		case "EOSE":
+			c.discoveryReady(endpoint, true)
 			stopCatchup()
 			read = ctx
 			if onEOSE != nil {
@@ -304,6 +354,7 @@ func (c *Catalog) DiscoverRelay(ctx context.Context, d Dialer, endpoint string, 
 				onEOSE = nil
 			}
 		case "CLOSED":
+			c.discoveryReady(endpoint, false)
 			authCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 			err := sub.RetryAuth(authCtx, frame.Reason)
 			cancel()

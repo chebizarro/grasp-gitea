@@ -292,7 +292,8 @@ func (s *ParityCILedger) AcceptLateNixResult(ctx context.Context, run string, e 
 	if err != nil {
 		return false, err
 	}
-	if _, err = tx.ExecContext(ctx, c.query(`INSERT INTO ci_evidence(event_id,run_id,job_id,attempt,allocation_id,evidence_type,signer,raw_event,observed_relay,accepted_at) VALUES($1,$2,$3,$4,$5,'terminal',$6,$7,$8,DB_NOW)`), e.ID, run, job, attempt, e.Allocation, e.Signer, e.Raw, e.Relay); err != nil {
+	accepted, err := ciChanged(tx.ExecContext(ctx, c.query(`INSERT INTO ci_evidence(event_id,run_id,job_id,attempt,allocation_id,evidence_type,signer,raw_event,observed_relay,accepted_at) VALUES($1,$2,$3,$4,$5,'terminal',$6,$7,$8,DB_NOW) ON CONFLICT(event_id) DO UPDATE SET attempt=excluded.attempt,allocation_id=excluded.allocation_id,evidence_type=excluded.evidence_type,raw_event=excluded.raw_event,observed_relay=excluded.observed_relay,accepted_at=excluded.accepted_at WHERE ci_evidence.evidence_type='observed' AND ci_evidence.run_id=excluded.run_id AND ci_evidence.job_id=excluded.job_id AND ci_evidence.signer=excluded.signer`), e.ID, run, job, attempt, e.Allocation, e.Signer, e.Raw, e.Relay))
+	if err != nil || !accepted {
 		return false, err
 	}
 	if _, err = tx.ExecContext(ctx, c.query(`DELETE FROM ci_groups WHERE coordinator_pubkey=$1 AND run_id=$2 AND job_id=$3 AND NOT EXISTS (SELECT 1 FROM ci_allocations WHERE run_id=$2 AND job_id=$3 AND accepted_result_id IS NULL)`), s.coordinator, run, job); err != nil {

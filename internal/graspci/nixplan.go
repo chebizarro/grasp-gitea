@@ -175,18 +175,9 @@ func (p NixPlanner) PlanRestart(ctx context.Context, t Trigger, signed nostr.Eve
 	if err != nil {
 		return nil, err
 	}
-	var replayEdges []store.CIPlanEdge
-	for _, e := range edges {
-		if selected[e.Job] == nil {
-			continue
-		}
-		if e.Run == old.RunID && selected[e.PrerequisiteJob] != nil {
-			e.Run = ""
-			e.Evidence = ""
-		} else if e.Evidence == "" {
-			return nil, nil
-		}
-		replayEdges = append(replayEdges, e)
+	replayEdges, ok := nixRestartGraph(edges, selected)
+	if !ok {
+		return nil, nil
 	}
 	b.Trigger = t
 	b.ReleaseAddress = ""
@@ -207,6 +198,23 @@ func (p NixPlanner) PlanRestart(ctx context.Context, t Trigger, signed nostr.Eve
 		return nil, err
 	}
 	return []WorkflowIntent{{Commit: old.Commit, Path: old.WorkflowPath, SHA256: old.WorkflowSHA256, Family: "nix", Backend: "nix", Binding: raw, Plan: doc, RestartSource: signed.ID.Hex(), TriggerBinding: signed.ID.Hex() + ":" + t.Manual.RestartJob, Jobs: slices.Sorted(maps.Keys(plan.Jobs)), Edges: replayEdges}}, nil
+}
+
+// Keep graph topology even for retained consumers. A local prerequisite
+// stored against an earlier ancestor can become fresh in a chained replay.
+func nixRestartGraph(edges []store.CIPlanEdge, selected map[string]*workflow.Job) ([]store.CIPlanEdge, bool) {
+	out := slices.Clone(edges)
+	for i, e := range out {
+		alias, _, _, err := workflow.SplitNeed(e.Name)
+		local := err == nil && alias == "" && e.PrerequisiteJob != ""
+		if selected[e.Job] != nil && local && selected[e.PrerequisiteJob] != nil {
+			out[i].Run = ""
+			out[i].Evidence = ""
+		} else if e.Evidence == "" {
+			return nil, false
+		}
+	}
+	return out, true
 }
 
 func (p NixPlanner) planSource(ctx context.Context, t Trigger, s NixSource) ([]WorkflowIntent, error) {

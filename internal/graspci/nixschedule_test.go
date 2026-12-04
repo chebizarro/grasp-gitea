@@ -1,6 +1,8 @@
 package graspci
 
 import (
+	"encoding/json"
+	"github.com/sharegap/grasp-gitea/internal/store"
 	"strings"
 	"testing"
 	"time"
@@ -10,6 +12,43 @@ import (
 	"github.com/sharegap/grasp-gitea/internal/graspci/wire"
 	"github.com/sharegap/grasp-gitea/internal/graspci/workflow"
 )
+
+func TestNixResendRechecksEnvelopePrivileges(t *testing.T) {
+	allowedIssueAuthor := NixAuthorization{Allowed: true}
+	for _, ev := range []nostr.Event{
+		{Kind: wire.Allocation, Content: "retained encrypted grant", Tags: nostr.Tags{{"secret", "TOKEN"}, {"cache-write", "none"}}},
+		{Kind: wire.Allocation, Tags: nostr.Tags{{"cache-write", "shared"}}},
+	} {
+		raw, err := json.Marshal(ev)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if authorizedNixEnvelope(allowedIssueAuthor, raw) {
+			t.Fatal("general issue authorization allowed privileged handoff")
+		}
+		if !authorizedNixEnvelope(NixAuthorization{Allowed: true, Secrets: true, CacheWrite: true}, raw) {
+			t.Fatal("current maintainer authorization did not permit immutable envelope")
+		}
+	}
+}
+
+func TestChainedNixRestartPreservesAndRebindsGraph(t *testing.T) {
+	build, test, publish := &workflow.Job{}, &workflow.Job{Needs: []string{"build"}}, &workflow.Job{Needs: []string{"test"}}
+	edges := []store.CIPlanEdge{{Job: "test", Name: "build", Run: "original", PrerequisiteJob: "build", Evidence: "build-result"}, {Job: "publish", Name: "test", Run: "original", PrerequisiteJob: "test", Evidence: "test-result"}}
+	retained, ok := nixRestartGraph(edges, map[string]*workflow.Job{"publish": publish})
+	if !ok || len(retained) != 2 || retained[0] != edges[0] {
+		t.Fatalf("lost retained graph: %+v", retained)
+	}
+	fresh, ok := nixRestartGraph(retained, map[string]*workflow.Job{"build": build, "test": test, "publish": publish})
+	if !ok || len(fresh) != 2 {
+		t.Fatalf("cannot rebind retained graph: %+v", fresh)
+	}
+	for _, e := range fresh {
+		if e.Run != "" || e.Evidence != "" {
+			t.Fatalf("local prerequisite did not move to fresh run: %+v", e)
+		}
+	}
+}
 
 func TestNixGateKeepsConditionsSeparateFromInputs(t *testing.T) {
 	parsed, err := workflow.Parse([]byte(`version: 1

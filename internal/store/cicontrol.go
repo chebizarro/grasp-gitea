@@ -97,6 +97,9 @@ func (s *ParityCILedger) CancelRun(ctx context.Context, runID string, revision i
 	if err != nil || !changed {
 		return false, err
 	}
+	if err := s.notifyNix(ctx, tx); err != nil {
+		return false, err
+	}
 	if err := tx.Commit(); err != nil {
 		return false, err
 	}

@@ -38,7 +38,7 @@ func offering(t *testing.T, provider, recipient nostr.SecretKey, inbox, availabl
 		{"expiration", fmt.Sprint(now + 1800)},
 	})
 }
-func allocationFixture(t *testing.T, endpoint string, effectful bool) (SignedAllocation, nostr.SecretKey, nostr.SecretKey, nostr.SecretKey) {
+func allocationFixture(t *testing.T, endpoint string, effectful bool, manual ...bool) (SignedAllocation, nostr.SecretKey, nostr.SecretKey, nostr.SecretKey) {
 	t.Helper()
 	provider, recipient, coord := nostr.Generate(), nostr.Generate(), nostr.Generate()
 	now := nostr.Now()
@@ -60,6 +60,13 @@ func allocationFixture(t *testing.T, endpoint string, effectful bool) (SignedAll
 		job.PublicOutputs = map[string]string{"status": "status.txt"}
 	}
 	request := AllocationRequest{Coordinator: coord.Public(), Run: strings.Repeat("1", 64), JobID: "test", Job: job, Common: nostr.Tags{{"a", "30617:" + coord.Public().Hex() + ":repo"}, {"c", strings.Repeat("a", 40)}, {"w", ".grasp/nix/workflows/ci.yaml", strings.Repeat("b", 64)}, {"o", "push"}, {"r", "refs/heads/main"}}, Clones: []string{"https://git.example/repo.git"}, ResultRelays: []string{endpoint}, LatestStart: now + 90, Timeout: 60, Secrets: secrets}
+	if len(manual) > 0 && manual[0] {
+		for i, tag := range request.Common {
+			if tag[0] == "o" {
+				request.Common[i] = nostr.Tag{"o", "manual"}
+			}
+		}
+	}
 	candidates := catalog.Candidates(now, Selection{System: job.System, Requirements: job.Requirements, Secrets: effectful}, nil)
 	if len(candidates) != 1 {
 		t.Fatal("no fixture provider")
@@ -104,6 +111,7 @@ func rustCheck(t *testing.T, a SignedAllocation, extra map[string]nostr.Event) {
 	t.Helper()
 	checker := os.Getenv("NGIT_CI_WIRE_CHECKER")
 	if checker == "" {
+		t.Run("pinned_Rust_checker", func(t *testing.T) { t.Skip("not run; see W12 wire check command") })
 		return
 	}
 	data := map[string]any{"allocation": json.RawMessage(a.Raw), "advertisement": json.RawMessage(a.Advertisement)}
@@ -120,6 +128,18 @@ func rustCheck(t *testing.T, a SignedAllocation, extra map[string]nostr.Event) {
 	cmd.Stdin = bytes.NewReader(raw)
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("Rust protocol parser rejected signed traffic: %v: %s", err, out)
+	}
+	t.Logf("pinned Rust checker accepted allocation %s (%d additional events)", a.ID.Hex(), len(extra))
+}
+
+func TestNixResultPermitsManualProvenanceQuote(t *testing.T) {
+	endpoint := "wss://provider.example/"
+	a, provider, _, coord := allocationFixture(t, endpoint, false, true)
+	tags := append(providerTags(t, a, endpoint), nostr.Tag{"conclusion", "success"}, nostr.Tag{"q", strings.Repeat("1", 64), endpoint, coord.Public().Hex(), "manual-trigger"})
+	now := nostr.Now()
+	ev := signed(t, provider, wire.JobResult, now, tags)
+	if _, err := NewValidator().Validate(t.Context(), a, ev, endpoint, now, nil); err != nil {
+		t.Fatal(err)
 	}
 }
 
@@ -270,6 +290,37 @@ func TestNixProviderWireInterop(t *testing.T) {
 	}
 	if sends.Load() != 2 || observations != 1 {
 		t.Fatalf("got %d sends and %d accepted results", sends.Load(), observations)
+	}
+}
+
+func TestCatalogFencesCatchupAndReplacement(t *testing.T) {
+	provider, recipient := nostr.Generate(), nostr.Generate()
+	now := nostr.Now()
+	url := "wss://index.example/"
+	c, err := NewCatalog([]nostr.PubKey{provider.Public()}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.RequireDiscovery()
+	old := offering(t, provider, recipient, url, "1", now-1)
+	if _, err := c.Observe(t.Context(), old, url, now); err != nil {
+		t.Fatal(err)
+	}
+	want := Selection{System: "x86_64-linux"}
+	if len(c.Candidates(now, want, nil)) != 0 {
+		t.Fatal("selected before EOSE")
+	}
+	c.discoveryReady(url, true)
+	if got := c.Candidates(now, want, nil); len(got) != 1 || got[0].ID != old.ID {
+		t.Fatal("caught-up offering unavailable")
+	}
+	next := offering(t, provider, recipient, url, "0", now)
+	if _, err := c.Observe(t.Context(), next, url, now); err != nil {
+		t.Fatal(err)
+	}
+	ok, err := c.ReserveCurrent(old.ID, now, func() (bool, error) { t.Fatal("stale ad reached reservation"); return true, nil })
+	if ok || err != nil || c.Current(old.ID, now) {
+		t.Fatal("superseded offering still dispatchable")
 	}
 }
 

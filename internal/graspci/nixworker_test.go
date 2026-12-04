@@ -25,6 +25,51 @@ import (
 	"github.com/sharegap/grasp-gitea/internal/store"
 )
 
+func TestNixRenewalDetectsRemoteForcedCancellation(t *testing.T) {
+	ctx := t.Context()
+	db, err := store.Open(filepath.Join(t.TempDir(), "ci.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	key := nostr.Generate()
+	owner, err := db.ParityCILedger(key.Public().Hex())
+	if err != nil {
+		t.Fatal(err)
+	}
+	other, err := db.ParityCILedger(key.Public().Hex())
+	if err != nil {
+		t.Fatal(err)
+	}
+	run := store.ParityCIRun{RunID: strings.Repeat("a", 64), ClaimKey: "forced", Coordinate: "30617:" + key.Public().Hex() + ":test", Family: "nix", Backend: "nix", Binding: `{"schema_version":1}`, Plan: `{"schema_version":1}`}
+	if ok, err := owner.Queue(ctx, run, nil); err != nil || !ok {
+		t.Fatalf("queue: %v %v", ok, err)
+	}
+	lease, ok, err := owner.Claim(ctx, run.RunID, 0, time.Minute)
+	if err != nil || !ok {
+		t.Fatalf("claim: %v %v", ok, err)
+	}
+	worker := NixWorker{Ledger: owner}
+	if _, changed, err := worker.renewLease(ctx, lease); err != nil || changed {
+		t.Fatalf("unchanged renewal: %v %v", changed, err)
+	}
+	ev := nostr.Event{Kind: wire.WorkflowForce, CreatedAt: nostr.Now(), Tags: nostr.Tags{{"a", run.Coordinate}, {"p", key.Public().Hex()}, {"r", run.RunID}}}
+	if err := ev.Sign(key); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := json.Marshal(ev)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ok, err = other.CancelRun(ctx, run.RunID, lease.Revision, store.ParityCIControl{EventID: ev.ID.Hex(), Coordinate: run.Coordinate, Author: key.Public().Hex(), Kind: int(ev.Kind), CreatedAt: ev.CreatedAt.Time().UnixMilli(), SourceRelay: "wss://relay.example/", RawEvent: raw})
+	if err != nil || !ok {
+		t.Fatalf("force: %v %v", ok, err)
+	}
+	if current, changed, err := worker.renewLease(ctx, lease); err != nil || !changed || current.Fence != lease.Fence || current.Revision <= lease.Revision {
+		t.Fatalf("renewal did not interrupt wait on remote cancellation: %+v %v %v", current, changed, err)
+	}
+}
+
 func TestNixSchedulerScriptedProvider(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 12*time.Second)
 	defer cancel()
@@ -287,7 +332,7 @@ jobs:
 	}}
 	signer := NixWorkflowPublisher{Key: coord.Public(), Sign: func(ev *nostr.Event) error { return ev.Sign(coord) }}
 	checked := make(chan struct{}, 1)
-	worker := &NixWorker{Ledger: ledger, Catalog: catalog, Dialer: client, Publisher: signer, Prefix: "test", Authorize: func(ctx context.Context, b NixPlanBinding) (NixAuthorization, error) {
+	worker := &NixWorker{Ledger: ledger, Catalog: catalog, Dialer: client, Publisher: signer, Prefix: "test", renewEvery: 100 * time.Millisecond, Authorize: func(ctx context.Context, b NixPlanBinding) (NixAuthorization, error) {
 		if b.Trigger.Manual != nil {
 			return NixAuthorization{Allowed: true}, nil
 		}
@@ -299,7 +344,7 @@ jobs:
 			}
 			return NixAuthorization{}, err
 		}
-		return NixAuthorization{Allowed: true, CacheWrite: true, Request: &req}, err
+		return NixAuthorization{Allowed: true, CacheWrite: true, Secrets: true, Request: &req}, err
 	}, Secrets: func(context.Context, NixPlanBinding, []string) (map[string][]byte, error) {
 		return map[string][]byte{"TOKEN": []byte("scheduler-fixture-secret")}, nil
 	}, Report: func(err error) { t.Log(err) }}
@@ -528,7 +573,22 @@ jobs:
 		if err := ev.Sign(coord); err != nil {
 			t.Fatal(err)
 		}
-		if err := intake.HandleControl(ctx, ev, endpoint); err != nil {
+		if kind == wire.WorkflowForce {
+			// Another bridge writes the shared ledger without a local wake.
+			// SQLite has no commit channel: renewal must see the new revision.
+			r, ok, err := ledger.Run(ctx, restartedID)
+			if err != nil || !ok {
+				t.Fatalf("read force target: %v", err)
+			}
+			raw, err := json.Marshal(ev)
+			if err != nil {
+				t.Fatal(err)
+			}
+			changed, err := ledger.CancelRun(ctx, restartedID, r.Revision, store.ParityCIControl{EventID: ev.ID.Hex(), Coordinate: repository.String(), Author: ev.PubKey.Hex(), Kind: int(ev.Kind), CreatedAt: ev.CreatedAt.Time().UnixMilli(), SourceRelay: endpoint, RawEvent: raw})
+			if err != nil || !changed {
+				t.Fatalf("force control: %v %v", changed, err)
+			}
+		} else if err := intake.HandleControl(ctx, ev, endpoint); err != nil {
 			t.Fatal(err)
 		}
 		want := wire.AllocationCancel

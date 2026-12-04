@@ -173,7 +173,10 @@ func pathMatch(f map[string][]string, files []string) bool {
 		}
 		return slices.ContainsFunc(files, func(file string) bool { return anyGlob(includes, file) && !anyGlob(excludes, file) })
 	}
-	return !slices.ContainsFunc(files, func(file string) bool { return anyGlob(f["paths-ignore"], file) })
+	if ignored, ok := f["paths-ignore"]; ok {
+		return slices.ContainsFunc(files, func(file string) bool { return !anyGlob(ignored, file) })
+	}
+	return true
 }
 func anyGlob(patterns []string, value string) bool {
 	for _, p := range patterns {

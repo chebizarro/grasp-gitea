@@ -37,6 +37,18 @@ func (s *ParityCILedger) QueueRelayPublications(ctx context.Context, publication
 	return tx.Commit()
 }
 
+// Nix-only wire kinds are intrinsically classified. Common CI publications
+// identify their backend through the stable run tag and durable run record.
+func (s *ParityCILedger) nixRelayDeliveryFilter() string {
+	if !s.omitNixDelivery {
+		return ""
+	}
+	if s.claims.sqlite {
+		return ` AND NOT (json_extract(CAST(payload AS TEXT),char(36)||'.kind') IN (9845,9847,9849) OR EXISTS(SELECT 1 FROM ci_runs r,json_each(CAST(ci_outbox.payload AS TEXT),char(36)||'.tags') t WHERE r.backend='nix' AND ((json_extract(t.value,char(36)||'[0]') IN ('r','d') AND json_extract(t.value,char(36)||'[1]')=r.run_id) OR (json_extract(t.value,char(36)||'[0]')='q' AND json_extract(t.value,char(36)||'[1]')='39842:'||r.coordinator_pubkey||':'||r.run_id))))`
+	}
+	return ` AND NOT (CAST(convert_from(payload,'UTF8')::jsonb->>'kind' AS INTEGER) IN (9845,9847,9849) OR EXISTS(SELECT 1 FROM ci_runs r CROSS JOIN LATERAL jsonb_array_elements(convert_from(ci_outbox.payload,'UTF8')::jsonb->'tags') AS t(tag) WHERE r.backend='nix' AND ((tag->>0 IN ('r','d') AND tag->>1=r.run_id) OR (tag->>0='q' AND tag->>1='39842:'||r.coordinator_pubkey||':'||r.run_id))))`
+}
+
 // DueRelayDeliveries reads from the shared CI ledger, whose coordinator and
 // publisher identities are deployment-bound. It never regenerates payloads.
 func (s *ParityCILedger) DueRelayDeliveries(ctx context.Context, limit int) ([]RelayDelivery, error) {
@@ -44,7 +56,7 @@ func (s *ParityCILedger) DueRelayDeliveries(ctx context.Context, limit int) ([]R
 		return nil, errors.New("CI delivery batch must be between 1 and 128")
 	}
 	c := s.claims
-	rows, err := c.db.QueryContext(ctx, c.query(`SELECT event_id,destination,payload,attempts FROM ci_outbox WHERE event_id IS NOT NULL AND acknowledged_at IS NULL AND (error_code IS NULL OR error_code<>'relay_policy_refused') AND next_attempt_at<=DB_NOW ORDER BY next_attempt_at,event_id,destination LIMIT $1`), limit)
+	rows, err := c.db.QueryContext(ctx, c.query(`SELECT event_id,destination,payload,attempts FROM ci_outbox WHERE event_id IS NOT NULL AND acknowledged_at IS NULL AND (error_code IS NULL OR error_code<>'relay_policy_refused') AND next_attempt_at<=DB_NOW`+s.nixRelayDeliveryFilter()+` ORDER BY next_attempt_at,event_id,destination LIMIT $1`), limit)
 	if err != nil {
 		return nil, err
 	}
@@ -64,7 +76,7 @@ func (s *ParityCILedger) DueRelayDeliveries(ctx context.Context, limit int) ([]R
 // WebSocket connection lifetime.
 func (s *ParityCILedger) NextRelayDelivery(ctx context.Context) (time.Time, bool, error) {
 	var ms sql.NullInt64
-	err := s.claims.db.QueryRowContext(ctx, `SELECT MIN(next_attempt_at) FROM ci_outbox WHERE event_id IS NOT NULL AND acknowledged_at IS NULL AND (error_code IS NULL OR error_code<>'relay_policy_refused')`).Scan(&ms)
+	err := s.claims.db.QueryRowContext(ctx, `SELECT MIN(next_attempt_at) FROM ci_outbox WHERE event_id IS NOT NULL AND acknowledged_at IS NULL AND (error_code IS NULL OR error_code<>'relay_policy_refused')`+s.nixRelayDeliveryFilter()).Scan(&ms)
 	if err != nil || !ms.Valid {
 		return time.Time{}, false, err
 	}

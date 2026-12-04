@@ -87,7 +87,7 @@ func (v Validator) Validate(ctx context.Context, a SignedAllocation, ev nostr.Ev
 			pinnedRunRelay = at(t, 2)
 		}
 	}
-	if len(byName["q"]) != 2 || !containsRelay(b.InboxRelays, inbox) || !containsRelay([]string{pinnedRunRelay}, runRelay) {
+	if !containsRelay(b.InboxRelays, inbox) || !containsRelay([]string{pinnedRunRelay}, runRelay) {
 		return out, fmt.Errorf("provider quotes an unpinned relay")
 	}
 	var pinnedEnvironment nostr.Tag

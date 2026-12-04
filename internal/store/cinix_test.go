@@ -16,6 +16,104 @@ import (
 	"github.com/sharegap/grasp-gitea/internal/graspci/workflow"
 )
 
+func TestStaleNixAttemptCannotChangeReplacementOrEdge(t *testing.T) {
+	ctx := t.Context()
+	db, err := Open(filepath.Join(t.TempDir(), "ci.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	key := nostr.Generate().Public().Hex()
+	ledger, err := db.ParityCILedger(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := ParityCIRun{RunID: "run", ClaimKey: "claim", Backend: "nix", Family: "nix", Binding: `{"schema_version":1}`, Plan: `{"schema_version":1}`}
+	if ok, err := ledger.QueueNixWithGraph(ctx, r, nil, nil, []string{"up", "down"}, []CIPlanEdge{{Job: "down", Name: "up#step", PrerequisiteJob: "up", Step: "step"}}); err != nil || !ok {
+		t.Fatalf("queue: %v %v", ok, err)
+	}
+	l, ok, err := ledger.Claim(ctx, r.RunID, 0, time.Minute)
+	if err != nil || !ok {
+		t.Fatalf("claim: %v %v", ok, err)
+	}
+	if _, err := db.db.ExecContext(ctx, `UPDATE ci_jobs SET state='allocated' WHERE job_id='up'`); err != nil {
+		t.Fatal(err)
+	}
+	for i, id := range []string{"old", "new"} {
+		if _, err := db.db.ExecContext(ctx, `INSERT INTO ci_allocations(allocation_id,run_id,job_id,attempt,provider,advertisement_id,raw_advertisement,raw_allocation,inbox_relays,result_relays,start_deadline,cancellation_state) VALUES(?,'run','up',?,'provider','offer',X'00',X'00','[]','[]',1,'none')`, id, i+1); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for n, terminal := range []bool{false, true} {
+		e := CINixEvidence{Allocation: "old", ID: fmt.Sprint(n), Signer: "provider", Relay: "wss://relay.example/", Raw: []byte("validated-proof"), ReadySteps: []string{"step"}, Terminal: terminal, Conclusion: "success"}
+		if ok, err := ledger.AcceptNixEvidence(ctx, l, e); err != nil || !ok {
+			t.Fatalf("stale custody: %v %v", ok, err)
+		}
+		var state string
+		var frozen bool
+		if err := db.db.QueryRowContext(ctx, `SELECT state FROM ci_jobs WHERE job_id='up'`).Scan(&state); err != nil || state != "allocated" {
+			t.Fatalf("stale event changed replacement: %v %v", state, err)
+		}
+		if err := db.db.QueryRowContext(ctx, `SELECT frozen_evidence IS NOT NULL FROM ci_edges WHERE job_id='down'`).Scan(&frozen); err != nil || frozen {
+			t.Fatalf("stale evidence froze edge: %v %v", frozen, err)
+		}
+	}
+}
+
+func TestDisabledNixDeliveryLeavesEffectsDurable(t *testing.T) {
+	ctx := t.Context()
+	db, err := Open(filepath.Join(t.TempDir(), "ci.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	key := nostr.Generate()
+	ledger, err := db.ParityCILedger(key.Public().Hex())
+	if err != nil {
+		t.Fatal(err)
+	}
+	run := strings.Repeat("a", 64)
+	r := ParityCIRun{RunID: run, ClaimKey: run, Backend: "nix", Family: "nix", Binding: `{"schema_version":1}`, Plan: `{"schema_version":1}`}
+	if ok, err := ledger.Queue(ctx, r, nil); err != nil || !ok {
+		t.Fatalf("queue: %v %v", ok, err)
+	}
+	intent := []byte(`{"state":"pending"}`)
+	if ok, err := ledger.QueueCIStatus(ctx, run, 0, "gitea", intent); err != nil || !ok {
+		t.Fatalf("status: %v %v", ok, err)
+	}
+	for _, event := range []nostr.Event{{Kind: 9849}, {Kind: 9842, Tags: nostr.Tags{{"r", run}}}, {Kind: 39842, Tags: nostr.Tags{{"d", run}}}, {Kind: 9841, Tags: nostr.Tags{{"q", "39842:" + key.Public().Hex() + ":" + run}}}, {Kind: 19843}} {
+		event.CreatedAt = nostr.Now()
+		if err := event.Sign(key); err != nil {
+			t.Fatal(err)
+		}
+		b, err := json.Marshal(event)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := ledger.QueueRelayPublications(ctx, []ParityCIPublish{{EventID: event.ID.Hex(), Destination: "wss://relay.example/", Payload: b}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	paused := ledger.WithoutNixDeliveries()
+	if got, err := paused.DueCIStatuses(ctx, 12); err != nil || len(got) != 0 {
+		t.Fatalf("Nix status escaped: %v %v", got, err)
+	}
+	if got, err := paused.DueRelayDeliveries(ctx, 12); err != nil || len(got) != 1 {
+		t.Fatalf("wrong paused relay batch: %d %v", len(got), err)
+	} else if ok, err := paused.AckRelayDelivery(ctx, got[0]); err != nil || !ok {
+		t.Fatalf("ack non-Nix: %v %v", ok, err)
+	}
+	if _, ok, err := paused.NextRelayDelivery(ctx); err != nil || ok {
+		t.Fatalf("paused Nix items still drive delivery wakes: %v %v", ok, err)
+	}
+	if got, err := ledger.DueRelayDeliveries(ctx, 12); err != nil || len(got) != 4 {
+		t.Fatalf("paused Nix wire effects lost: %d %v", len(got), err)
+	}
+	if got, err := ledger.DueCIStatuses(ctx, 12); err != nil || len(got) != 1 {
+		t.Fatalf("paused Nix status lost: %v %v", got, err)
+	}
+}
+
 func TestNixPRSupersessionCancelsAndRecoversParkedRevision(t *testing.T) {
 	ctx := t.Context()
 	db, err := Open(filepath.Join(t.TempDir(), "ci.db"))
@@ -206,6 +304,10 @@ func TestNixLedgerFencedReservationAndReadyEdges(t *testing.T) {
 	}
 	raw, err := json.Marshal(result)
 	if err != nil {
+		t.Fatal(err)
+	}
+	// The accepted feed may reach the ledger before the exact subscription.
+	if err := blocked.ledger.RecordObservedJob(ctx, result.ID.Hex(), current.RunID, "test", result.PubKey.Hex(), endpoint, raw); err != nil {
 		t.Fatal(err)
 	}
 	evidence := CINixEvidence{Allocation: e.ID.Hex(), ID: result.ID.Hex(), Signer: result.PubKey.Hex(), Relay: endpoint, Raw: raw, Terminal: true, Conclusion: obs.Binding.Conclusion, ReadySteps: []string{"test"}}

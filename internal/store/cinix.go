@@ -400,12 +400,24 @@ func (s *ParityCILedger) AcceptNixEvidence(ctx context.Context, lease ParityCILe
 	if e.Terminal {
 		evidenceType = "terminal"
 	}
-	ok, err = ciChanged(tx.ExecContext(ctx, c.query(`INSERT INTO ci_evidence(event_id,run_id,job_id,attempt,allocation_id,evidence_type,signer,raw_event,observed_relay,accepted_at) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,DB_NOW) ON CONFLICT DO NOTHING`), e.ID, lease.RunID, job, attempt, e.Allocation, evidenceType, e.Signer, e.Raw, e.Relay))
+	ok, err = ciChanged(tx.ExecContext(ctx, c.query(`INSERT INTO ci_evidence(event_id,run_id,job_id,attempt,allocation_id,evidence_type,signer,raw_event,observed_relay,accepted_at) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,DB_NOW) ON CONFLICT(event_id) DO UPDATE SET attempt=excluded.attempt,allocation_id=excluded.allocation_id,evidence_type=excluded.evidence_type,raw_event=excluded.raw_event,observed_relay=excluded.observed_relay,accepted_at=excluded.accepted_at WHERE ci_evidence.evidence_type='observed' AND ci_evidence.run_id=excluded.run_id AND ci_evidence.job_id=excluded.job_id AND ci_evidence.signer=excluded.signer`), e.ID, lease.RunID, job, attempt, e.Allocation, evidenceType, e.Signer, e.Raw, e.Relay))
 	if err != nil || !ok {
 		return false, err
 	}
 	if _, err = tx.ExecContext(ctx, c.query(`UPDATE ci_allocations SET acknowledged_at=COALESCE(acknowledged_at,DB_NOW) WHERE allocation_id=$1`), e.Allocation); err != nil {
 		return false, err
+	}
+	var liveAttempt int64
+	var liveState, cancelState string
+	if err := tx.QueryRowContext(ctx, c.query(`SELECT j.state,a.cancellation_state,(SELECT MAX(attempt) FROM ci_allocations WHERE run_id=$1 AND job_id=$2) FROM ci_jobs j JOIN ci_allocations a ON a.allocation_id=$3 WHERE j.run_id=$1 AND j.job_id=$2`), lease.RunID, job, e.Allocation).Scan(&liveState, &cancelState, &liveAttempt); err != nil {
+		return false, err
+	}
+	live := attempt == liveAttempt && (liveState == "allocated" || liveState == "running" || liveState == "uncertain")
+	if !live && !e.Terminal {
+		return true, tx.Commit()
+	}
+	if !live || liveState == "uncertain" {
+		e.ReadySteps = nil
 	}
 	for _, step := range e.ReadySteps {
 		inserted, err := ciChanged(tx.ExecContext(ctx, c.query(`INSERT INTO ci_ready_evidence(run_id,job_id,attempt,step_id,event_id) VALUES($1,$2,$3,$4,$5) ON CONFLICT DO NOTHING`), lease.RunID, job, attempt, step, e.ID))
@@ -420,13 +432,7 @@ func (s *ParityCILedger) AcceptNixEvidence(ctx context.Context, lease ParityCILe
 		}
 	}
 	if e.Terminal {
-		var liveAttempt int64
-		var liveState string
-		var cancelState string
-		if err := tx.QueryRowContext(ctx, c.query(`SELECT j.state,a.cancellation_state,(SELECT MAX(attempt) FROM ci_allocations WHERE run_id=$1 AND job_id=$2) FROM ci_jobs j JOIN ci_allocations a ON a.allocation_id=$3 WHERE j.run_id=$1 AND j.job_id=$2`), lease.RunID, job, e.Allocation).Scan(&liveState, &cancelState, &liveAttempt); err != nil {
-			return false, err
-		}
-		if attempt != liveAttempt || liveState == "pending" {
+		if !live {
 			if _, err := tx.ExecContext(ctx, c.query(`UPDATE ci_allocations SET accepted_result_id=$1,observed_relay=$2,capacity_reserved=0 WHERE allocation_id=$3`), e.ID, e.Relay, e.Allocation); err != nil {
 				return false, err
 			}

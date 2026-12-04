@@ -17,8 +17,16 @@ import (
 // ParityCILedger scopes all mutations to one coordinator. Legacy rows use the
 // empty coordinator key and are not visible to this ledger.
 type ParityCILedger struct {
-	claims      *CIClaims
-	coordinator string
+	claims          *CIClaims
+	coordinator     string
+	omitNixDelivery bool
+}
+
+// WithoutNixDeliveries is a dequeue-only view; paused rows stay durable.
+func (s *ParityCILedger) WithoutNixDeliveries() *ParityCILedger {
+	view := *s
+	view.omitNixDelivery = true
+	return &view
 }
 
 func (s *SQLiteStore) ParityCILedger(coordinator string) (*ParityCILedger, error) {

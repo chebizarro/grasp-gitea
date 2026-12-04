@@ -287,6 +287,7 @@ func openCINix(cfg config.Config, sqlite *store.SQLiteStore, admission *repoadmi
 	if err != nil {
 		return nil, err
 	}
+	catalog.RequireDiscovery()
 	if len(cfg.GRASPCIRelays) == 0 {
 		return nil, errors.New("Nix requires discovery relays")
 	}
@@ -305,6 +306,29 @@ func openCINix(cfg config.Config, sqlite *store.SQLiteStore, admission *repoadmi
 			return graspci.NixAuthorization{}, err
 		}
 		maintainer := scope.Maintainers[t.Event.PubKey.Hex()]
+		if t.Manual != nil && !b.PRBound {
+			if !maintainer || len(t.Manual.Commits) == 0 {
+				return graspci.NixAuthorization{}, nil
+			}
+			state, err := ciNixDefaultState(ctx, admission, t.Coordinate, scope.Maintainers)
+			if err != nil {
+				return graspci.NixAuthorization{}, err
+			}
+			mapping, err := sqlite.GetProvisionedMappingByRepoAddr(ctx, t.Coordinate.OwnerPubkey, t.Coordinate.RepoID)
+			if errors.Is(err, sql.ErrNoRows) {
+				return graspci.NixAuthorization{}, nil
+			}
+			if err != nil {
+				return graspci.NixAuthorization{}, err
+			}
+			path, ok := ciNixSourcePath(cfg, mapping)
+			if !ok {
+				return graspci.NixAuthorization{}, nil
+			}
+			if !ciNixManualInState(state, t.Manual.Ref, t.Manual.Commits[0], t.Manual.Commits, func(oid string) (string, error) { return workflow.PeelCommit(ctx, path, []string{oid}) }) {
+				return graspci.NixAuthorization{}, nil
+			}
+		}
 		if b.PRBound {
 			var root, parent string
 			var commit string
@@ -343,7 +367,7 @@ func openCINix(cfg config.Config, sqlite *store.SQLiteStore, admission *repoadmi
 				return graspci.NixAuthorization{}, err
 			}
 		}
-		a := graspci.NixAuthorization{Allowed: true, CacheWrite: maintainer && !b.PRBound}
+		a := graspci.NixAuthorization{Allowed: true, CacheWrite: maintainer && !b.PRBound, Secrets: maintainer && !b.PRBound}
 		if t.Manual == nil && cfg.GRASPCIExecutionPolicy == "request-required" {
 			request, found, err := graspci.StandingRequest(ctx, ledger, t.Coordinate.String(), scope.Maintainers, nil)
 			if err != nil || !found {
@@ -424,17 +448,15 @@ func resolveCINixSource(ctx context.Context, cfg config.Config, sqlite *store.SQ
 	if err != nil {
 		return nil, err
 	}
-	if mapping.Migrating {
+	path, ok := ciNixSourcePath(cfg, mapping)
+	if !ok {
 		return nil, nil
-	}
-	if mapping.Owner == "" || mapping.RepoName == "" || filepath.Base(mapping.Owner) != mapping.Owner || filepath.Base(mapping.RepoName) != mapping.RepoName || mapping.Owner == ".." || mapping.RepoName == ".." {
-		return nil, errors.New("invalid Nix source placement")
 	}
 	key, err := nostr.PubKeyFromHex(t.Coordinate.OwnerPubkey)
 	if err != nil {
 		return nil, err
 	}
-	base := graspci.NixSource{Trusted: maintainers[t.Event.PubKey.Hex()], GitDir: filepath.Join(cfg.GiteaRepositoriesDir, mapping.Owner, mapping.RepoName+".git")}
+	base := graspci.NixSource{Trusted: maintainers[t.Event.PubKey.Hex()], GitDir: path}
 	err = admission.WalkVisible(ctx, nostr.Filter{Kinds: []nostr.Kind{30617}, Authors: []nostr.PubKey{key}, Tags: nostr.TagMap{"d": {t.Coordinate.RepoID}}}, func(ev nostr.Event) bool {
 		for _, tag := range ev.Tags {
 			if len(tag) < 2 {
@@ -490,13 +512,22 @@ func resolveCINixSource(ctx context.Context, cfg config.Config, sqlite *store.SQ
 			if err != nil {
 				return nil, err
 			}
-			if thread == nil || !slices.Contains(t.Manual.Commits, commit) {
+			if thread == nil || len(t.Manual.Commits) != 1 || t.Manual.Commits[0] != commit {
 				return nil, nil
 			}
 		}
 		s, err := source(t.Manual.Commits, workflow.Trigger{Kind: workflow.Manual, Ref: t.Manual.Ref}, thread)
 		if err != nil {
 			return nil, nil
+		}
+		if !s.PRBound {
+			state, err := ciNixDefaultState(ctx, admission, t.Coordinate, maintainers)
+			if err != nil {
+				return nil, err
+			}
+			if !ciNixManualInState(state, t.Manual.Ref, s.Commit, t.Manual.Commits, func(oid string) (string, error) { return workflow.PeelCommit(ctx, base.GitDir, []string{oid}) }) {
+				return nil, nil
+			}
 		}
 		return []graspci.NixSource{s}, nil
 	}
@@ -650,6 +681,44 @@ func resolveCINixSource(ctx context.Context, cfg config.Config, sqlite *store.SQ
 		result = append(result, s)
 	}
 	return result, nil
+}
+
+func ciNixSourcePath(cfg config.Config, mapping store.Mapping) (string, bool) {
+	if mapping.Migrating || mapping.Owner == "" || mapping.RepoName == "" || filepath.Base(mapping.Owner) != mapping.Owner || filepath.Base(mapping.RepoName) != mapping.RepoName || mapping.Owner == ".." || mapping.RepoName == ".." {
+		return "", false
+	}
+	return filepath.Join(cfg.GiteaRepositoriesDir, mapping.Owner, mapping.RepoName+".git"), true
+}
+
+// The object database is not repository-state authority: it also contains PR-only objects.
+func ciNixManualInState(state nostr.Event, ref, commit string, objects []string, peel func(string) (string, error)) bool {
+	refs, _, err := nostrstate.ParseParitySignedRefs(state)
+	if err != nil || len(objects) == 0 || objects[0] != commit {
+		return false
+	}
+	bound := map[string]bool{}
+	for name, oid := range refs {
+		if ref != "" && name != ref {
+			continue
+		}
+		if oid == commit {
+			bound[oid] = true
+			bound[commit] = true
+			continue
+		}
+		if strings.HasPrefix(name, "refs/tags/") {
+			if c, err := peel(oid); err == nil && c == commit {
+				bound[oid] = true
+				bound[commit] = true
+			}
+		}
+	}
+	for _, oid := range objects {
+		if !bound[oid] {
+			return false
+		}
+	}
+	return true
 }
 
 func ciNixFindEvent(ctx context.Context, a *repoadmission.Service, raw string, kind nostr.Kind) (nostr.Event, error) {

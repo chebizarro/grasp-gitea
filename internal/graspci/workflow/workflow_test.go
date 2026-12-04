@@ -140,6 +140,24 @@ func TestDiscoveryUsesExactCommitAndSingleRoot(t *testing.T) {
 	}
 }
 
+func TestPathsIgnoreMixedChanges(t *testing.T) {
+	tr := Triggers{Push: {"paths-ignore": {"docs/**"}}}
+	for _, v := range []struct {
+		ref   string
+		files []string
+		want  bool
+	}{
+		{"refs/heads/main", []string{"docs/readme.md", "main.go"}, true},
+		{"refs/heads/main", []string{"docs/readme.md"}, false},
+		{"refs/heads/main", nil, true},
+		{"refs/tags/v1", []string{"docs/readme.md"}, true},
+	} {
+		if tr.Matches(Trigger{Kind: Push, Ref: v.ref, ChangedFiles: v.files}) != v.want {
+			t.Fatalf("wrong trigger decision: %+v", v)
+		}
+	}
+}
+
 func TestPinnedReferenceWorkflows(t *testing.T) {
 	ref := os.Getenv("NGIT_CI_REFERENCE_CHECKOUT")
 	if ref == "" {

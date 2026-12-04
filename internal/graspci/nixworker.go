@@ -21,21 +21,22 @@ import (
 const nixLease = time.Minute
 
 type NixAuthorization struct {
-	Allowed, CacheWrite bool
-	Request             *store.ParityCIControl
+	Allowed, CacheWrite, Secrets bool
+	Request                      *store.ParityCIControl
 }
 
 type NixWorker struct {
-	Ledger    *store.ParityCILedger
-	Catalog   *nixprovider.Catalog
-	Dialer    nixprovider.Dialer
-	Publisher NixWorkflowPublisher
-	Prefix    string
-	Authorize func(context.Context, NixPlanBinding) (NixAuthorization, error)
-	Secrets   func(context.Context, NixPlanBinding, []string) (map[string][]byte, error)
-	Report    func(error)
-	mu        sync.Mutex
-	changed   chan struct{}
+	Ledger     *store.ParityCILedger
+	Catalog    *nixprovider.Catalog
+	Dialer     nixprovider.Dialer
+	Publisher  NixWorkflowPublisher
+	Prefix     string
+	Authorize  func(context.Context, NixPlanBinding) (NixAuthorization, error)
+	Secrets    func(context.Context, NixPlanBinding, []string) (map[string][]byte, error)
+	Report     func(error)
+	mu         sync.Mutex
+	changed    chan struct{}
+	renewEvery time.Duration
 }
 
 func (w *NixWorker) changedChannel() <-chan struct{} {
@@ -342,7 +343,11 @@ func (w *NixWorker) driveRun(ctx context.Context, id string) error {
 	}
 	finish := make(chan attemptExit, 256)
 	observing := map[string]bool{}
-	renew := time.NewTicker(nixLease / 3)
+	interval := w.renewEvery
+	if interval <= 0 {
+		interval = nixLease / 3
+	}
+	renew := time.NewTicker(interval)
 	defer renew.Stop()
 	validator := nixprovider.NewValidator()
 	last := store.NixProgressTimestamp(run.Binding)
@@ -394,9 +399,16 @@ func (w *NixWorker) driveRun(ctx context.Context, id string) error {
 				continue
 			}
 			driver := NixAttemptDriver{Ledger: w.Ledger, Dialer: w.Dialer, Validator: validator, Wake: func() { w.Catalog.Wake(); w.Wake() }, ReceiptWake: w.Wake, InvalidEvidence: w.Report,
-				Authorize: func(ctx context.Context, _ store.CINixAllocation) (bool, error) {
+				Authorize: func(ctx context.Context, row store.CINixAllocation) (bool, error) {
 					a, e := w.Authorize(ctx, b)
-					return a.Allowed, e
+					if e != nil {
+						return false, e
+					}
+					id, err := nostr.IDFromHex(row.AdvertisementID)
+					if err != nil {
+						return false, err
+					}
+					return authorizedNixEnvelope(a, row.Raw) && w.Catalog.Current(id, nostr.Now()), nil
 				},
 				Retry: func(ctx context.Context, row store.CINixAllocation, o nixprovider.Observation) (bool, error) {
 					var until time.Time
@@ -647,21 +659,17 @@ func (w *NixWorker) driveRun(ctx context.Context, id string) error {
 		for {
 			select {
 			case <-renew.C:
-				latest, _, _, ok, err := w.Ledger.RefreshLease(ctx, lease)
-				if err == nil && ok {
-					ok, err = w.Ledger.Renew(ctx, latest, nixLease)
-				}
-				if err != nil || !ok {
+				latest, changed, err := w.renewLease(ctx, lease)
+				if err != nil {
 					if timer != nil {
 						timer.Stop()
 					}
-					if err != nil {
-						return err
-					}
-					return ErrNixObservationLease
+					return err
 				}
 				lease = latest
-				continue
+				if !changed {
+					continue
+				}
 			case <-wake:
 			case <-providerWake:
 				clear(noCapacity)
@@ -686,6 +694,20 @@ func (w *NixWorker) driveRun(ctx context.Context, id string) error {
 			timer.Stop()
 		}
 	}
+}
+
+func (w *NixWorker) renewLease(ctx context.Context, lease store.ParityCILease) (store.ParityCILease, bool, error) {
+	latest, _, _, ok, err := w.Ledger.RefreshLease(ctx, lease)
+	if err == nil && ok {
+		ok, err = w.Ledger.Renew(ctx, latest, nixLease)
+	}
+	if err != nil {
+		return latest, false, err
+	}
+	if !ok {
+		return latest, false, ErrNixObservationLease
+	}
+	return latest, latest.Revision != lease.Revision, nil
 }
 
 func containsNixJob(jobs []string, id string) bool {
@@ -779,6 +801,14 @@ func (w *NixWorker) gates(ctx context.Context, v nixprovider.Validator, run, job
 	return result, nil
 }
 
+func authorizedNixEnvelope(a NixAuthorization, raw []byte) bool {
+	var ev nostr.Event
+	if !a.Allowed || json.Unmarshal(raw, &ev) != nil || ev.Kind != wire.Allocation {
+		return false
+	}
+	return (ev.Content == "" && tagValue(ev, "secret") == "" || a.Secrets) && (tagValue(ev, "cache-write") != "shared" || a.CacheWrite)
+}
+
 func (w *NixWorker) reserve(ctx context.Context, l store.ParityCILease, b NixPlanBinding, row store.CINixJob, job *workflow.Job, inputs nostr.Tags, auth NixAuthorization, history []store.CINixAllocation) (bool, error) {
 	excluded := map[nostr.ID]bool{}
 	for _, a := range history {
@@ -818,7 +848,7 @@ func (w *NixWorker) reserve(ctx context.Context, l store.ParityCILease, b NixPla
 	auth = fresh
 	var values map[string][]byte
 	if len(job.Secrets) > 0 {
-		if b.PRBound || w.Secrets == nil {
+		if b.PRBound || !auth.Secrets || w.Secrets == nil {
 			return true, w.diagnostic(ctx, l, b, row.ID, "failed", "startup_failure", false)
 		}
 		values, err = w.Secrets(ctx, b, job.Secrets)
@@ -845,7 +875,9 @@ func (w *NixWorker) reserve(ctx context.Context, l store.ParityCILease, b NixPla
 		if job.Concurrency != nil {
 			group = job.Concurrency.Group
 		}
-		ok, err := w.Ledger.ReserveNixGroupAllocation(ctx, l, a.Raw, a.Advertisement, completion, completion.Add(2*time.Minute), group, auth.Request)
+		ok, err := w.Catalog.ReserveCurrent(candidate.ID, nostr.Now(), func() (bool, error) {
+			return w.Ledger.ReserveNixGroupAllocation(ctx, l, a.Raw, a.Advertisement, completion, completion.Add(2*time.Minute), group, auth.Request)
+		})
 		if errors.Is(err, store.ErrCINixGroupBusy) {
 			if job.Concurrency != nil && job.Concurrency.CancelInProgress {
 				changed, err := w.Ledger.RequestNixGroupCancellation(ctx, l, group)
