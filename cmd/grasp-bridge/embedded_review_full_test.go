@@ -64,6 +64,9 @@ func TestEmbeddedParityOffMatchesMainOKAndNIP11(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer st.Close()
+	if err := st.BindRepositoryTrustProfile(ctx, false); err != nil {
+		t.Fatal(err)
+	}
 	owner := nostr.SecretKey{31: 1}
 	pk := owner.Public()
 	if err := st.UpsertMapping(ctx, store.Mapping{Npub: nip19.EncodeNpub(pk), Pubkey: pk.Hex(), RepoID: "repo", Owner: "org", RepoName: "repo"}); err != nil {
