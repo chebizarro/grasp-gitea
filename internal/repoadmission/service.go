@@ -461,8 +461,11 @@ func (s *Service) ImportStored(ctx context.Context, classify Policy) error {
 		}
 		in := Input{Event: ev, Origin: historical, ReceivedAt: s.now()}
 		d, err := classify(ctx, in)
-		if err != nil {
+		if errors.Is(err, ErrRejected) {
 			continue
+		}
+		if err != nil {
+			return fmt.Errorf("classify retained event %s: %w", ev.ID.Hex(), err)
 		}
 		d.input = in
 		// The exact bytes already exist in LMDB; no replacement is necessary.

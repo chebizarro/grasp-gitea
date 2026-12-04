@@ -39,6 +39,14 @@ func ParseSignedRefs(ev nostr.Event) (refs map[string]string, head string, err e
 			}
 		}
 	}
+	for ref := range refs {
+		for parent := ref; strings.Contains(parent, "/"); {
+			parent = parent[:strings.LastIndexByte(parent, '/')]
+			if _, conflict := refs[parent]; conflict {
+				return nil, "", fmt.Errorf("conflicting signed refs %q and %q", parent, ref)
+			}
+		}
+	}
 	if head != "" && refs[head] == "" {
 		return nil, "", fmt.Errorf("signed HEAD must name a declared branch")
 	}

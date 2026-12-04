@@ -108,7 +108,29 @@ func (s *Service) Query(ctx context.Context, f nostr.Filter, maxLimit int) iter.
 }
 
 func (s *Service) Count(ctx context.Context, f nostr.Filter) (uint32, error) {
-	var n uint32
-	err := s.walk(ctx, f, 0, func(nostr.Event) bool { n++; return true })
-	return n, err
+	count := func(limit int) (uint32, error) {
+		var n uint32
+		err := s.walk(ctx, f, limit, func(nostr.Event) bool { n++; return true })
+		return n, err
+	}
+	if f.IDs != nil || f.LimitZero || f.Search != "" {
+		return count(0)
+	}
+	// Use the relay's filter indexes for bounded candidate sets, without
+	// treating either the raw count or a client's REQ limit as authoritative.
+	// Larger scans use the streaming visibility index to bound memory.
+	f.Limit = 0
+	candidates, err := s.backend.CountEvents(f)
+	if err != nil {
+		return 0, err
+	}
+	const maxIndexedCandidates = 10_000
+	if candidates < maxIndexedCandidates {
+		n, err := count(int(candidates) + 1)
+		if err != nil || n <= candidates {
+			return n, err
+		}
+		// Concurrent admission can grow the candidate set between the scans.
+	}
+	return count(0)
 }

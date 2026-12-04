@@ -138,6 +138,9 @@ func (p Rules) Evaluate(ctx context.Context, in Input) (d Decision, err error) {
 				return d, err
 			}
 		}
+		if in.Origin == historical {
+			return d, nil
+		}
 		if m.Migrating {
 			return d, errors.New("repository placement is changing")
 		}
@@ -173,22 +176,14 @@ func (p Rules) Evaluate(ctx context.Context, in Input) (d Decision, err error) {
 						return d, err
 					}
 				}
-				if m, e := p.mapping(ctx, c); e == nil {
+				if _, e := p.mapping(ctx, c); e == nil {
 					_, visible, e := p.Ledger.RepositoryVisibility(ctx, c.String())
 					if e != nil {
 						return d, e
 					}
-					if visible {
-						if !direct {
-							d.Coordinate = c
-							direct = true
-							if (ev.Kind == relay.KindPROpen || ev.Kind == relay.KindPRUpdate) && !m.Migrating {
-								d.RepoPath = p.path(m)
-							}
-						}
-						if (ev.Kind == relay.KindPROpen || ev.Kind == relay.KindPRUpdate) && m.Migrating {
-							return d, errors.New("repository placement is changing")
-						}
+					if visible && !direct {
+						d.Coordinate = c
+						direct = true
 					}
 				} else if !errors.Is(e, sql.ErrNoRows) {
 					return d, e
@@ -240,6 +235,22 @@ func (p Rules) Evaluate(ctx context.Context, in Input) (d Decision, err error) {
 		}
 	}
 	if direct || len(d.Parents) > 0 {
+		if in.Origin != historical && (ev.Kind == relay.KindPROpen || ev.Kind == relay.KindPRUpdate) {
+			if key(d.Coordinate) == "" {
+				return d, rejected("blocked: PR target has no resolved hosted repository")
+			}
+			m, err := p.mapping(ctx, d.Coordinate)
+			if err != nil {
+				return d, err
+			}
+			if m.Migrating {
+				return d, errors.New("repository placement is changing")
+			}
+			d.RepoPath = p.path(m)
+			if d.RepoPath == "" {
+				return d, errors.New("repository placement is incomplete")
+			}
+		}
 		return d, nil
 	}
 	if parity && !collaboration && slices.Contains(p.Config.AdmissionOwnerKeys(), ev.PubKey) {

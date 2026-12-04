@@ -43,7 +43,7 @@ func TestEmbeddedRelayPolicyAcceptsCollaborationKindsReferencingHostedRepo(t *te
 	}
 	npub := nip19.EncodeNpub(pk)
 	s := embeddedPolicyStore(t)
-	if err := s.UpsertMapping(context.Background(), store.Mapping{Npub: npub, Pubkey: pubkey, RepoID: "repo1"}); err != nil {
+	if err := s.UpsertMapping(context.Background(), store.Mapping{Npub: npub, Pubkey: pubkey, RepoID: "repo1", Owner: "org", RepoName: "repo1"}); err != nil {
 		t.Fatal(err)
 	}
 	policy := repoadmission.Rules{Ledger: s}

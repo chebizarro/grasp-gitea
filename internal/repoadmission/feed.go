@@ -36,11 +36,13 @@ func (s *Service) feedWake() <-chan struct{} {
 	return s.changed
 }
 
+var errFeedEmpty = errors.New("accepted feed caught up")
+
 func (s *Service) RunConsumer(ctx context.Context, name string, logger *slog.Logger, handle func(context.Context, FeedItem) error) {
 	for ctx.Err() == nil {
 		wake := s.feedWake() // register interest before checking the durable offset
 		err := s.consume(ctx, name, handle)
-		if errors.Is(err, sql.ErrNoRows) {
+		if errors.Is(err, errFeedEmpty) {
 			select {
 			case <-ctx.Done():
 			case <-wake:
@@ -130,6 +132,9 @@ func (s *Service) WithCurrentState(ctx context.Context, item FeedItem, apply fun
 
 func (s *Service) consume(ctx context.Context, name string, handle func(context.Context, FeedItem) error) error {
 	row, err := s.ledger.NextAdmissionFeed(ctx, name)
+	if errors.Is(err, sql.ErrNoRows) {
+		return errFeedEmpty
+	}
 	if err != nil {
 		return err
 	}

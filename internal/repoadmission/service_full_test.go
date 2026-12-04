@@ -120,7 +120,7 @@ func TestAdmissionCrashRecovery(t *testing.T) {
 				handler := func(_ context.Context, item FeedItem) error { got = append(got, item); return nil }
 				for {
 					err := s.consume(ctx, name, handler)
-					if errors.Is(err, sql.ErrNoRows) {
+					if errors.Is(err, errFeedEmpty) {
 						break
 					}
 					if err != nil {
@@ -132,6 +132,33 @@ func TestAdmissionCrashRecovery(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestAdmissionFeedDistinguishesHandlerFailureFromEmpty(t *testing.T) {
+	ctx := t.Context()
+	db, raw := openAdmission(t, t.TempDir())
+	defer db.Close()
+	defer raw.Close()
+	svc := New(db, raw, acceptedCoordinate, nil)
+	event := signed(t, nostr.KindRepositoryAnnouncement, 100, 1, nostr.Tag{"d", "repo"})
+	submit(t, svc, event, true)
+	if err := svc.consume(ctx, "test", func(context.Context, FeedItem) error { return sql.ErrNoRows }); !errors.Is(err, sql.ErrNoRows) || errors.Is(err, errFeedEmpty) {
+		t.Fatalf("consumer failure mistaken for an empty feed: %v", err)
+	}
+	if err := svc.consume(ctx, "test", func(_ context.Context, item FeedItem) error {
+		if item.EventID != event.ID.Hex() {
+			t.Fatalf("retried wrong event: %+v", item)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.consume(ctx, "test", func(context.Context, FeedItem) error {
+		t.Fatal("acknowledged item was delivered again")
+		return nil
+	}); !errors.Is(err, errFeedEmpty) {
+		t.Fatalf("expected empty feed, got %v", err)
 	}
 }
 
@@ -282,6 +309,47 @@ func TestAdmissionHoldPromotesAtCurrentPlacement(t *testing.T) {
 	submit(t, s, ev, false)
 }
 
+func TestAdmissionParentLinkedPRWaitsForGit(t *testing.T) {
+	ctx := t.Context()
+	db, raw := openAdmission(t, t.TempDir())
+	defer db.Close()
+	defer raw.Close()
+	const oid = "0123456789012345678901234567890123456789"
+	owner := (nostr.SecretKey{31: 1}).Public()
+	coord := coordinate(owner, "repo")
+	if err := db.UpsertMapping(ctx, store.Mapping{Npub: nip19.EncodeNpub(owner), Pubkey: owner.Hex(), RepoID: "repo", Owner: "tenant", RepoName: "repo"}); err != nil {
+		t.Fatal(err)
+	}
+	rules := Rules{Ledger: db, RepositoriesDir: "repos"}
+	svc := New(db, raw, func(ctx context.Context, in Input) (Decision, error) { return rules.Evaluate(ctx, in) }, nil)
+	rules.Query = svc.Query
+	rules.CoordinateOf = svc.Visible
+	var haveGit bool
+	svc.objectType = func(_ context.Context, path, sha string) string {
+		if path != filepath.Join("repos", "tenant", "repo.git") || sha != oid {
+			t.Fatalf("checked wrong Git object: %s %s", path, sha)
+		}
+		if haveGit {
+			return "commit"
+		}
+		return ""
+	}
+	root := signed(t, nostr.KindGitPullRequest, 100, 2, nostr.Tag{"a", coord.String()})
+	submit(t, svc, root, true)
+	update := signed(t, nostr.KindGitPullRequestUpdate, 101, 2, nostr.Tag{"E", root.ID.Hex()}, nostr.Tag{"c", oid})
+	submit(t, svc, update, false)
+	queryIDs(t, svc, nostr.Filter{IDs: []nostr.ID{update.ID}})
+	a, err := db.Admission(ctx, update.ID.Hex())
+	if err != nil || a.Phase != "held" || a.Coordinate != coord.String() {
+		t.Fatalf("wrong inherited hold: %+v %v", a, err)
+	}
+	haveGit = true
+	if err := svc.Promote(ctx, func(nostr.Event) {}); err != nil {
+		t.Fatal(err)
+	}
+	queryIDs(t, svc, nostr.Filter{IDs: []nostr.ID{update.ID}}, update.ID)
+}
+
 func TestAdmissionVisibilityPhases(t *testing.T) {
 	ctx := context.Background()
 	dir := t.TempDir()
@@ -323,6 +391,48 @@ func TestAdmissionVisibilityPhases(t *testing.T) {
 	queryIDs(t, svc, f, ev.ID)
 	set(`UPDATE repo_event_index SET visible=FALSE`)
 	assertHidden()
+}
+
+func TestAdmissionCountFiltersBeforeApplyingVisibility(t *testing.T) {
+	ctx := t.Context()
+	db, raw := openAdmission(t, t.TempDir())
+	defer db.Close()
+	defer raw.Close()
+	svc := New(db, raw, acceptedCoordinate, nil, WithClock(func() time.Time { return time.Unix(101, 0) }))
+	for i, topic := range []string{"wanted", "wanted", "other"} {
+		submit(t, svc, signed(t, 1, nostr.Timestamp(80+i), 1, nostr.Tag{"t", topic}), true)
+	}
+	rawOnly := signed(t, 1, 99, 1, nostr.Tag{"t", "wanted"})
+	if err := raw.SaveEvent(rawOnly); err != nil {
+		t.Fatal(err)
+	}
+	f := nostr.Filter{Kinds: []nostr.Kind{1}, Tags: nostr.TagMap{"t": []string{"wanted"}}, Limit: 1}
+	if count, err := svc.Count(ctx, f); err != nil || count != 2 {
+		t.Fatalf("count = %d, err = %v; want the two visible matches, independent of REQ limit", count, err)
+	}
+}
+
+func TestAdmissionImportSurfacesOperationalFailure(t *testing.T) {
+	ctx := t.Context()
+	db, raw := openAdmission(t, t.TempDir())
+	defer db.Close()
+	defer raw.Close()
+	svc := New(db, raw, acceptedCoordinate, nil)
+	ev := signed(t, nostr.KindRepositoryAnnouncement, 100, 1, nostr.Tag{"d", "repo"})
+	if err := raw.SaveEvent(ev); err != nil {
+		t.Fatal(err)
+	}
+	failure := errors.New("lookup unavailable")
+	if err := svc.ImportStored(ctx, func(context.Context, Input) (Decision, error) { return Decision{}, failure }); !errors.Is(err, failure) {
+		t.Fatalf("import hid the classification failure: %v", err)
+	}
+	if err := svc.ImportStored(ctx, acceptedCoordinate); err != nil {
+		t.Fatal(err)
+	}
+	queryIDs(t, svc, nostr.Filter{IDs: []nostr.ID{ev.ID}}, ev.ID)
+	if _, err := db.NextAdmissionFeed(ctx, "test"); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("historical import became live work: %v", err)
+	}
 }
 
 func TestAdmissionGoldenAddressReferences(t *testing.T) {

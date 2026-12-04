@@ -286,6 +286,13 @@ func validateParityBoot(cfg *config.Config) error {
 	return nil
 }
 
+func handleAcceptedHiveCI(ctx context.Context, runner *hiveci.Runner, item repoadmission.FeedItem) error {
+	if !item.Visible {
+		return nil
+	}
+	return runner.HandleAcceptedEvent(ctx, &item.Event, item.Coordinate)
+}
+
 func main() {
 	logger := slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelInfo}))
 	telemetryProvider, telemetryErr := telemetry.Init(context.Background())
@@ -766,6 +773,9 @@ func main() {
 			admissionDone.Add(1)
 			go func() { defer admissionDone.Done(); admission.RunConsumer(ctx, name, logger, fn) }()
 		}
+		consume("hive-ci", func(ctx context.Context, item repoadmission.FeedItem) error {
+			return handleAcceptedHiveCI(ctx, hiveRunner, item)
+		})
 		consume("reflector", func(ctx context.Context, item repoadmission.FeedItem) error {
 			if !item.Visible {
 				return nil
@@ -791,8 +801,8 @@ func main() {
 		})
 	}
 
-	// A fixed set of striped locks serialises state-event processing (CI +
-	// proactive sync) without retaining attacker-controlled repository keys.
+	// A fixed set of striped locks serialises legacy state-event processing
+	// without retaining attacker-controlled repository keys.
 	// Hash collisions only add harmless cross-repository serialization.
 	var repoStateLocks [256]sync.Mutex
 	lockRepoState := func(key string) func() {
@@ -831,6 +841,9 @@ func main() {
 				return reflectErr
 			}
 		}
+		if useAdmission {
+			return ingestionErr // Hive-CI only receives finalized events from its feed.
+		}
 		if ev.Kind == relay.KindRepositoryState {
 			// Derive a stable repo key from the event to serialise
 			// CI + proactive-sync per repo.
@@ -846,10 +859,8 @@ func main() {
 				return ingestionErr
 			}
 
-			if !useAdmission {
-				if syncErr := proactiveSyncSvc.HandleStateEvent(ctx, ev); syncErr != nil {
-					logger.Warn("proactive sync failed", "event", ev.ID, "error", syncErr)
-				}
+			if syncErr := proactiveSyncSvc.HandleStateEvent(ctx, ev); syncErr != nil {
+				logger.Warn("proactive sync failed", "event", ev.ID, "error", syncErr)
 			}
 
 			unlock()
