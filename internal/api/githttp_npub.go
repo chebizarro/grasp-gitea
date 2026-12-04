@@ -33,9 +33,16 @@ const (
 // at the service root, canonical npub git paths, and — in full-proxy mode —
 // every remaining Gitea request.
 func (s *Server) rootHandler(w http.ResponseWriter, r *http.Request) {
-	if r.URL.Path == "/" && s.rootRelayHandler != nil && s.isRelayRootRequest(r) {
-		s.rootRelayHandler.ServeHTTP(w, r)
-		return
+	if r.URL.Path == "/" && s.rootRelayHandler != nil {
+		setGitHTTPCORS(w.Header())
+		if r.Method == http.MethodOptions {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		if s.isRelayRootRequest(r) {
+			s.rootRelayHandler.ServeHTTP(w, r)
+			return
+		}
 	}
 
 	npub, repoID, gitSubpath, ok, err := parseNpubGitHTTPPath(r)

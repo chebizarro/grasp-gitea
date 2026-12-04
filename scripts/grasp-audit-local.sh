@@ -2,7 +2,7 @@
 # Run the public GRASP audit against an isolated full bridge and disposable Gitea.
 set -euo pipefail
 
-usage() { echo "Usage: $0 NGIT_GRASP_CHECKOUT [02,03,05,06|off] [PORT_BASE]" >&2; exit 2; }
+usage() { echo "Usage: $0 NGIT_GRASP_CHECKOUT [02,03,05,06,lifecycle|off] [PORT_BASE]" >&2; exit 2; }
 [[ $# -ge 1 && $# -le 3 ]] || usage
 reference=$(cd "$1" && pwd -P)
 profiles=${2:-02,06}
@@ -10,10 +10,10 @@ base=${3:-24120}
 [[ $base =~ ^[0-9]{4,5}$ && $base -ge 1024 && $base -le 65533 ]] || usage
 case "$profiles" in
  off) ;;
- *) [[ $profiles =~ ^(02|03|05|06)(,(02|03|05|06))*$ ]] || usage ;;
+ *) [[ $profiles =~ ^(02|03|05|06|lifecycle)(,(02|03|05|06|lifecycle))*$ ]] || usage ;;
 esac
 has() { [[ ",$profiles," == *",$1,"* ]]; }
-if (has 03 || has 05 || has 06) && ! has 02; then usage; fi
+if (has 03 || has 05 || has 06 || has lifecycle) && ! has 02; then usage; fi
 [[ -f "$reference/grasp-audit/Cargo.toml" ]] || usage
 repo=$(cd "$(dirname "$0")/.." && pwd -P)
 if [[ -d "$HOME/Library/Caches" ]]; then parent="$HOME/Library/Caches"; else parent="$HOME"; fi
@@ -127,6 +127,7 @@ for p in 02 03 05 06; do
  flags+=("GRASP${p}_ENABLED=$enabled")
 done
 if has 02; then flags+=("GRASP_SERVICE_SIGNER_FILE=$run/service-key"); fi
+if has lifecycle; then flags+=(GRASP_LIFECYCLE_ENABLED=true GITEA_FULL_PROXY_ENABLED=true); fi
 # The empty environment prevents loading operator credentials, relay URLs,
 # policy files or features other than those enabled above.
 python3 "$run/child.py" env -i PATH="$PATH" HOME="$run" TMPDIR="$run/tmp" \
@@ -143,7 +144,7 @@ fi
 python3 - "$run/nip11.json" "$profiles" <<'PY'
 import json, sys
 advertised = set(json.load(open(sys.argv[1])).get('supported_grasps', []))
-expected = {'GRASP-01'} | ({'GRASP-'+p for p in sys.argv[2].split(',')} if sys.argv[2] != 'off' else set())
+expected = {'GRASP-01'} | ({'GRASP-'+p for p in sys.argv[2].split(',') if p != 'lifecycle'} if sys.argv[2] != 'off' else set())
 if advertised != expected:
     raise SystemExit('unexpected advertised profiles: %s (expected %s)' % (sorted(advertised), sorted(expected)))
 PY

@@ -63,6 +63,12 @@ func (b stalledReceive) Read([]byte) (int, error) {
 }
 
 func TestGRASP02PendingFirstPush(t *testing.T) {
+	t.Run("visible on successful receive", func(t *testing.T) { testPendingFirstPush(t, false) })
+	t.Run("durable recovery after provision failure", func(t *testing.T) { testPendingFirstPush(t, true) })
+}
+
+func testPendingFirstPush(t *testing.T, failProvision bool) {
+	t.Helper()
 	ctx := t.Context()
 	dir := t.TempDir()
 	db, err := store.Open(filepath.Join(dir, "test.sqlite"))
@@ -112,9 +118,8 @@ func TestGRASP02PendingFirstPush(t *testing.T) {
 		w.Header().Set("Content-Type", "application/json")
 		switch r.URL.Path {
 		case "/api/v1/orgs":
-			if giteaAttempts.Add(1) == 1 {
-				now.Add((10 * time.Second).Milliseconds())
-				http.Error(w, "fixture failure", 503)
+			if giteaAttempts.Add(1) == 1 && failProvision {
+				http.Error(w, "fixture failure", http.StatusServiceUnavailable)
 				return
 			}
 			_, _ = w.Write([]byte(`{}`))
@@ -276,29 +281,32 @@ func TestGRASP02PendingFirstPush(t *testing.T) {
 	if relayReads.Load() != 0 || giteaAttempts.Load() != 0 {
 		t.Fatal("unsafe loopback clone or premature provisioning")
 	}
-	fixtureGit(t, local, "push", clone, "HEAD:refs/heads/main")
-	if got := fixtureGit(t, local, "ls-remote", clone); got != "" {
-		t.Fatalf("pending view leaked staged refs: %s", got)
-	}
-	for pass := range 4 {
-		rows, e := db.HydrationQueue(ctx, 1)
-		if e != nil {
-			t.Fatal(e)
+	wantAttempts := int64(1)
+	if failProvision {
+		wantAttempts++
+		push := exec.CommandContext(ctx, "git", "push", clone, "HEAD:refs/heads/main")
+		push.Dir = local
+		if out, err := push.CombinedOutput(); err == nil || !strings.Contains(string(out), "409") {
+			t.Fatalf("push acknowledged before successful provisioning: %v %s", err, out)
 		}
-		if len(rows) == 0 {
-			break
+		if got := fixtureGit(t, local, "ls-remote", clone); got != "" {
+			t.Fatalf("pending view leaked staged refs: %s", got)
 		}
-		when, attempts := h.process(ctx, rows[0])
-		if pass == 0 {
-			if !when.Equal(clock().Add(hydrationBackoff(rows[0].Attempts))) {
-				t.Fatalf("retry %v not measured from completion %v", when, clock())
+		for range 2 { // install and admit the announcement, then its state
+			rows, err := db.HydrationQueue(ctx, 1)
+			if err != nil || len(rows) != 1 {
+				t.Fatalf("missing durable recovery job: %v %v", rows, err)
 			}
-			now.Store(when.UnixMilli())
+			when, attempts := h.process(ctx, rows[0])
+			if err := db.FinishHydration(ctx, rows[0], when, attempts); err != nil {
+				t.Fatal(err)
+			}
 		}
-		if e = db.FinishHydration(ctx, rows[0], when, attempts); e != nil {
-			t.Fatal(e)
-		}
+	} else {
+		fixtureGit(t, local, "push", clone, "HEAD:refs/heads/main")
 	}
+	// No hydration worker is running. A successful push must have already
+	// admitted both events and installed the advertised branch and HEAD.
 	if _, visible, err := admission.Visible(ctx, ann); err != nil || !visible {
 		t.Fatalf("initial push didn't admit announcement: %v %v", visible, err)
 	}
@@ -308,8 +316,10 @@ func TestGRASP02PendingFirstPush(t *testing.T) {
 	if _, err := os.Stat(admission.HydrationStage(ann.ID)); !os.IsNotExist(err) {
 		t.Fatalf("placeholder not removed: %v", err)
 	}
-	if err := h.sync.ApplyGitFeed(ctx, admission, repoadmission.FeedItem{Event: state, Coordinate: nostrauthz.RepositoryCoordinate{OwnerPubkey: author.Hex(), RepoID: "repo"}, Visible: true}); err != nil {
-		t.Fatal(err)
+	if failProvision {
+		if err := h.sync.ApplyGitFeed(ctx, admission, repoadmission.FeedItem{Event: state, Coordinate: nostrauthz.RepositoryCoordinate{OwnerPubkey: author.Hex(), RepoID: "repo"}, Visible: true}); err != nil {
+			t.Fatal(err)
+		}
 	}
 	if got := fixtureGit(t, dir, "--git-dir", path, "rev-parse", "refs/heads/main"); got != oid {
 		t.Fatalf("pushed tip = %s", got)
@@ -319,8 +329,8 @@ func TestGRASP02PendingFirstPush(t *testing.T) {
 	if got := fixtureGit(t, final, "rev-parse", "HEAD"); got != oid {
 		t.Fatalf("verified clone tip: %s", got)
 	}
-	if relayReads.Load() != 0 || giteaAttempts.Load() != 2 {
-		t.Fatalf("due provisioning made relay calls or skipped recovery: relay=%d provision=%d", relayReads.Load(), giteaAttempts.Load())
+	if relayReads.Load() != 0 || giteaAttempts.Load() != wantAttempts {
+		t.Fatalf("pending push did not use local provisioning: relay=%d provision=%d", relayReads.Load(), giteaAttempts.Load())
 	}
 }
 

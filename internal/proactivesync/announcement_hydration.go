@@ -300,36 +300,84 @@ func (h *Hydrator) hydrateAnnouncement(ctx context.Context, job store.HydrationW
 	if err := authorize(ctx, ""); err != nil {
 		return retry(), false, err
 	}
-	if eligibility.Disposition == "archive" && h.archive != nil {
-		if err := h.archive.ChargeArchive(ctx, job.Coordinate, eligibility.RepoPath, filepath.Join(stage, "objects"), true); err != nil {
-			return retry(), false, err
-		}
-	}
-	if err := h.provision(ctx, &ev, a.Source); err != nil {
+	if err := h.finishAnnouncementStage(ctx, eligibility.Event.ID); err != nil {
 		return retry(), false, err
+	}
+	return now, true, nil
+}
+
+// finishAnnouncementStage is shared by local receive-pack completion and Git
+// hydration. Provisioning stays outside the placement fence; only verified
+// local installation and admission take it.
+func (h *Hydrator) finishAnnouncementStage(ctx context.Context, id nostr.ID) error {
+	stage := h.admission.HydrationStage(id)
+	stageLock := &h.stageLocks[id[0]]
+	cleanup := func() error {
+		stageLock.Lock()
+		defer stageLock.Unlock()
+		return removeAnnouncementStage(stage)
+	}
+	a, err := h.ledger.Admission(ctx, id.Hex())
+	if err != nil {
+		return err
+	}
+	if a.Phase == "active" {
+		return cleanup()
+	}
+	if a.Phase != "held" {
+		return repoadmission.ErrRejected
 	}
 	demand, err := h.admission.CurrentGitDemand(ctx, a)
 	if err != nil {
-		return retry(), false, err
+		return err
+	}
+	if !repoadmission.HasArchiveProof(ctx, stage, demand.ArchiveSources) {
+		return errGitMissing
+	}
+	if demand.Disposition == "archive" && h.archive != nil {
+		if err := h.archive.ChargeArchive(ctx, a.Coordinate, demand.RepoPath, filepath.Join(stage, "objects"), true); err != nil {
+			return err
+		}
+	}
+	if h.provision == nil {
+		return errors.New("announcement provisioner unavailable")
+	}
+	if err := h.provision(ctx, &demand.Event, a.Source); err != nil {
+		return err
+	}
+	demand, err = h.admission.CurrentGitDemand(ctx, a)
+	if err != nil {
+		return err
 	}
 	if err := h.admission.WithGitDestination(ctx, demand, func(path string) error {
 		stageLock.Lock()
 		defer stageLock.Unlock()
+		if h.stageContent(ctx, stage) == "" || !repoadmission.HasArchiveProof(ctx, stage, demand.ArchiveSources) {
+			return errGitMissing
+		}
 		if demand.Disposition == "archive" && h.archive != nil {
-			if err := h.archive.ChargeArchive(ctx, job.Coordinate, path, filepath.Join(stage, "objects"), true); err != nil {
+			if err := h.archive.ChargeArchive(ctx, a.Coordinate, path, filepath.Join(stage, "objects"), true); err != nil {
 				return err
 			}
 		}
 		return installJobObjects(ctx, filepath.Join(stage, "objects"), filepath.Join(path, "objects"))
 	}); err != nil {
-		return retry(), false, err
+		// A concurrent completion may already have moved the repository
+		// into active admission and removed the staging directory.
+		if active, lookupErr := h.ledger.Admission(ctx, a.ID); lookupErr == nil && active.Phase == "active" {
+			return cleanup()
+		}
+		return err
 	}
 	if err := h.admission.PromoteGitDemand(ctx, a.ID); err != nil {
-		return retry(), false, err
+		return err
 	}
 	active, err := h.ledger.Admission(ctx, a.ID)
-	if err != nil || active.Phase != "active" {
-		return retry(), false, err
+	if err != nil {
+		return err
 	}
-	return now, true, removeStage()
+	if active.Phase != "active" {
+		return errGitMissing
+	}
+	return cleanup()
 }

@@ -247,6 +247,15 @@ func (h *Hydrator) ServePendingGit(w http.ResponseWriter, r *http.Request, npub,
 		return res, false, nil
 	}()
 	if arrived {
+		// Complete local admission before acknowledging the push. The durable
+		// queue still covers recovery, missing objects, and other held events.
+		err = h.finishAnnouncementStage(ctx, ann.ID)
+		if err == nil {
+			err = h.admission.PromoteGitDemand(ctx, state.ID.Hex())
+		}
+		if err == nil {
+			err = h.sync.ApplyGitFeed(ctx, h.admission, repoadmission.FeedItem{Event: state, EventID: state.ID.Hex(), Coordinate: coordinate, Visible: true})
+		}
 		generation, _, lookupErr := h.ledger.RepositoryVisibility(ctx, coordinate.String())
 		if lookupErr == nil {
 			lookupErr = h.ledger.QueueHydration(ctx, coordinate.String(), generation, h.now())
@@ -257,6 +266,7 @@ func (h *Hydrator) ServePendingGit(w http.ResponseWriter, r *http.Request, npub,
 		h.Wake()
 	}
 	if err != nil {
+		h.sync.logger.Warn("pending Git receive not completed", "coordinate", coordinate.String(), "error", err)
 		http.Error(w, "pending Git receive unavailable", http.StatusConflict)
 		return true
 	}

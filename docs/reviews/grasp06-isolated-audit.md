@@ -13,6 +13,25 @@ scripts/grasp-audit-local.sh /path/to/ngit-grasp off 24130 >audit-off.json
 
 Arguments are the untouched `ngit-grasp` checkout, the comma-separated public profile numbers (or `off`), and the first of three free local ports: Gitea, public bridge, embedded relay. The script builds the full bridge, the Linux hook and the pinned audit, reports nonpassing test IDs on stderr, emits JSON on stdout, and preserves the audit exit code. Signal and exit handlers stop the processes and remove the disposable Docker resources and private temporary tree, including audit-created workspaces. Save stdout outside that tree to retain evidence. The historical absolute paths below are receipts, not retained fixtures.
 
+## W14: lifecycle-enabled audit
+
+Bridge baseline: remote `main` at `641c559fb72ae0e4f3d371976af96db695c54c9c`. The only baseline harness change was to accept `lifecycle` alongside `02,06`, selecting `GRASP_LIFECYCLE_ENABLED=true` and `GITEA_FULL_PROXY_ENABLED=true`. It is not an advertised profile. Reference audit: unchanged `9807a7a`.
+
+```sh
+ref=/Users/bizarro/Documents/Dev/ngit-grasp
+scripts/grasp-audit-local.sh "$ref" 02,06,lifecycle 24310 >w14-baseline-enabled.json
+scripts/grasp-audit-local.sh "$ref" off 24320 >w14-baseline-off.json
+scripts/grasp-audit-local.sh "$ref" 02,06,lifecycle 24330 >w14-first.json 2>w14-first.log
+```
+
+| Stage / run | Exit | GRASP-01 pass/fail/skip | GRASP-06 pass/fail/skip | Total pass/fail/skip |
+|---|---:|---:|---:|---:|
+| Target baseline `isolated-2c6b6c4b` | 1 | 19/43/0 | 8/3/1 | 27/46/1 |
+| Off baseline `isolated-58effbcb` | 1 | 10/52/0 | 1/0/11 | 11/52/11 |
+| Local first-push completion + public root CORS | 1 | 44/18/0 | 10/1/1 | 54/19/1 |
+
+First-push completion uses the normal placement and admission fences, not a shortened hydration deadline. The Go test checks visibility and installed refs immediately after push with no worker, plus durable recovery after a provisioning failure. In the live run all four CORS checks, `send_receive_event`, `create_subscription`, owner-state push, and both forward GRASP-06 mirror assertions passed. The remaining GRASP-06 skip (`prs_namespace_404_when_grasp06_not_advertised`) is not applicable to this configuration. The only parity-off behavior change at this checkpoint is public root CORS; neither private routing nor NIP-11 capability content changed.
+
 ## Security review follow-up
 
 - Unsigned Git candidates now use the additive `grasp06_candidates` table, unique on `(submitter, identifier, event_id, commit)`. `grasp06_submissions` keeps its existing event-ID key for the immutable signed binding. Legacy staged rows are migrated without renaming Git directories. The new `grasp06_admissions` table persists verified contributor provenance, including legacy event-first holds, independently of Git ref lifetime.
