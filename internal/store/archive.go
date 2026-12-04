@@ -66,7 +66,8 @@ func (s *SQLiteStore) ResumeArchiveHydration(ctx context.Context, wasBlocked fun
 // to run CI or accept repository secrets, irrespective of the Git write option.
 func (s *SQLiteStore) RepositoryAutomationEligible(ctx context.Context, coord string) (bool, error) {
 	if !s.ArchiveAccessEnabled() {
-		return true, nil
+		parked, err := s.IsCoordinateParked(ctx, coord)
+		return err == nil && !parked, err
 	}
 	if s.RepositoryBlacklisted(coord) {
 		return false, nil

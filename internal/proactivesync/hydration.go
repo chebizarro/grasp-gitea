@@ -343,7 +343,9 @@ func (h *Hydrator) process(ctx context.Context, job store.HydrationWork) (time.T
 				continue
 			}
 		}
-		tasks = append(tasks, task{input: d, wants: missing, sources: tagValues(d.Event.Tags, "clone")})
+		sources := tagValues(d.Event.Tags, "clone")
+		sources = append(sources, d.LifecycleSources...)
+		tasks = append(tasks, task{input: d, wants: missing, sources: sources})
 	}
 	for _, a := range announcements {
 		var ev nostr.Event

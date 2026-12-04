@@ -92,6 +92,9 @@ func (s *Service) checkHeldAnnouncement(ctx context.Context, h store.HeldAnnounc
 	if denied {
 		return ev, rejected("held announcement tombstoned")
 	}
+	if err := s.lifecycleGate(ctx, ev, false); err != nil {
+		return ev, err
+	}
 	d, err := s.policy(ctx, Input{Event: ev, Origin: Origin(h.Origin), SourceRelay: h.Source, ReceivedAt: time.UnixMilli(h.Received)})
 	if err != nil {
 		return ev, err
@@ -297,6 +300,7 @@ func HydrationDue(origin Origin, receivedAt time.Time) time.Time {
 }
 
 type GitDemand struct {
+	LifecycleSources    []string
 	ArchiveSources      []string
 	Disposition         string
 	Event               nostr.Event
@@ -314,6 +318,13 @@ type GitDemand struct {
 // entries, rechecking the signature, policy and current coordinate. This is
 // not a publication decision or permission to install at the returned path.
 func (s *Service) CurrentGitDemand(ctx context.Context, a store.AdmissionRecord) (GitDemand, error) {
+	if a.Origin == lifecycleRelistOrigin {
+		return GitDemand{}, rejected("parked announcement requires an authorized state before Git revival")
+	}
+	if a.Origin == lifecycleRevivalOrigin {
+		demand, _, err := s.lifecycleGitDemand(ctx, a)
+		return demand, err
+	}
 	var ev nostr.Event
 	if err := json.Unmarshal(a.Raw, &ev); err != nil {
 		return GitDemand{}, err
@@ -388,6 +399,12 @@ func (s *Service) PromoteGitDemand(ctx context.Context, id string) error {
 	}
 	if err != nil || a.Phase != "held" {
 		return err
+	}
+	if a.Origin == lifecycleRelistOrigin {
+		return nil
+	}
+	if a.Origin == lifecycleRevivalOrigin {
+		return s.promoteLifecycleState(ctx, a)
 	}
 	d, err := s.CurrentGitDemand(ctx, a)
 	if err != nil {

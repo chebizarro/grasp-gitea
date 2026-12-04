@@ -45,14 +45,21 @@ func New(relay string, disrespect bool, now func() time.Time) (*Service, error) 
 	return &Service{relay: relay, disrespect: disrespect, now: now}, nil
 }
 
+// Enforcing reports whether local requests have effects in this mode.
+func (s *Service) Enforcing() bool { return !s.disrespect }
+
 // Deadlines are half-open, in UTC Unix milliseconds. A used request in
 // disrespector mode carries its normal deadlines as well, for mode changes.
 func (s *Service) Deadlines(used bool) (servedUntil, gateUntil int64) {
+	return DeadlinesFrom(s.now(), used)
+}
+
+// DeadlinesFrom allows a recovery replay to use the original recorded time.
+func DeadlinesFrom(now time.Time, used bool) (servedUntil, gateUntil int64) {
 	served, unserved := unusedServed, unusedUnserved
 	if used {
 		served, unserved = usedServed, usedUnserved
 	}
-	now := s.now()
 	return now.Add(served).UnixMilli(), now.Add(served + unserved).UnixMilli()
 }
 

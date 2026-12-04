@@ -132,11 +132,25 @@ func TestParkedManagedRepositoryCannotReachProxyByPhysicalAlias(t *testing.T) {
 		t.Fatal(err)
 	}
 	srv := newGitProxyTestServer(t, config.Config{GiteaURL: backend.URL, FullProxyEnabled: true}, st, publicRepo(101))
-	for _, p := range []string{"/npub1owner/identifier.git/info/refs?service=git-upload-pack", "/tenant/moved.git/info/refs?service=git-upload-pack", "/tenant/moved.git/info/lfs/objects/batch", "/tenant/moved.wiki.git/info/refs?service=git-upload-pack", "/tenant/moved/archive/main.zip", "/api/v1/repos/tenant/moved/contents", "/api/v1/repositories/101"} {
+	for _, route := range []struct{ method, path string }{
+		{http.MethodGet, "/npub1owner/identifier.git/info/refs?service=git-upload-pack"},
+		{http.MethodPost, "/npub1owner/identifier.git/git-upload-pack"},
+		{http.MethodPost, "/npub1owner/identifier.git/info/lfs/objects/batch"},
+		{http.MethodGet, "/tenant/moved.git/info/refs?service=git-upload-pack"},
+		{http.MethodPost, "/tenant/moved.git/git-upload-pack"},
+		{http.MethodPost, "/tenant/moved.git/info/lfs/objects/batch"},
+		{http.MethodGet, "/TENANT/MOVED.git/info/lfs/objects/object-id"},
+		{http.MethodGet, "/tenant/moved.wiki.git/info/refs?service=git-upload-pack"},
+		{http.MethodGet, "/tenant/moved/wiki/Home"},
+		{http.MethodGet, "/tenant/moved"},
+		{http.MethodGet, "/tenant/moved/archive/main.zip"},
+		{http.MethodGet, "/api/v1/repos/tenant/moved/contents"},
+		{http.MethodGet, "/api/v1/repositories/101"},
+	} {
 		rec := httptest.NewRecorder()
-		srv.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, p, nil))
+		srv.Handler().ServeHTTP(rec, httptest.NewRequest(route.method, route.path, nil))
 		if rec.Code != http.StatusNotFound {
-			t.Errorf("%s: got %d, want 404", p, rec.Code)
+			t.Errorf("%s %s: got %d, want 404", route.method, route.path, rec.Code)
 		}
 	}
 	if hits.Load() != 0 {

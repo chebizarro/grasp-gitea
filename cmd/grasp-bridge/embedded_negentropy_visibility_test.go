@@ -19,11 +19,20 @@ import (
 	"github.com/coder/websocket"
 	"github.com/coder/websocket/wsjson"
 	"github.com/sharegap/grasp-gitea/internal/repoadmission"
+	"github.com/sharegap/grasp-gitea/internal/repolifecycle"
 )
 
 // NEG-OPEN snapshots visible IDs; REQ must still consult the admission
 // ledger and expiry for an ID learned from an older snapshot.
 func TestKhatruNegentropyVisibilitySnapshot(t *testing.T) {
+	testKhatruNegentropyVisibilitySnapshot(t, false)
+}
+
+func TestLifecycleNegentropyVisibilitySnapshot(t *testing.T) {
+	testKhatruNegentropyVisibilitySnapshot(t, true)
+}
+
+func testKhatruNegentropyVisibilitySnapshot(t *testing.T, lifecycle bool) {
 	var now atomic.Int64
 	now.Store(100)
 	event := nostr.Event{Kind: 39842, CreatedAt: 99, Tags: nostr.Tags{{"d", "probe"}, {"expiration", "101"}}}
@@ -38,9 +47,18 @@ func TestKhatruNegentropyVisibilitySnapshot(t *testing.T) {
 	}
 	t.Cleanup(raw.Close)
 	ledger := embeddedPolicyStore(t)
+	clock := func() time.Time { return time.Unix(now.Load(), 0) }
+	options := []repoadmission.Option{repoadmission.WithClock(clock)}
+	if lifecycle {
+		life, err := repolifecycle.New("wss://relay.example", false, clock)
+		if err != nil {
+			t.Fatal(err)
+		}
+		options = append(options, repoadmission.WithLifecycle(life, 90*24*time.Hour))
+	}
 	admission := repoadmission.New(ledger, raw, func(context.Context, repoadmission.Input) (repoadmission.Decision, error) {
 		return repoadmission.Decision{}, nil
-	}, nil, repoadmission.WithClock(func() time.Time { return time.Unix(now.Load(), 0) }))
+	}, nil, options...)
 	wireEmbeddedAdmission(context.Background(), r, admission, "")
 	server := httptest.NewServer(r)
 	defer server.Close()
@@ -74,7 +92,17 @@ func TestKhatruNegentropyVisibilitySnapshot(t *testing.T) {
 		t.Fatalf("visible ID missing at NEG-OPEN: %s", got)
 	}
 
-	now.Store(101)
+	if lifecycle {
+		request := nostr.Event{Kind: 5, CreatedAt: 100, Tags: nostr.Tags{{"e", id}}}
+		if err := request.Sign([32]byte{31: 1}); err != nil {
+			t.Fatal(err)
+		}
+		if got := exchange("EVENT", request); !strings.HasPrefix(got, `["OK","`+request.ID.Hex()+`",true,`) {
+			t.Fatalf("delete request failed: %s", got)
+		}
+	} else {
+		now.Store(101)
+	}
 	if got := exchange("COUNT", "count", filter); got != `["COUNT","count",{"count":0}]` {
 		t.Fatalf("COUNT did not exclude the expired event: %s", got)
 	}

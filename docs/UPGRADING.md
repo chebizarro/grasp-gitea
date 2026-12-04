@@ -11,6 +11,11 @@ and now advertises neither NIP-09 nor NIP-62. Older releases incorrectly
 advertised NIP-09 even though they rejected kind 5. A relay advertises these
 NIPs only while it enforces lifecycle requests, not in disrespector mode.
 
+Lifecycle requires guarded full-proxy ingress (`GITEA_FULL_PROXY_ENABLED=true`).
+Do not expose direct Gitea HTTP or API ingress to repository clients. Direct
+SSH access must be closed or routed through a path that honours parked state.
+The bridge cannot verify SSH exposure; this is an operator obligation.
+
 The deletion-request retention windows use the reference defaults as fixed
 values: 30 days served plus 180 days unserved for unused requests, and 270 days
 served plus 90 days unserved after last use for used requests. Unlike

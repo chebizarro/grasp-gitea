@@ -120,13 +120,13 @@ func (p Rules) path(m store.Mapping) string {
 func (p Rules) Evaluate(ctx context.Context, in Input) (d Decision, err error) {
 	ev := in.Event
 	parity := p.parity() && in.Origin != historical
-	if parity && p.Config.GRASP08Enabled && ev.Kind == nostr.KindRepositoryAnnouncement {
+	if parity && p.Config.GRASP08Enabled && (ev.Kind == nostr.KindRepositoryAnnouncement || lifecycleKind(ev.Kind)) {
 		member := p.PrivateMember
 		if member == nil {
 			member = func(pk nostr.PubKey) bool { return slices.Contains(p.Config.GRASPPrivateMembers, pk.Hex()) }
 		}
 		if !member(ev.PubKey) {
-			return d, rejected("restricted: announcement author is not a member")
+			return d, rejected("restricted: event author is not a member")
 		}
 	}
 	mailbox := parity && p.Config.GRASP02Enabled && p.Config.GRASP03Enabled
@@ -135,6 +135,9 @@ func (p Rules) Evaluate(ctx context.Context, in Input) (d Decision, err error) {
 		if service != (nostr.PubKey{}) && ev.PubKey == service {
 			return d, nil
 		}
+	}
+	if parity && p.Config.GRASPLifecycleEnabled && lifecycleKind(ev.Kind) {
+		return d, nil
 	}
 	switch ev.Kind {
 	case nostr.KindRepositoryAnnouncement:

@@ -30,6 +30,7 @@ import (
 	"github.com/sharegap/grasp-gitea/internal/provisioner"
 	"github.com/sharegap/grasp-gitea/internal/publisher"
 	"github.com/sharegap/grasp-gitea/internal/repoadmission"
+	"github.com/sharegap/grasp-gitea/internal/repolifecycle"
 	"github.com/sharegap/grasp-gitea/internal/store"
 )
 
@@ -229,7 +230,7 @@ func startEmbeddedRelay(ctx context.Context, cfg config.Config, policies *policy
 	}
 	var admission *repoadmission.Service
 	query := func(ctx context.Context, f nostr.Filter, limit int) iter.Seq[nostr.Event] {
-		return admission.Query(ctx, f, limit)
+		return admission.PolicyQuery(ctx, f, limit)
 	}
 	announcements := func(read func(context.Context, nostr.Filter, int) iter.Seq[nostr.Event]) announcementLookup {
 		return func(ctx context.Context, repoID string) ([]nostr.Event, error) {
@@ -291,16 +292,28 @@ func startEmbeddedRelay(ctx context.Context, cfg config.Config, policies *policy
 		}
 		rules.Contributor = profiles[0].contributorPolicy()
 	}
+	var lifecycleOptions []repoadmission.Option
+	if cfg.GRASPLifecycleEnabled {
+		life, err := repolifecycle.New(cfg.GraspRelayURL, cfg.GRASPDeletionDisrespector, time.Now)
+		if err != nil {
+			db.Close()
+			repoStore.Close()
+			return "", nil, nil, nil, fmt.Errorf("initialize repository lifecycle: %w", err)
+		}
+		lifecycleOptions = append(lifecycleOptions, repoadmission.WithLifecycle(life, cfg.GRASPHoldingRetention), repoadmission.WithLifecycleArchive(provision.ArchiveLifecyclePlacement), repoadmission.WithLifecycleRollback(provision.RollbackLifecycleState), repoadmission.WithLifecycleArchiveExpiry(func(path string) error {
+			return repolifecycle.RemoveArchive(filepath.Dir(cfg.DBPath), path)
+		}))
+	}
 	admission = repoadmission.New(repoStore, db, rules.Evaluate, func(c nostrauthz.RepositoryCoordinate, fn func() error) error {
 		owner, err := nostr.PubKeyFromHex(c.OwnerPubkey)
 		if err != nil {
 			return err
 		}
 		return provision.WithRepositoryPlacement(owner, c.RepoID, fn)
-	}, repoadmission.WithHydration(cfg.GRASP02Enabled), repoadmission.WithHydrationStaging(filepath.Join(filepath.Dir(cfg.DBPath), "git-hydration")),
+	}, append(lifecycleOptions, repoadmission.WithHydration(cfg.GRASP02Enabled), repoadmission.WithHydrationStaging(filepath.Join(filepath.Dir(cfg.DBPath), "git-hydration")),
 		repoadmission.WithMailboxRepositoryPolicy(rules.MailboxRepositoryEligible),
 		repoadmission.WithAnnouncementVisibilityFence(visibilityFence),
-		repoadmission.WithArchiveTransition(provision.ApplyArchiveTransition), repoadmission.WithArchiveReserve(provision.ChargeArchive))
+		repoadmission.WithArchiveTransition(provision.ApplyArchiveTransition), repoadmission.WithArchiveReserve(provision.ChargeArchive))...)
 	legacy := rules
 	legacy.Query = func(_ context.Context, f nostr.Filter, limit int) iter.Seq[nostr.Event] {
 		return db.QueryEvents(f, limit)
@@ -311,6 +324,11 @@ func startEmbeddedRelay(ctx context.Context, cfg config.Config, policies *policy
 		db.Close()
 		repoStore.Close()
 		return "", nil, nil, nil, fmt.Errorf("recover admission: %w", err)
+	}
+	if err := admission.ExpireLifecycleRequests(ctx); err != nil {
+		db.Close()
+		repoStore.Close()
+		return "", nil, nil, nil, fmt.Errorf("reconcile repository lifecycle retention: %w", err)
 	}
 	if private == nil {
 		if err := admission.ImportStored(ctx, legacy.Evaluate); err != nil {
@@ -333,6 +351,10 @@ func startEmbeddedRelay(ctx context.Context, cfg config.Config, policies *policy
 	}
 	drain := wireEmbeddedAdmission(ctx, r, admission, localURL, cfg.GRASPCIEnabled)
 	admission.SetBroadcast(func(ev nostr.Event) { r.BroadcastEvent(ev) })
+	if admission.LifecycleEnforcing() {
+		r.Info.AddSupportedNIP("9")
+		r.Info.AddSupportedNIP("62")
+	}
 	if cfg.GRASP02Enabled {
 		// Boot validation records the dedicated service signer first.
 		if keys := cfg.AdmissionOwnerKeys(); len(keys) > 0 {
@@ -348,9 +370,14 @@ func startEmbeddedRelay(ctx context.Context, cfg config.Config, policies *policy
 		ticker := time.NewTicker(30 * time.Second)
 		defer ticker.Stop()
 		for {
-			if cfg.GRASP05Enabled {
+			if cfg.GRASP05Enabled || cfg.GRASPLifecycleEnabled {
 				if err := admission.Recover(workerCtx); err != nil && workerCtx.Err() == nil {
 					logger.Warn("retry archive admission intents", "error", err)
+				}
+			}
+			if cfg.GRASPLifecycleEnabled {
+				if err := admission.ExpireLifecycleRequests(workerCtx); err != nil && workerCtx.Err() == nil {
+					logger.Warn("expire lifecycle requests", "error", err)
 				}
 			}
 			if err := admission.Promote(workerCtx, func(ev nostr.Event) { r.BroadcastEvent(ev) }); err != nil && workerCtx.Err() == nil {

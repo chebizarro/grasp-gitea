@@ -8,6 +8,19 @@ import (
 	"github.com/sharegap/grasp-gitea/internal/config"
 )
 
+func TestLifecycleRequiresGuardedNativeIngress(t *testing.T) {
+	cfg := config.Config{EmbeddedRelay: true, ProfileSyncInterval: time.Minute, ProfileSyncWorkers: 1, ParityConfig: config.ParityConfig{GRASP02Enabled: true, GRASPLifecycleEnabled: true}}
+	s := New(cfg)
+	doc := s.Document()
+	if err := s.validate(doc); err == nil || !strings.Contains(err.Error(), "bypass parked repository visibility") {
+		t.Fatalf("lifecycle did not refuse unguarded ingress: %v", err)
+	}
+	doc.FullProxy.Enabled = true
+	if err := s.validate(doc); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestReadOnlyArchiveRequiresGuardedNativeIngress(t *testing.T) {
 	cfg := config.Config{EmbeddedRelay: true, ProfileSyncInterval: time.Minute, ProfileSyncWorkers: 1, ParityConfig: config.ParityConfig{GRASP05Enabled: true, GRASPArchiveReadOnly: true}}
 	s := New(cfg)

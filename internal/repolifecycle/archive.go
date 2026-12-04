@@ -18,6 +18,16 @@ import (
 	"fiatjaf.com/nostr/nip19"
 )
 
+// ArchiveRequestPath adds immutable request identity so distinct requests at
+// the same clock tick cannot share a completed archive.
+func ArchiveRequestPath(owner nostr.PubKey, identifier string, parkedAt time.Time, id nostr.ID) (string, error) {
+	path, err := ArchivePath(owner, identifier, parkedAt)
+	if err != nil {
+		return "", err
+	}
+	return strings.TrimSuffix(path, ".tar.gz") + "-" + id.Hex() + ".tar.gz", nil
+}
+
 // ArchivePath derives an immutable relative path from the parked placement's
 // owner and the journal receipt time. Recovery must use the recorded path,
 // not choose a timestamp again.
@@ -136,6 +146,33 @@ func WriteArchive(ctx context.Context, archiveBase, relative, repository string)
 		return err
 	}
 	return syncArchiveDirs(dest, dir)
+}
+
+// RemoveArchive expires only a journaled artifact, never a physical repository.
+func RemoveArchive(archiveBase, relative string) error {
+	p := strings.Split(filepath.ToSlash(relative), "/")
+	if len(p) != 3 || p[0] != ".archive" || !pathComponent(p[1]) || !pathComponent(p[2]) || !strings.HasSuffix(p[2], ".tar.gz") {
+		return errors.New("invalid lifecycle archive path")
+	}
+	root, err := os.OpenRoot(archiveBase)
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+	fi, err := root.Lstat(relative)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if !fi.Mode().IsRegular() {
+		return errors.New("lifecycle archive is not a regular file")
+	}
+	if err := root.Remove(relative); err != nil {
+		return err
+	}
+	return syncArchiveDirs(root, filepath.Join(p[0], p[1]))
 }
 
 func syncArchiveDirs(root *os.Root, dir string) error {

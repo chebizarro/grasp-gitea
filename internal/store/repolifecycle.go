@@ -59,7 +59,11 @@ type LifecycleParking struct {
 
 // LifecycleEffects is a precomputed suppression plan. The writer must own the
 // affected placement/replacement fences while checking and committing it.
+type LifecycleRehome struct{ ID, From, To string }
+
 type LifecycleEffects struct {
+	Rehome       []LifecycleRehome
+	RetainStates []string
 	Hold         []string
 	Park         []LifecycleParking
 	HoldingUntil int64
@@ -98,6 +102,48 @@ func applyLifecycleSuppression(ctx context.Context, tx *sql.Tx, request Admissio
 		return errors.New("holding expiry must be after the lifecycle request receipt")
 	}
 	marker := "lifecycle:" + request.ID
+	for _, move := range effects.Rehome {
+		if move.From == "" || move.To == "" || move.From == move.To {
+			return errors.New("invalid lifecycle rehome coordinates")
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT INTO repo_feed(transition_id,coordinate,event_id,visible,recorded_at) VALUES(?,?,?,FALSE,?)`, marker+":detach:"+move.ID, move.From, move.ID, request.Received); err != nil {
+			return err
+		}
+		f, err := tx.ExecContext(ctx, `INSERT INTO repo_feed(transition_id,coordinate,event_id,visible,recorded_at) VALUES(?,?,?,TRUE,?)`, marker+":rehome:"+move.ID, move.To, move.ID, request.Received)
+		if err != nil {
+			return err
+		}
+		seq, err := f.LastInsertId()
+		if err != nil {
+			return err
+		}
+		r, err := tx.ExecContext(ctx, `UPDATE repo_event_index SET coordinate=?,accepted_seq=? WHERE event_id=? AND coordinate=? AND visible=TRUE`, move.To, seq, move.ID, move.From)
+		if err != nil {
+			return err
+		}
+		if n, err := r.RowsAffected(); err != nil {
+			return err
+		} else if n != 1 {
+			return errors.New("lifecycle rehome source is no longer active")
+		}
+		if _, err := tx.ExecContext(ctx, `UPDATE repo_admission SET coordinate=?,accepted_seq=?,generation=COALESCE((SELECT generation FROM repo_lifecycle WHERE coordinate=?),0) WHERE event_id=? AND coordinate=? AND phase='active'`, move.To, seq, move.To, move.ID, move.From); err != nil {
+			return err
+		}
+	}
+	for _, id := range effects.RetainStates {
+		if err := captureLifecyclePredecessor(ctx, tx, id, 1<<63-1); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `UPDATE repo_event_index SET visible=FALSE WHERE event_id=?`, id); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `UPDATE repo_admission SET phase='suppressed' WHERE event_id=? AND phase='active' AND kind=30618`, id); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT INTO repo_feed(transition_id,coordinate,event_id,visible,recorded_at) SELECT ?,coordinate,event_id,FALSE,? FROM repo_admission WHERE event_id=?`, marker+":archive-state:"+id, request.Received, id); err != nil {
+			return err
+		}
+	}
 	for _, id := range effects.Hold {
 		if _, err := tx.ExecContext(ctx, `INSERT INTO repo_feed (transition_id,coordinate,event_id,visible,recorded_at)
  SELECT ?,coordinate,event_id,FALSE,? FROM repo_event_index WHERE event_id=? AND visible=TRUE ON CONFLICT(transition_id) DO NOTHING`, marker+":hold:"+id, request.Received, id); err != nil {
@@ -164,6 +210,17 @@ const lifecycleGateSQL = `SELECT gate.request_id
   OR (gate.type='author' AND gate.target=?))
  ORDER BY life.cutoff DESC,a.received_at,gate.request_id LIMIT 1`
 
+// LifecycleGate reports a matching live gate without extending its lifetime.
+// UseLifecycleGate repeats the lookup in the immediate transaction to credit it.
+func (s *SQLiteStore) LifecycleGate(ctx context.Context, c LifecycleCandidate, now int64) (bool, error) {
+	var requestID string
+	err := s.db.QueryRowContext(ctx, lifecycleGateSQL, c.Author, now, c.ID, c.ID, c.Kind, c.Address, c.Created, c.Author).Scan(&requestID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	return err == nil, err
+}
+
 // UseLifecycleGate deterministically credits only one sufficient request and
 // saves the renewed deadlines before the caller reports a protocol refusal.
 // Callers must not invoke it in disrespector mode, and must restore the served
@@ -182,17 +239,37 @@ func (s *SQLiteStore) UseLifecycleGate(ctx context.Context, c LifecycleCandidate
 	if err != nil {
 		return "", err
 	}
-	used.Used = true
-	if err := writeLifecycleRequestWindows(ctx, tx, requestID, c.Author, used); err != nil {
-		return "", err
-	}
-	if _, err := tx.ExecContext(ctx, `UPDATE repo_tombstones SET expires_at=MAX(expires_at,?) WHERE author=? AND request_id=? AND type IN ('event','address','author')`, used.RetainUntil, c.Author, requestID); err != nil {
+	if err := renewLifecycleWindow(ctx, tx, requestID, c.Author, used); err != nil {
 		return "", err
 	}
 	if err := tx.Commit(); err != nil {
 		return "", err
 	}
 	return requestID, nil
+}
+
+// MarkLifecycleUsed credits successful journaled target retirement. A replay
+// with the original timestamps cannot shorten a later admission renewal.
+func (s *SQLiteStore) MarkLifecycleUsed(ctx context.Context, requestID, author string, used LifecycleRequestWindows) (err error) {
+	defer func() { err = retryableAdmissionStorage(err) }()
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if err := renewLifecycleWindow(ctx, tx, requestID, author, used); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func renewLifecycleWindow(ctx context.Context, tx *sql.Tx, requestID, author string, used LifecycleRequestWindows) error {
+	used.Used = true
+	if err := writeLifecycleRequestWindows(ctx, tx, requestID, author, used); err != nil {
+		return err
+	}
+	_, err := tx.ExecContext(ctx, `UPDATE repo_tombstones SET expires_at=MAX(expires_at,?) WHERE author=? AND request_id=? AND type IN ('event','address','author')`, used.RetainUntil, author, requestID)
+	return err
 }
 
 // IsCoordinateParked reports explicit parking (including policy parking), not
