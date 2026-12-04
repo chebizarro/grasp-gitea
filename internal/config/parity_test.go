@@ -1,6 +1,7 @@
 package config
 
 import (
+	"encoding/hex"
 	"os"
 	"path/filepath"
 	"strings"
@@ -150,5 +151,24 @@ func TestParityDisabledPreservesMalformedSignerDiagnostic(t *testing.T) {
 	t.Setenv("GRASP_SERVICE_SIGNER_FILE", path)
 	if _, err := Load(); err == nil || err.Error() != "GRASP_SERVICE_SIGNER_FILE must contain a valid nsec" {
 		t.Fatalf("startup diagnostic = %v", err)
+	}
+}
+
+func TestCIStorageKeyRejectsCopiedSigningScalar(t *testing.T) {
+	signer := nostr.SecretKey{31: 1}
+	dir := t.TempDir()
+	signerPath := filepath.Join(dir, "signer")
+	storagePath := filepath.Join(dir, "storage")
+	if err := os.WriteFile(signerPath, []byte(nip19.EncodeNsec(signer)), 0600); err != nil {
+		t.Fatal(err)
+	}
+	cfg := Config{ParityConfig: ParityConfig{GRASPCICoordinatorSignerFile: signerPath, GRASPCISecretStorageKeyFile: storagePath}}
+	for _, raw := range [][]byte{signer[:], []byte(hex.EncodeToString(signer[:]) + "\n")} {
+		if err := os.WriteFile(storagePath, raw, 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err := cfg.validateParityCredentials(); err == nil || !strings.Contains(err.Error(), "must not reuse GRASP_CI_COORDINATOR_SIGNER_FILE") {
+			t.Fatalf("copied key accepted: %v", err)
+		}
 	}
 }

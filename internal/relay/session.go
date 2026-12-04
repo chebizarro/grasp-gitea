@@ -217,16 +217,21 @@ func (s *Session) Err() error                { return context.Cause(s.ctx) }
 func (s *Session) Challenges() <-chan string { return s.challenges }
 
 func (s *Session) write(ctx context.Context, values ...any) error {
+	raw, err := json.Marshal(values)
+	if err != nil {
+		return err
+	}
+	return s.writeFrame(ctx, raw)
+}
+
+func (s *Session) writeFrame(ctx context.Context, raw []byte) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
 	ctx, stop := context.WithTimeout(ctx, operationTimeout)
 	defer stop()
-	raw, err := json.Marshal(values)
+	err := s.conn.Write(ctx, websocket.MessageText, raw)
 	if err != nil {
-		return err
-	}
-	if err = s.conn.Write(ctx, websocket.MessageText, raw); err != nil {
 		s.cancel(err)
 	}
 	return err
@@ -587,15 +592,40 @@ func (s *Session) Publish(ctx context.Context, event nostr.Event) (Frame, error)
 	if err := nostrverify.ValidateEventIDAndSignature(&event); err != nil {
 		return Frame{}, err
 	}
+	return s.publish(ctx, event.ID, func(ctx context.Context) error {
+		return s.write(ctx, "EVENT", event)
+	})
+}
+
+// PublishSignedJSON sends persisted signed event bytes verbatim and waits for
+// the exact event's OK. It does not reserialize the supplied JSON object.
+func (s *Session) PublishSignedJSON(ctx context.Context, raw []byte) (Frame, error) {
+	var event nostr.Event
+	if err := json.Unmarshal(raw, &event); err != nil {
+		return Frame{}, fmt.Errorf("invalid persisted event JSON: %w", err)
+	}
+	if err := nostrverify.ValidateEventIDAndSignature(&event); err != nil {
+		return Frame{}, err
+	}
+	frame := make([]byte, 0, len(raw)+10)
+	frame = append(frame, `["EVENT",`...)
+	frame = append(frame, raw...)
+	frame = append(frame, ']')
+	return s.publish(ctx, event.ID, func(ctx context.Context) error {
+		return s.writeFrame(ctx, frame)
+	})
+}
+
+func (s *Session) publish(ctx context.Context, id nostr.ID, send func(context.Context) error) (Frame, error) {
 	ctx, cancel := context.WithTimeout(ctx, operationTimeout)
 	defer cancel()
-	_, ch, remove, err := s.register("ok", event.ID.Hex(), 2)
+	_, ch, remove, err := s.register("ok", id.Hex(), 2)
 	if err != nil {
 		return Frame{}, err
 	}
 	defer remove()
 	for attempt := 0; attempt < 2; attempt++ {
-		if err = s.write(ctx, "EVENT", event); err != nil {
+		if err = send(ctx); err != nil {
 			return Frame{}, err
 		}
 		f, err := s.next(ctx, ch)
@@ -613,4 +643,14 @@ func (s *Session) Publish(ctx context.Context, event nostr.Event) (Frame, error)
 		}
 	}
 	panic("unreachable publish attempt")
+}
+
+// NextAvailable drains a frame already queued at a handoff boundary without
+// waiting for another relay message. Like Next, it requires a sole reader.
+func (r *Subscription) NextAvailable(ctx context.Context) (Frame, bool, error) {
+	if len(r.frames) == 0 {
+		return Frame{}, false, nil
+	}
+	frame, err := r.Next(ctx)
+	return frame, err == nil, err
 }

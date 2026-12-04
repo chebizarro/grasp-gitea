@@ -70,13 +70,15 @@ type Service struct {
 	now        func() time.Time
 	// LMDB has one designated writer. Wire replacements may span more than
 	// one admitted repository coordinate, so the journal also serializes them.
-	writer     sync.Mutex
-	wireLocks  [256]sync.Mutex
-	blocked    bool
-	feedMu     sync.Mutex
-	changed    chan struct{}
-	checkpoint func(string) error
-	broadcast  func(nostr.Event)
+	writer       sync.Mutex
+	wireLocks    [256]sync.Mutex
+	blocked      bool
+	feedMu       sync.Mutex
+	changed      chan struct{}
+	checkpoint   func(string) error
+	broadcast    func(nostr.Event)
+	liveSecretMu sync.RWMutex
+	liveSecret   func(context.Context, nostr.Event, string) error
 }
 
 type Option func(*Service)
@@ -197,6 +199,51 @@ func (s *Service) evaluatePolicy(ctx context.Context, in Input) (Decision, error
 		d.PlacementGeneration = gen
 	}
 	return d, nil
+}
+
+// SetLiveSecretHandler enables the separate live-only path. It does not
+// alter Submit, IngestSync, visibility, or accepted feed semantics.
+func (s *Service) SetLiveSecretHandler(handle func(context.Context, nostr.Event, string) error) {
+	s.liveSecretMu.Lock()
+	defer s.liveSecretMu.Unlock()
+	s.liveSecret = handle
+}
+
+func (s *Service) LiveSecretEnabled() bool {
+	s.liveSecretMu.RLock()
+	defer s.liveSecretMu.RUnlock()
+	return s.liveSecret != nil
+}
+
+func (s *Service) RouteLiveSecret(ctx context.Context, in Input) error {
+	s.liveSecretMu.RLock()
+	handle := s.liveSecret
+	s.liveSecretMu.RUnlock()
+	if handle == nil || in.Origin != Client || in.Event.Kind != 29846 {
+		return rejected("blocked: live secret routing unavailable")
+	}
+	if len(in.Event.Content) > 100*1024 || nostrverify.ValidateEventIDAndSignature(&in.Event) != nil || expired(in.Event, s.now()) {
+		return rejected("invalid: secret update event")
+	}
+	decision, err := s.policy(ctx, in)
+	if err != nil {
+		return err
+	}
+	coordinate := key(decision.Coordinate)
+	if coordinate == "" {
+		return rejected("blocked: secret update requires a visible repository")
+	}
+	_, visible, err := s.ledger.RepositoryVisibility(ctx, coordinate)
+	if err != nil {
+		return err
+	}
+	if !visible {
+		return rejected("blocked: repository is not visible")
+	}
+	// Relay policy and coordinator application are separate. A refusal
+	// by this coordinator must not prevent other authorized live recipients.
+	_ = handle(ctx, in.Event, in.SourceRelay)
+	return nil
 }
 
 func (s *Service) checkGit(ctx context.Context, d Decision) (Decision, error) {
@@ -624,4 +671,34 @@ func (s *Service) Promote(ctx context.Context, broadcast func(nostr.Event)) erro
 		}
 	}
 	return failures
+}
+
+// ApplyCIStatusWithdrawal is the narrow lifecycle integration seam for an
+// existing status. It is not wired by default; W8 owns general deletion,
+// preemptive tombstones, history, and wire admission of kind 5.
+func (s *Service) ApplyCIStatusWithdrawal(ctx context.Context, deletion nostr.Event) error {
+	if deletion.Kind != 5 || nostrverify.ValidateEventIDAndSignature(&deletion) != nil {
+		return rejected("invalid: CI status withdrawal")
+	}
+	idTag, coordTag := deletion.Tags.Find("e"), deletion.Tags.Find("a")
+	if len(idTag) < 2 || len(coordTag) < 2 {
+		return rejected("invalid: CI status withdrawal target")
+	}
+	id, err := nostr.IDFromHex(idTag[1])
+	if err != nil {
+		return rejected("invalid: CI status withdrawal id")
+	}
+	s.writer.Lock()
+	defer s.writer.Unlock()
+	for status := range s.backend.QueryEvents(nostr.Filter{Kinds: []nostr.Kind{39844}, IDs: []nostr.ID{id}}, 1) {
+		address := "39844:" + status.PubKey.Hex() + ":" + status.Tags.GetD()
+		if status.ID == id && status.PubKey == deletion.PubKey && address == coordTag[1] && status.CreatedAt <= deletion.CreatedAt {
+			err := s.ledger.SuppressCIRepositoryStatus(ctx, id.Hex())
+			if err == nil {
+				s.signalFeed()
+			}
+			return err
+		}
+	}
+	return rejected("blocked: CI status withdrawal author or target mismatch")
 }

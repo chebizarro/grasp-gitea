@@ -1,3 +1,9 @@
+CREATE TABLE IF NOT EXISTS ci_ledger_identity (
+    singleton INTEGER NOT NULL PRIMARY KEY CHECK (singleton = 1),
+    coordinator_pubkey TEXT NOT NULL CHECK (length(coordinator_pubkey) = 64),
+    act_publisher_pubkey TEXT NOT NULL CHECK (length(act_publisher_pubkey) IN (0,64)),
+    service_pubkey TEXT NOT NULL CHECK (length(service_pubkey) IN (0,64))
+);
 CREATE TABLE IF NOT EXISTS ci_runs (
     run_id TEXT NOT NULL PRIMARY KEY,
     claim_key TEXT NOT NULL UNIQUE,
