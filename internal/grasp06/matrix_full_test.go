@@ -5,8 +5,11 @@ package grasp06
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
+	"io"
 	"iter"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -23,7 +26,12 @@ import (
 	"fiatjaf.com/nostr/eventstore/lmdb"
 	"fiatjaf.com/nostr/nip19"
 	"github.com/sharegap/grasp-gitea/internal/config"
+	"github.com/sharegap/grasp-gitea/internal/gitea"
+	"github.com/sharegap/grasp-gitea/internal/hiveci"
 	"github.com/sharegap/grasp-gitea/internal/nostrauthz"
+	"github.com/sharegap/grasp-gitea/internal/proactivesync"
+	"github.com/sharegap/grasp-gitea/internal/provisioner"
+	"github.com/sharegap/grasp-gitea/internal/reflector"
 	"github.com/sharegap/grasp-gitea/internal/repoadmission"
 	"github.com/sharegap/grasp-gitea/internal/store"
 )
@@ -38,6 +46,84 @@ func (b *interruptedBackend) SaveEvent(ev nostr.Event) error {
 		return errors.New("interrupted before LMDB write")
 	}
 	return b.LMDBBackend.SaveEvent(ev)
+}
+
+func assertRawWantDenied(t *testing.T, client *http.Client, endpoint, oid string) {
+	t.Helper()
+	var body strings.Builder
+	_ = uploadPkt(&body, "want "+oid+" side-band-64k\n")
+	body.WriteString("0000")
+	_ = uploadPkt(&body, "done\n")
+	r, err := client.Post(endpoint+"/git-upload-pack", "application/x-git-upload-pack-request", strings.NewReader(body.String()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Body.Close()
+	data, err := io.ReadAll(r.Body)
+	if err != nil || strings.Contains(string(data), "PACK") || !strings.Contains(string(data), "ERR submission Git upload refused") {
+		t.Fatalf("raw unadvertised want returned %d: %q %v", r.StatusCode, data, err)
+	}
+}
+
+func verifyHostedConsumers(t *testing.T, admission *repoadmission.Service, db *store.SQLiteStore, root string, log *slog.Logger, hostedPR, issue nostr.Event) {
+	t.Helper()
+	ctx := t.Context()
+	if accepted, err := admission.Submit(ctx, repoadmission.Input{Event: issue, Origin: repoadmission.Client}); !accepted || err != nil {
+		t.Fatalf("hosted issue not accepted: %v %v", accepted, err)
+	}
+	forge := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost || !strings.HasSuffix(r.URL.Path, "/issues") {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]int{"id": 9, "number": 1})
+	}))
+	defer forge.Close()
+	r := reflector.New(db, gitea.NewClient(forge.URL, "fixture"), root, log)
+	h := hiveci.New(hiveci.Config{Enabled: true, TriggerRepos: []string{"not-allowed"}}, db, root, log)
+	if !h.Enabled() {
+		t.Fatal("Hive-CI fixture disabled")
+	}
+	for _, tc := range []struct {
+		name   string
+		stop   nostr.ID
+		handle func(context.Context, repoadmission.FeedItem) error
+	}{
+		{"reflector", issue.ID, func(ctx context.Context, item repoadmission.FeedItem) error {
+			// The hosted PR is covered by the actual mirror consumer above;
+			// exercise reflection here with a hosted issue following the PRs.
+			if item.Event.ID == hostedPR.ID {
+				return nil
+			}
+			return r.HandleAcceptedEvent(ctx, &item.Event, item.SourceRelay, item.Coordinate)
+		}},
+		{"hive-ci", hostedPR.ID, func(ctx context.Context, item repoadmission.FeedItem) error {
+			return h.HandleAcceptedEvent(ctx, &item.Event, item.Coordinate)
+		}},
+	} {
+		workerCtx, cancel := context.WithCancel(ctx)
+		done, stopped := make(chan struct{}, 1), make(chan struct{})
+		go func() {
+			defer close(stopped)
+			admission.RunConsumer(workerCtx, "matrix-"+tc.name, log, admission.HostedContributorConsumer(func(ctx context.Context, item repoadmission.FeedItem) error {
+				err := tc.handle(ctx, item)
+				if err == nil && item.Event.ID == tc.stop {
+					done <- struct{}{}
+				}
+				return err
+			}))
+		}()
+		select {
+		case <-done:
+			cancel()
+			<-stopped
+		case <-time.After(5 * time.Second):
+			cancel()
+			<-stopped
+			t.Fatalf("%s never reached hosted work past unhosted contribution", tc.name)
+		}
+	}
 }
 
 func TestGRASP06SubmissionMatrix(t *testing.T) {
@@ -59,7 +145,14 @@ func TestGRASP06SubmissionMatrix(t *testing.T) {
 	var admission *repoadmission.Service
 	var backend *interruptedBackend
 	hosted := filepath.Join(dir, "gitea")
-	placement := func(_ nostrauthz.RepositoryCoordinate, fn func() error) error { return fn() }
+	var provision *provisioner.Service
+	placement := func(c nostrauthz.RepositoryCoordinate, fn func() error) error {
+		pk, err := nostr.PubKeyFromHex(c.OwnerPubkey)
+		if err != nil {
+			return err
+		}
+		return provision.WithRepositoryPlacement(pk, c.RepoID, fn)
+	}
 	open := func() {
 		t.Helper()
 		var err error
@@ -76,7 +169,8 @@ func TestGRASP06SubmissionMatrix(t *testing.T) {
 			t.Fatal(err)
 		}
 		s.now = now
-		rules := repoadmission.Rules{Config: config.ParityConfig{GRASP02Enabled: true, GRASP06Enabled: true, GRASPRepoBlacklist: []string{"blacklisted"}}, Contributor: s.Policy(), Ledger: db, RepositoriesDir: hosted, Query: func(ctx context.Context, f nostr.Filter, n int) iter.Seq[nostr.Event] {
+		provision = provisioner.New(config.Config{}, db, db, nil, nil, nil, nil, s.logger)
+		rules := repoadmission.Rules{Listed: func(nostr.Event) bool { return true }, CoordinateOf: func(ctx context.Context, e nostr.Event) (string, bool, error) { return admission.Visible(ctx, e) }, Config: config.ParityConfig{GRASP02Enabled: true, GRASP06Enabled: true, GRASPRepoBlacklist: []string{"blacklisted"}}, Contributor: s.Policy(), Ledger: db, RepositoriesDir: hosted, Query: func(ctx context.Context, f nostr.Filter, n int) iter.Seq[nostr.Event] {
 			return admission.Query(ctx, f, n)
 		}}
 		backend = &interruptedBackend{LMDBBackend: raw}
@@ -154,8 +248,14 @@ func TestGRASP06SubmissionMatrix(t *testing.T) {
 	}
 	expectNoStage := func(id string) {
 		t.Helper()
-		if _, err := db.Submission(ctx, id); !errors.Is(err, sql.ErrNoRows) {
-			t.Fatalf("unexpected stage: %v", err)
+		rows, err := db.SubmissionCandidates(ctx, "", "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, row := range rows {
+			if row.ID == id {
+				t.Fatalf("unexpected stage: %s", row.Key)
+			}
 		}
 	}
 	never := clone(1, "never pushed")
@@ -166,6 +266,15 @@ func TestGRASP06SubmissionMatrix(t *testing.T) {
 	push(false, never, tip, "refs/heads/no")
 	push(false, never, tip, "refs/tags/no")
 	expectRefs(never, "")
+
+	preempt := event(1, 1618, "preempt", clone(1, "preempt"), tip)
+	preemptRef := refPrefix + preempt.ID.Hex()
+	push(true, clone(3, "preempt"), otherTip, preemptRef)
+	push(true, clone(1, "preempt"), otherTip, preemptRef)
+	push(true, clone(1, "preempt"), tip, preemptRef)
+	submit(preempt, true, false)
+	expectRefs(clone(1, "preempt"), tip+"\t"+preemptRef)
+	expectRefs(clone(3, "preempt"), "")
 
 	gitFirst := event(1, 1618, "git first", clone(1, "git first"), tip)
 	firstURL := clone(1, "git first")
@@ -179,8 +288,26 @@ func TestGRASP06SubmissionMatrix(t *testing.T) {
 	}
 	run(true, isolated, "init", "--bare")
 	run(false, isolated, "fetch", firstURL, tip) // staged objects must not be fetchable by OID
+	assertRawWantDenied(t, server.Client(), firstURL, tip)
 	submit(gitFirst, true, false)
 	visible(gitFirst, true)
+	orphanReply := sign(1, nostr.Kind(1111), nostr.Tag{"e", gitFirst.ID.Hex()})
+	submit(orphanReply, false, true)
+	h := proactivesync.NewHydrator(proactivesync.New(hosted, nil, nil), admission, db, time.Hour)
+	if err := h.Accept(ctx, repoadmission.FeedItem{Event: gitFirst, Coordinate: coord("git first"), Visible: true, Contributor: true}); err != nil {
+		t.Fatal(err)
+	}
+	rows, err := db.HydrationRecords(ctx, coord("git first").String())
+	if err != nil || len(rows) != 0 {
+		t.Fatalf("contributor entered canonical hydration: %v %v", rows, err)
+	}
+	if err := db.SeedHydrationHolds(ctx); err != nil {
+		t.Fatal(err)
+	}
+	queued, err := db.HydrationQueue(ctx, 100)
+	if err != nil || len(queued) != 0 {
+		t.Fatalf("contributor scheduled canonical hydration: %v %v", queued, err)
+	}
 	expectRefs(firstURL, tip+"\t"+firstRef)
 	run(true, isolated, "fetch", firstURL, firstRef)
 	push(true, firstURL, tip, firstRef) // exact replay
@@ -192,6 +319,12 @@ func TestGRASP06SubmissionMatrix(t *testing.T) {
 	secondRef := refPrefix + eventFirst.ID.Hex()
 	submit(eventFirst, false, false)
 	visible(eventFirst, false)
+	if err := db.SeedHydrationHolds(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if queued, err := db.HydrationQueue(ctx, 100); err != nil || len(queued) != 0 {
+		t.Fatalf("contributor hold entered seed: %v %v", queued, err)
+	}
 	push(false, secondURL, otherTip, secondRef)
 	expectNoStage(eventFirst.ID.Hex())
 	push(true, secondURL, tip, secondRef)
@@ -245,7 +378,7 @@ func TestGRASP06SubmissionMatrix(t *testing.T) {
 			ev := event(bad.key, 1618, "bad", bad.source, bad.commit)
 			where := clone(1, "bad")
 			push(true, where, tip, refPrefix+ev.ID.Hex())
-			submit(ev, false, true)
+			submit(ev, false, bad.name == "wrong clone")
 			visible(ev, false)
 			expectRefs(where, "")
 			clock.Add((StagingLifetime + time.Second).Milliseconds())
@@ -253,7 +386,7 @@ func TestGRASP06SubmissionMatrix(t *testing.T) {
 				t.Fatal(err)
 			}
 			expectNoStage(ev.ID.Hex())
-			if _, err := os.Lstat(s.stage(ev.ID.Hex())); !errors.Is(err, os.ErrNotExist) {
+			if _, err := os.Lstat(s.stage(candidate(scope{pub(1).Hex(), "bad"}, ev.ID.Hex(), tip).Key)); !errors.Is(err, os.ErrNotExist) {
 				t.Fatalf("expired stage left behind: %v", err)
 			}
 		})
@@ -281,6 +414,16 @@ func TestGRASP06SubmissionMatrix(t *testing.T) {
 		push(i <= 2, never, tip, refPrefix+ev.ID.Hex())
 	}
 	expectRefs(never, "")
+	// Reproduce a legacy candidate whose identifier folds onto an active
+	// directory on APFS. Candidate expiry must not resolve the served path.
+	alias := candidate(scope{pub(1).Hex(), "Git First"}, strings.Repeat("e", 64), otherTip)
+	alias.Expires = now().Add(-time.Second)
+	if err := os.Mkdir(s.stage(alias.Key), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.StageCandidates(ctx, []store.SubmissionCandidate{alias}); err != nil {
+		t.Fatal(err)
+	}
 	zero := filepath.Join(root, pub(1).Hex(), "orphan.git")
 	if err := os.Mkdir(zero, 0700); err != nil {
 		t.Fatal(err)
@@ -295,6 +438,11 @@ func TestGRASP06SubmissionMatrix(t *testing.T) {
 	if _, err := os.Lstat(zero); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("zero-ref repo survived: %v", err)
 	}
+
+	expectNoStage(alias.ID)
+	expectRefs(firstURL, tip+"\t"+firstRef)
+	scratchRetry := sign(1, 1, nostr.Tag{"t", "after cleanup"})
+	push(true, never, tip, refPrefix+scratchRetry.ID.Hex())
 
 	path := filepath.Join(hosted, "org", "repo.git")
 	if err := os.MkdirAll(path, 0700); err != nil {
@@ -312,7 +460,36 @@ func TestGRASP06SubmissionMatrix(t *testing.T) {
 	mirroredRef := refPrefix + mirrored.ID.Hex()
 	push(true, clone(1, "hosted"), tip, mirroredRef)
 	submit(mirrored, true, false)
-	item := repoadmission.FeedItem{Event: mirrored, Coordinate: c, Visible: true}
+	item := repoadmission.FeedItem{Event: mirrored, Coordinate: c, Visible: true, Contributor: true}
+	if err := s.Mirror(ctx, item, hosted, placement, admission); err != nil {
+		t.Fatal(err)
+	}
+	expectRefs(path, "") // a retained mapping alone cannot authorize a mirror
+	ann := sign(2, nostr.KindRepositoryAnnouncement, nostr.Tag{"d", "hosted"}, nostr.Tag{"expiration", strconv.FormatInt(now().Add(time.Minute).Unix(), 10)})
+	submit(ann, true, false)
+	// Run the same durable consumer path and placement fence as production.
+	done := make(chan struct{}, 1)
+	consumerCtx, cancel := context.WithCancel(ctx)
+	stopped := make(chan struct{})
+	go func() {
+		defer close(stopped)
+		admission.RunConsumer(consumerCtx, "matrix-mirror", s.logger, func(ctx context.Context, item repoadmission.FeedItem) error {
+			err := s.Mirror(ctx, item, hosted, placement, admission)
+			if err == nil && item.Event.ID == mirrored.ID {
+				done <- struct{}{}
+			}
+			return err
+		})
+	}()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		cancel()
+		<-stopped
+		t.Fatal("mirror feed stalled")
+	}
+	cancel()
+	<-stopped
 	for range 2 {
 		if err := s.Mirror(ctx, item, hosted, placement, admission); err != nil {
 			t.Fatal(err)
@@ -323,16 +500,47 @@ func TestGRASP06SubmissionMatrix(t *testing.T) {
 	if err != nil || len(tracked) != 1 || tracked[0].EventID != mirrored.ID.Hex() {
 		t.Fatalf("mirror tracking: %+v %v", tracked, err)
 	}
+	verifyHostedConsumers(t, admission, db, hosted, s.logger, mirrored, sign(2, 1621, nostr.Tag{"a", c.String()}))
 	run(true, path, "update-ref", refPrefix+eventFirst.ID.Hex(), tip)
 	expectRefs(clone(1, "hosted"), tip+"\t"+mirroredRef) // no standard-to-PRS mirroring
 
 	expiringURL := clone(1, "expiring")
-	expiring := sign(1, 1618, nostr.Tag{"a", coord("expiring").String()}, nostr.Tag{"clone", expiringURL}, nostr.Tag{"c", tip}, nostr.Tag{"expiration", strconv.FormatInt(now().Add(time.Minute).Unix(), 10)})
+	expiring := sign(1, 1618, nostr.Tag{"a", coord("expiring").String()}, nostr.Tag{"clone", expiringURL}, nostr.Tag{"c", otherTip}, nostr.Tag{"expiration", strconv.FormatInt(now().Add(time.Minute).Unix(), 10)})
 	expiringRef := refPrefix + expiring.ID.Hex()
-	push(true, expiringURL, tip, expiringRef)
+	stable := event(1, 1619, "expiring", expiringURL, tip)
+	stableRef := refPrefix + stable.ID.Hex()
+	push(true, expiringURL, tip, stableRef)
+	submit(stable, true, false)
+	push(true, expiringURL, otherTip, expiringRef)
+	assertRawWantDenied(t, server.Client(), expiringURL, otherTip)
 	submit(expiring, true, false)
-	expectRefs(expiringURL, tip+"\t"+expiringRef)
 	clock.Add(time.Minute.Milliseconds())
 	visible(expiring, false)
-	expectRefs(expiringURL, "")
+	assertRawWantDenied(t, server.Client(), expiringURL, otherTip)
+	if err := s.sweep(ctx, admission.PromoteContributor); err != nil {
+		t.Fatal(err)
+	}
+	activePath, e := s.repo(scope{pub(1).Hex(), "expiring"}, false)
+	if e != nil {
+		t.Fatal(e)
+	}
+	expectRefs(activePath, tip+"\t"+stableRef)
+	run(false, activePath, "cat-file", "-t", otherTip)
+	if _, err := db.Submission(ctx, expiring.ID.Hex()); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("expired binding still uses quota: %v", err)
+	}
+	if proven, err := db.IsContributorAdmission(ctx, expiring.ID.Hex()); !proven || err != nil {
+		t.Fatalf("lost contributor provenance: %v %v", proven, err)
+	}
+	replacement := event(1, 1618, "expiring", expiringURL, tip)
+	push(true, expiringURL, tip, refPrefix+replacement.ID.Hex())
+	stale := event(1, 1619, "hosted", clone(1, "hosted"), tip)
+	push(true, clone(1, "hosted"), tip, refPrefix+stale.ID.Hex())
+	submit(stale, true, false)
+	if err := s.Mirror(ctx, repoadmission.FeedItem{Event: stale, Coordinate: c, Visible: true}, hosted, placement, admission); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(ls(path), stale.ID.Hex()) {
+		t.Fatal("mirror accepted mapping with expired announcement")
+	}
 }

@@ -2,10 +2,16 @@ package grasp06
 
 import (
 	"context"
+	"database/sql"
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
+
+	"fiatjaf.com/nostr"
+	"fiatjaf.com/nostr/nip40"
 
 	"github.com/sharegap/grasp-gitea/internal/proactivesync"
 	"github.com/sharegap/grasp-gitea/internal/store"
@@ -29,115 +35,185 @@ func (s *Service) Recover(ctx context.Context) error {
 	return err
 }
 
-func (s *Service) cleanup(ctx context.Context, startup bool) ([]store.Submission, error) {
+func (s *Service) cleanup(ctx context.Context, startup bool) ([]store.SubmissionCandidate, error) {
+	candidates, err := s.ledger.SubmissionCandidates(ctx, "", "")
+	if err != nil {
+		return nil, err
+	}
 	rows, err := s.ledger.Submissions(ctx, "", "")
 	if err != nil {
 		return nil, err
 	}
 	stages := map[string]bool{}
 	live := map[scope]map[string]store.Submission{}
+	bound := map[string]string{}
 	now := s.now()
-	for i, r := range rows {
-		if !fullHex(r.ID, 64) || !fullHex(r.Submitter, 64) || !fullHex(r.Commit, 40) || !validIdentifier(r.Identifier) {
-			return nil, errors.New("invalid submission journal entry")
+	logRow := func(id string, err error) {
+		if err != nil {
+			s.logger.Warn("submission cleanup incomplete", "event", id, "error", err)
 		}
-		if (r.Phase == "staged" && !r.Expires.After(now)) || r.Phase == "promoting" {
-			expired, e := s.ledger.ExpireSubmission(ctx, r.ID, now)
+	}
+	for _, r := range rows {
+		if !fullHex(r.ID, 64) || !fullHex(r.Submitter, 64) || !fullHex(r.Commit, 40) || !validIdentifier(r.Identifier) {
+			logRow(r.ID, errors.New("invalid submission journal entry"))
+			continue
+		}
+		sc := scope{r.Submitter, r.Identifier}
+		if live[sc] == nil {
+			live[sc] = map[string]store.Submission{}
+		}
+		live[sc][r.ID] = r
+		if r.Phase == "active" || r.Phase == "expired" {
+			bound[r.ID] = r.Phase
+		}
+		terminal := false
+		if r.Phase == "active" {
+			terminal, err = s.terminalSubmission(ctx, r.ID, now)
+			if err != nil {
+				logRow(r.ID, err)
+				continue
+			}
+		}
+		if r.Phase == "promoting" || (r.Phase == "staged" && !r.Expires.After(now)) || terminal {
+			expired, e := s.ledger.ExpireSubmission(ctx, r.ID, now, terminal)
 			if e != nil {
-				return nil, e
+				logRow(r.ID, e)
+				continue
 			}
 			if expired {
 				r.Phase = "expired"
-				rows[i] = r
+				bound[r.ID] = r.Phase
 			}
 		}
-		sc := scope{r.Submitter, r.Identifier}
-		switch r.Phase {
-		case "expired":
-			if err = s.removeRef(ctx, sc, r.ID, r.Commit); err != nil {
-				return nil, err
-			}
-			if err = os.RemoveAll(s.stage(r.ID)); err != nil {
-				return nil, err
-			}
-			if err = s.ledger.DeleteExpiredSubmission(ctx, r.ID); err != nil {
-				return nil, err
-			}
-		case "active", "staged", "promoting":
-			if live[sc] == nil {
-				live[sc] = map[string]store.Submission{}
-			}
-			live[sc][r.ID] = r
-			if r.Phase == "active" {
-				if err = os.RemoveAll(s.stage(r.ID)); err != nil {
-					return nil, err
-				}
-			} else {
-				stages[r.ID+".git"] = true
-			}
-		}
-	}
-	if startup {
-		entries, e := os.ReadDir(s.staging())
-		if e != nil {
-			return nil, e
-		}
-		for _, ent := range entries {
-			if !stages[ent.Name()] {
-				if e = os.RemoveAll(filepath.Join(s.staging(), ent.Name())); e != nil {
-					return nil, e
+		if r.Phase == "expired" {
+			// Only signed bindings have ever been allowed to own a served ref.
+			if r.Target != "" {
+				if e := s.removeRef(ctx, sc, r.ID, r.Commit); e != nil {
+					logRow(r.ID, e)
+					continue
 				}
 			}
-		}
-		owners, e := os.ReadDir(s.root)
-		if e != nil {
-			return nil, e
-		}
-		for _, owner := range owners {
-			if !fullHex(owner.Name(), 64) {
+			if e := s.ledger.DeleteExpiredSubmission(ctx, r.ID); e != nil {
+				logRow(r.ID, e)
 				continue
 			}
-			parent := filepath.Join(s.root, owner.Name())
-			if e = realDir(parent, false); e != nil {
-				return nil, e
-			}
-			repos, e := os.ReadDir(parent)
-			if e != nil {
-				return nil, e
-			}
-			for _, repo := range repos {
-				identifier, ok := strings.CutSuffix(repo.Name(), ".git")
-				if !ok || !validIdentifier(identifier) {
-					continue
-				}
-				sc := scope{owner.Name(), identifier}
-				path, e := s.repo(sc, false)
-				if e != nil {
-					return nil, e
-				}
-				if len(live[sc]) == 0 {
-					if e = os.RemoveAll(path); e != nil {
-						return nil, e
-					}
-					continue
-				}
-				refs, e := s.refs(ctx, path)
-				if e != nil {
-					return nil, e
-				}
-				for id, oid := range refs {
-					row, ok := live[sc][id]
-					if !ok || row.Commit != oid {
-						if e = s.removeRef(ctx, sc, id, oid); e != nil {
-							return nil, e
-						}
-					}
-				}
-			}
-			_ = os.Remove(parent) // only succeeds if empty
+			delete(live[sc], r.ID)
 		}
 	}
-	return rows, nil
+	kept := candidates[:0]
+	for _, c := range candidates {
+		if !fullHex(c.Key, 64) {
+			logRow(c.ID, errors.New("invalid scratch key"))
+			continue
+		}
+		stages[c.Key+".git"] = true
+		if !c.Expires.After(now) || bound[c.ID] == "active" || bound[c.ID] == "expired" {
+			// Removing an unmatched candidate never resolves its served path.
+			if e := os.RemoveAll(s.stage(c.Key)); e != nil {
+				logRow(c.ID, e)
+				continue
+			}
+			if e := s.ledger.DeleteSubmissionCandidate(ctx, c.Key); e != nil {
+				logRow(c.ID, e)
+				continue
+			}
+			delete(stages, c.Key+".git")
+			continue
+		}
+		kept = append(kept, c)
+	}
+	if !startup {
+		return kept, nil
+	}
+	if err = s.cleanOrphans(ctx, stages, live); err != nil {
+		return nil, err
+	}
+	return kept, nil
+}
+
+func (s *Service) terminalSubmission(ctx context.Context, id string, now time.Time) (bool, error) {
+	a, err := s.ledger.Admission(ctx, id)
+	if errors.Is(err, sql.ErrNoRows) {
+		return true, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if a.Phase == "expired" || a.Phase == "rejected" {
+		return true, nil
+	}
+	var ev nostr.Event
+	if err = json.Unmarshal(a.Raw, &ev); err != nil {
+		return false, err
+	}
+	at := nip40.GetExpiration(ev.Tags)
+	return at != -1 && int64(at) <= now.Unix(), nil
+}
+
+func (s *Service) cleanOrphans(ctx context.Context, stages map[string]bool, live map[scope]map[string]store.Submission) error {
+	entries, err := os.ReadDir(s.staging())
+	if err != nil {
+		return err
+	}
+	report := func(err error) { s.logger.Warn("submission orphan cleanup incomplete", "error", err) }
+	for _, entry := range entries {
+		if !stages[entry.Name()] {
+			if err = os.RemoveAll(filepath.Join(s.staging(), entry.Name())); err != nil {
+				report(err)
+			}
+		}
+	}
+	owners, err := os.ReadDir(s.root)
+	if err != nil {
+		return err
+	}
+	for _, owner := range owners {
+		if !fullHex(owner.Name(), 64) {
+			continue
+		}
+		parent := filepath.Join(s.root, owner.Name())
+		if err = realDir(parent, false); err != nil {
+			report(err)
+			continue
+		}
+		repos, e := os.ReadDir(parent)
+		if e != nil {
+			report(e)
+			continue
+		}
+		for _, repo := range repos {
+			id, ok := strings.CutSuffix(repo.Name(), ".git")
+			if !ok || !validIdentifier(id) {
+				continue
+			}
+			sc := scope{owner.Name(), id}
+			path, e := s.repo(sc, false)
+			if e != nil {
+				report(e)
+				continue
+			}
+			if len(live[sc]) == 0 {
+				if e = os.RemoveAll(path); e != nil {
+					report(e)
+				}
+				continue
+			}
+			refs, e := s.refs(ctx, path)
+			if e != nil {
+				report(e)
+				continue
+			}
+			for id, oid := range refs {
+				if _, ok := live[sc][id]; !ok {
+					if e = s.removeRef(ctx, sc, id, oid); e != nil {
+						report(e)
+					}
+				}
+			}
+		}
+		_ = os.Remove(parent)
+	}
+	return nil
 }
 
 func (s *Service) refs(ctx context.Context, path string) (map[string]string, error) {
@@ -161,6 +237,8 @@ func (s *Service) refs(ctx context.Context, path string) (map[string]string, err
 }
 
 func (s *Service) removeRef(ctx context.Context, sc scope, id, oid string) error {
+	s.viewMu.Lock()
+	defer s.viewMu.Unlock()
 	path, err := s.repo(sc, false)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil
@@ -177,6 +255,9 @@ func (s *Service) removeRef(ctx context.Context, sc scope, id, oid string) error
 	if err != nil {
 		return err
 	}
+	if current, exists := refs[id]; exists && current != oid {
+		return errors.New("submission cleanup ref tip changed")
+	}
 	if refs[id] == oid {
 		if _, err = s.git(ctx, path, "update-ref", "--no-deref", "-d", refPrefix+id, oid); err != nil {
 			return err
@@ -188,6 +269,18 @@ func (s *Service) removeRef(ctx context.Context, sc scope, id, oid string) error
 			return err
 		}
 		_ = os.Remove(filepath.Dir(path))
+		return nil
 	}
-	return nil
+	// Only reachable objects are rewritten; no loose copies of unreachable
+	// packs. A failed compaction leaves the expired binding for retry.
+	limit, err := s.transferLimitLocked(true)
+	if err != nil {
+		return err
+	}
+	args := append(append([]string(nil), packedOnly...), "repack", "-ad", "--no-write-bitmap-index")
+	if _, err = proactivesync.RunLimitedLocalGit(ctx, s.logger, path, nil, gitOutput, limit, args...); err != nil {
+		return err
+	}
+	_, err = s.git(ctx, path, "prune", "--expire=now")
+	return err
 }

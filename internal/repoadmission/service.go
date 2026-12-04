@@ -615,6 +615,9 @@ func (s *Service) commit(ctx context.Context, d Decision) (bool, error) {
 			}
 			return false, nil
 		}
+		if d.contributor != nil {
+			return false, s.ledger.WriteSubmissionAdmission(ctx, a, held)
+		}
 		return false, s.ledger.WriteAdmission(ctx, a, held, nil)
 	}
 	var suppress []string
@@ -633,7 +636,7 @@ func (s *Service) commit(ctx context.Context, d Decision) (bool, error) {
 		return false, err
 	}
 	if d.contributor != nil {
-		err = s.ledger.WriteSubmissionAdmission(ctx, a)
+		err = s.ledger.WriteSubmissionAdmission(ctx, a, nil)
 	} else {
 		err = s.announcementTransition(a.Kind, func() error { return s.ledger.WriteAdmission(ctx, a, nil, suppress) })
 	}

@@ -25,6 +25,7 @@ type FeedItem struct {
 	PlacementGeneration int64
 	SourceRelay         string
 	Visible             bool
+	Contributor         bool
 }
 
 func (s *Service) signalFeed() {
@@ -207,6 +208,12 @@ func (s *Service) consume(ctx context.Context, name string, handle func(context.
 		}
 		if !visible {
 			return s.ledger.AckAdmissionFeed(ctx, name, row.Seq)
+		}
+	}
+	if item.Visible && (item.Event.Kind == nostr.KindGitPullRequest || item.Event.Kind == nostr.KindGitPullRequestUpdate) {
+		item.Contributor, err = s.ledger.IsContributorAdmission(ctx, item.EventID)
+		if err != nil {
+			return err
 		}
 	}
 	if err := handle(ctx, item); err != nil {

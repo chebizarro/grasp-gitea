@@ -104,7 +104,7 @@ func (h *Hydrator) ObserveLocalPush(ctx context.Context, m store.Mapping, oid st
 }
 
 func (h *Hydrator) Accept(ctx context.Context, item repoadmission.FeedItem) error {
-	if !item.Visible || item.Coordinate.OwnerPubkey == "" {
+	if !item.Visible || item.Contributor || item.Coordinate.OwnerPubkey == "" {
 		return nil
 	}
 	if h.archive != nil && item.Event.Kind == nostr.KindRepositoryAnnouncement {

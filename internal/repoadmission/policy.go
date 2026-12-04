@@ -405,6 +405,23 @@ func (p Rules) parent(ctx context.Context, d *Decision, parent nostr.Event, pari
 					return err
 				}
 			}
+			if parity && (parent.Kind == nostr.KindGitPullRequest || parent.Kind == nostr.KindGitPullRequestUpdate) {
+				contributor, err := p.Ledger.IsContributorAdmission(ctx, parent.ID.Hex())
+				if err != nil {
+					return err
+				}
+				if contributor {
+					if !p.visibleAnnouncement(ctx, c) {
+						return nil
+					}
+					if _, err := p.Ledger.GetProvisionedMappingByRepoAddr(ctx, c.OwnerPubkey, c.RepoID); err != nil {
+						if errors.Is(err, sql.ErrNoRows) {
+							return nil
+						}
+						return err
+					}
+				}
+			}
 			if !direct && key(d.Coordinate) == "" {
 				d.Coordinate = c
 			}

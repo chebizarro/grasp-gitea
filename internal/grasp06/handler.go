@@ -64,15 +64,41 @@ func (s *Service) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	var want []byte
+	if !discovery {
+		body, clear := proactivesync.GitBodyReader(ctx, w, r.Body)
+		defer clear()
+		if r.Header.Get("Content-Encoding") == "gzip" {
+			z, e := gzip.NewReader(body)
+			if e != nil {
+				http.Error(w, "invalid Git upload request", 400)
+				return
+			}
+			defer z.Close()
+			body = z
+		} else if r.Header.Get("Content-Encoding") != "" {
+			http.Error(w, "unsupported Git upload encoding", 415)
+			return
+		}
+		const requestLimit = 1 << 20
+		var bodyErr error
+		want, bodyErr = io.ReadAll(io.LimitReader(body, requestLimit+1))
+		if bodyErr != nil || len(want) > requestLimit {
+			http.Error(w, "invalid Git upload request", 400)
+			return
+		}
+	}
 	var args []string
 	var path string
 	var err error
+	var tips map[string]string
 	if service == "git-upload-pack" {
-		var visible []string
-		path, visible, err = s.readView(ctx, sc)
+		var release func()
+		path, tips, release, err = s.readView(ctx, sc)
+		defer release()
 		if err == nil && path != "" {
 			var mask *os.File
-			mask, err = writeRefMask(visible)
+			mask, err = writeRefMask(tips)
 			if err == nil {
 				defer discard(mask)
 				args = append(args, "-c", "include.path="+mask.Name())
@@ -107,29 +133,14 @@ func (s *Service) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write(out)
 		return
 	}
-	body, clear := proactivesync.GitBodyReader(ctx, w, r.Body)
-	defer clear()
-	if r.Header.Get("Content-Encoding") == "gzip" {
-		z, e := gzip.NewReader(body)
-		if e != nil {
-			http.Error(w, "invalid Git upload request", 400)
-			return
-		}
-		defer z.Close()
-		body = z
-	} else if r.Header.Get("Content-Encoding") != "" {
-		http.Error(w, "unsupported Git upload encoding", 415)
-		return
-	}
-	const requestLimit = 1 << 20
-	want, err := io.ReadAll(io.LimitReader(body, requestLimit+1))
-	if err != nil || len(want) > requestLimit {
-		http.Error(w, "invalid Git upload request", 400)
+	if !allowedWants(want, tips) {
+		w.Header().Set("Content-Type", "application/x-git-upload-pack-result")
+		_ = uploadPkt(w, "ERR submission Git upload refused\n")
 		return
 	}
 	w.Header().Set("Content-Type", "application/x-git-upload-pack-result")
 	out := &responseOutput{ResponseWriter: w}
-	_, err = proactivesync.RunLocalGit(ctx, s.logger, path, bytes.NewReader(want), out, 0, append(args, ".")...)
+	_, err = proactivesync.RunLocalGit(ctx, s.logger, path, bytes.NewReader(want), &uploadWire{dst: out}, 0, append(args, ".")...)
 	if err != nil && !out.started {
 		http.Error(w, "Git upload refused", 400)
 	}
@@ -145,46 +156,51 @@ func (w *responseOutput) Write(p []byte) (int, error) {
 	return w.ResponseWriter.Write(p)
 }
 
-func (s *Service) readView(ctx context.Context, sc scope) (string, []string, error) {
+func (s *Service) readView(ctx context.Context, sc scope) (string, map[string]string, func(), error) {
+	noop := func() {}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	rows, err := s.ledger.Submissions(ctx, sc.owner, sc.identifier)
 	if err != nil {
-		return "", nil, err
+		return "", nil, noop, err
 	}
 	// A per-command deny-by-default ref mask avoids a visibility gap between
 	// writing the destination ref and finalizing the relay admission journal.
-	var refs []string
+	refs := map[string]string{}
 	for _, row := range rows {
 		if row.Phase != "active" {
 			continue
 		}
 		visible, e := s.submissionVisible(ctx, row)
 		if e != nil {
-			return "", nil, e
+			return "", nil, noop, e
 		}
 		if visible && fullHex(row.ID, 64) {
-			refs = append(refs, refPrefix+row.ID)
+			refs[refPrefix+row.ID] = row.Commit
 		}
 	}
 	if len(refs) == 0 {
-		return "", nil, nil
+		return "", nil, noop, nil
 	}
 	path, err := s.repo(sc, false)
 	if errors.Is(err, os.ErrNotExist) {
-		return "", nil, errors.New("active submission repository missing")
+		return "", nil, noop, errors.New("active submission repository missing")
 	}
-	return path, refs, err
+	if err != nil {
+		return "", nil, noop, err
+	}
+	s.viewMu.RLock()
+	return path, refs, s.viewMu.RUnlock, nil
 }
 
-func writeRefMask(refs []string) (*os.File, error) {
+func writeRefMask(refs map[string]string) (*os.File, error) {
 	f, err := os.CreateTemp("", "grasp-prs-mask-")
 	if err != nil {
 		return nil, err
 	}
 	var config strings.Builder
 	config.WriteString("[uploadpack]\n\thideRefs = refs/\n\tallowTipSHA1InWant = false\n\tallowReachableSHA1InWant = false\n\tallowAnySHA1InWant = false\n")
-	for _, ref := range refs {
+	for ref := range refs {
 		config.WriteString("\thideRefs = !" + ref + "\n")
 	}
 	if _, err := io.WriteString(f, config.String()); err != nil {

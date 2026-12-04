@@ -17,6 +17,36 @@ type ContributorPolicy struct {
 	Prepare func(context.Context, nostr.Event, nostrauthz.RepositoryCoordinate) (func(), error)
 }
 
+// CurrentTargetAnnouncement requires accepted, visible signed bytes for the
+// exact target. This is also the seam for lifecycle's parked check.
+func (s *Service) CurrentTargetAnnouncement(ctx context.Context, c nostrauthz.RepositoryCoordinate) (bool, error) {
+	pk, err := nostr.PubKeyFromHex(c.OwnerPubkey)
+	if err != nil || c.RepoID == "" {
+		return false, nil
+	}
+	var found bool
+	err = s.WalkVisible(ctx, nostr.Filter{Kinds: []nostr.Kind{nostr.KindRepositoryAnnouncement}, Authors: []nostr.PubKey{pk}, Tags: nostr.TagMap{"d": []string{c.RepoID}}, Limit: 1}, func(ev nostr.Event) bool {
+		found = ev.PubKey == pk && ev.Tags.GetD() == c.RepoID
+		return !found
+	})
+	return found, err
+}
+
+// HostedContributorConsumer acknowledges never-hosted contributions without
+// invoking a hosted-only sink. An accepted announcement still being
+// provisioned is handed to the sink so its normal retry policy remains intact.
+func (s *Service) HostedContributorConsumer(handle func(context.Context, FeedItem) error) func(context.Context, FeedItem) error {
+	return func(ctx context.Context, item FeedItem) error {
+		if item.Visible && item.Contributor {
+			present, err := s.CurrentTargetAnnouncement(ctx, item.Coordinate)
+			if err != nil || !present {
+				return err
+			}
+		}
+		return handle(ctx, item)
+	}
+}
+
 func (s *Service) PromoteContributor(ctx context.Context, ev nostr.Event, received time.Time) error {
 	accepted, err := s.Submit(ctx, Input{Event: ev, Origin: Promotion, ReceivedAt: received})
 	if accepted && s.broadcast != nil {

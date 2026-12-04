@@ -44,13 +44,14 @@ func (s *Service) Mirror(ctx context.Context, item repoadmission.FeedItem, repos
 		if row.Phase != "active" || row.Target != target.String() || row.Submitter != item.Event.PubKey.Hex() || row.Identifier != target.RepoID || row.Commit != commitOf(item.Event) {
 			return ErrBinding
 		}
-		mapping, err := s.ledger.GetProvisionedMappingByRepoAddr(ctx, target.OwnerPubkey, target.RepoID)
-		if errors.Is(err, sql.ErrNoRows) {
-			return nil
-		}
-		if err != nil {
+		announced, err := admission.CurrentTargetAnnouncement(ctx, target)
+		if err != nil || !announced {
 			return err
 		}
+		mapping, err := s.ledger.GetProvisionedMappingByRepoAddr(ctx, target.OwnerPubkey, target.RepoID)
+		if err != nil {
+			return err
+		} // a visible target may still be provisioning
 		if mapping.Migrating {
 			return errors.New("mirror placement is migrating")
 		}
@@ -71,6 +72,11 @@ func (s *Service) Mirror(ctx context.Context, item repoadmission.FeedItem, repos
 			return err
 		}
 		if err = realDir(path, false); err != nil {
+			return err
+		}
+		s.viewMu.RLock()
+		defer s.viewMu.RUnlock()
+		if _, visible, err := admission.Visible(ctx, item.Event); err != nil || !visible {
 			return err
 		}
 		source, err := s.repo(scope{row.Submitter, row.Identifier}, false)

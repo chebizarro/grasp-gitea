@@ -2,7 +2,9 @@ package grasp06
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"io"
@@ -39,9 +41,13 @@ type Service struct {
 	slots            proactivesync.ReceiveSourceSlots
 	// Serialize scratch state and quota reservations. Never invoke admission
 	// or hosted placement while holding mu; both can call back into Prepare.
-	mu       sync.Mutex
-	reserved int64
-	wake     chan struct{}
+	mu              sync.Mutex
+	reserved        int64
+	reservedEntries int
+	blockSize       int64
+	// Protect object readers from destructive cleanup, not immutable imports.
+	viewMu sync.RWMutex
+	wake   chan struct{}
 }
 
 func New(root, publicURL string, maxPush, maxDisk int64, maxRefs int, ledger *store.SQLiteStore, logger *slog.Logger) (*Service, error) {
@@ -74,7 +80,11 @@ func New(root, publicURL string, maxPush, maxDisk int64, maxRefs int, ledger *st
 	if info.Mode().Perm()&0022 != 0 {
 		return nil, errors.New("submission root is writable by others")
 	}
-	s := &Service{root: canonical, origin: origin, maxPush: maxPush, maxDisk: maxDisk, maxRefs: maxRefs, ledger: ledger, logger: logger, now: time.Now, wake: make(chan struct{}, 1)}
+	blockSize, err := allocationUnit(canonical)
+	if err != nil {
+		return nil, err
+	}
+	s := &Service{blockSize: blockSize, root: canonical, origin: origin, maxPush: maxPush, maxDisk: maxDisk, maxRefs: maxRefs, ledger: ledger, logger: logger, now: time.Now, wake: make(chan struct{}, 1)}
 	for _, dir := range []string{s.staging(), s.incoming()} {
 		if err = realDir(dir, true); err != nil {
 			return nil, err
@@ -109,6 +119,9 @@ func (s *Service) init(ctx context.Context, path string) error {
 	return err
 }
 func (s *Service) transfer(ctx context.Context, from, to, ref, oid string) error {
+	return s.transferWithLimit(ctx, from, to, ref, oid, 0)
+}
+func (s *Service) transferWithLimit(ctx context.Context, from, to, ref, oid string, maxFile int64) error {
 	if err := realDir(from, false); err != nil {
 		return err
 	}
@@ -116,7 +129,12 @@ func (s *Service) transfer(ctx context.Context, from, to, ref, oid string) error
 	if err != nil || strings.TrimSpace(string(tip)) != oid {
 		return errors.New("submission ref does not match the journal")
 	}
-	_, err = s.git(ctx, to, "fetch", "--no-tags", "--no-write-fetch-head", "--", from, ref)
+	args := append(append([]string(nil), packedOnly...), "-c", "fetch.writeCommitGraph=false", "fetch", "--no-tags", "--no-write-fetch-head", "--", from, ref)
+	if maxFile > 0 {
+		_, err = proactivesync.RunLimitedLocalGit(ctx, s.logger, to, nil, gitOutput, maxFile, args...)
+	} else {
+		_, err = s.git(ctx, to, args...)
+	}
 	if err != nil {
 		return err
 	}
@@ -176,21 +194,20 @@ func (s *Service) Wake() {
 
 // Ready only consults durable, immutable stage metadata. Prepare validates
 // Git and pins the stage against cleanup until the admission intent commits.
+func candidate(sc scope, id, oid string) store.SubmissionCandidate {
+	digest := sha256.Sum256([]byte(sc.owner + "\x00" + sc.identifier + "\x00" + id + "\x00" + oid))
+	return store.SubmissionCandidate{Key: hex.EncodeToString(digest[:]), ID: id, Submitter: sc.owner, Identifier: sc.identifier, Commit: oid}
+}
+
 func (s *Service) Ready(ctx context.Context, ev nostr.Event, c nostrauthz.RepositoryCoordinate) (bool, error) {
-	row, err := s.ledger.Submission(ctx, ev.ID.Hex())
+	row, err := s.ledger.SubmissionCandidate(ctx, candidate(scope{ev.PubKey.Hex(), c.RepoID}, ev.ID.Hex(), commitOf(ev)))
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, nil
 	}
 	if err != nil {
 		return false, err
 	}
-	if row.Phase == "expired" || (row.Phase == "staged" && !row.Expires.After(s.now())) {
-		return false, nil
-	}
-	if row.Submitter != ev.PubKey.Hex() || row.Identifier != c.RepoID || row.Commit != commitOf(ev) {
-		return false, ErrBinding
-	}
-	return true, nil
+	return row.Expires.After(s.now()), nil
 }
 
 var ErrBinding = errors.New("submission event does not match the staged author, clone or commit")
@@ -198,32 +215,33 @@ var ErrBinding = errors.New("submission event does not match the staged author, 
 func (s *Service) Prepare(ctx context.Context, ev nostr.Event, c nostrauthz.RepositoryCoordinate) (func(), error) {
 	s.mu.Lock()
 	unlock := s.mu.Unlock
-	ready, err := s.Ready(ctx, ev, c)
-	if err != nil || !ready {
+	sc := scope{ev.PubKey.Hex(), c.RepoID}
+	row, err := s.ledger.SubmissionCandidate(ctx, candidate(sc, ev.ID.Hex(), commitOf(ev)))
+	if err != nil || !row.Expires.After(s.now()) {
 		unlock()
 		if err == nil {
 			err = errors.New("submission stage expired")
 		}
 		return nil, err
 	}
-	stage := s.stage(ev.ID.Hex())
-	// Reserve pessimistically for a second packed copy. Do not consume bytes
-	// already promised to concurrently reading request bodies.
-	all, err := proactivesync.GitDiskUsage(s.root, s.maxDisk-s.reserved)
-	if err == nil {
-		_, err = proactivesync.GitDiskUsage(stage, s.maxDisk-s.reserved-all)
-	}
+	stage := s.stage(row.Key)
+	// The mutation gate owns this budget until the copy and ref write end.
+	limit, err := s.transferLimitLocked(false)
 	if err != nil {
 		unlock()
 		return nil, err
 	}
-	path, err := s.repo(scope{ev.PubKey.Hex(), c.RepoID}, true)
+	if err = s.ledger.PrepareSubmission(ctx, row, c.String(), s.now()); err != nil {
+		unlock()
+		return nil, err
+	}
+	path, err := s.repo(sc, true)
 	if err == nil {
 		err = s.init(ctx, path)
 	}
 	ref, oid := refPrefix+ev.ID.Hex(), commitOf(ev)
 	if err == nil {
-		err = s.transfer(ctx, stage, path, ref, oid)
+		err = s.transferWithLimit(ctx, stage, path, ref, oid, limit)
 	}
 	if err == nil {
 		err = s.setRef(ctx, path, ref, oid)
@@ -262,9 +280,6 @@ func (s *Service) sweep(ctx context.Context, promote func(context.Context, nostr
 	}
 	var failures error
 	for _, r := range rows {
-		if r.Phase != "staged" {
-			continue
-		}
 		a, e := s.ledger.Admission(ctx, r.ID)
 		if errors.Is(e, sql.ErrNoRows) {
 			continue
@@ -278,7 +293,10 @@ func (s *Service) sweep(ctx context.Context, promote func(context.Context, nostr
 		}
 		var ev nostr.Event
 		if e = json.Unmarshal(a.Raw, &ev); e == nil {
-			e = promote(ctx, ev, time.UnixMilli(a.Received))
+			c, claimed, matchErr := s.Match(ev)
+			if matchErr == nil && claimed && r.Submitter == ev.PubKey.Hex() && r.Identifier == c.RepoID && r.Commit == commitOf(ev) {
+				e = promote(ctx, ev, time.UnixMilli(a.Received))
+			}
 		}
 		failures = errors.Join(failures, e)
 	}

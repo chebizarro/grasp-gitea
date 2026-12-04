@@ -94,8 +94,8 @@ func (s *SQLiteStore) WriteAdmission(ctx context.Context, a AdmissionRecord, hol
 	return s.writeAdmission(ctx, a, hold, suppress, false, hydrateAt...)
 }
 
-func (s *SQLiteStore) WriteSubmissionAdmission(ctx context.Context, a AdmissionRecord) error {
-	return s.writeAdmission(ctx, a, nil, nil, true)
+func (s *SQLiteStore) WriteSubmissionAdmission(ctx context.Context, a AdmissionRecord, hold *PurgatoryEvent) error {
+	return s.writeAdmission(ctx, a, hold, nil, true)
 }
 
 func (s *SQLiteStore) writeAdmission(ctx context.Context, a AdmissionRecord, hold *PurgatoryEvent, suppress []string, submission bool, hydrateAt ...time.Time) (err error) {
@@ -106,8 +106,13 @@ func (s *SQLiteStore) writeAdmission(ctx context.Context, a AdmissionRecord, hol
 	}
 	defer tx.Rollback()
 	if submission {
-		if err := pinSubmission(ctx, tx, a.ID, a.Coordinate); err != nil {
+		if _, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO grasp06_admissions(event_id) VALUES(?)`, a.ID); err != nil {
 			return err
+		}
+		if hold == nil {
+			if err := pinSubmission(ctx, tx, a.ID, a.Coordinate); err != nil {
+				return err
+			}
 		}
 	}
 	delist := a.Disposition == "delisted"

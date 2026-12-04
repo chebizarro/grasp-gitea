@@ -1076,15 +1076,15 @@ func main() {
 			consume("grasp06-mirror", contributorMirror(profiles.submissions, cfg, provisionerSvc, admission))
 			profiles.contributor.Store(true)
 		}
-		consume("hive-ci", func(ctx context.Context, item repoadmission.FeedItem) error {
+		consume("hive-ci", admission.HostedContributorConsumer(func(ctx context.Context, item repoadmission.FeedItem) error {
 			return handleAcceptedHiveCI(ctx, st, hiveRunner, item)
-		})
-		consume("reflector", func(ctx context.Context, item repoadmission.FeedItem) error {
+		}))
+		consume("reflector", admission.HostedContributorConsumer(func(ctx context.Context, item repoadmission.FeedItem) error {
 			if !item.Visible {
 				return nil
 			}
 			return reflectorSvc.HandleAcceptedEvent(ctx, &item.Event, item.SourceRelay, item.Coordinate)
-		})
+		}))
 		if hydrator != nil {
 			consume("git-hydration", hydrator.Accept)
 		}

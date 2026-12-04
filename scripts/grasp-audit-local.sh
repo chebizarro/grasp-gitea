@@ -1,0 +1,157 @@
+#!/usr/bin/env bash
+# Run the public GRASP audit against an isolated full bridge and disposable Gitea.
+set -euo pipefail
+
+usage() { echo "Usage: $0 NGIT_GRASP_CHECKOUT [02,03,05,06|off] [PORT_BASE]" >&2; exit 2; }
+[[ $# -ge 1 && $# -le 3 ]] || usage
+reference=$(cd "$1" && pwd -P)
+profiles=${2:-02,06}
+base=${3:-24120}
+[[ $base =~ ^[0-9]{4,5}$ && $base -ge 1024 && $base -le 65533 ]] || usage
+case "$profiles" in
+ off) ;;
+ *) [[ $profiles =~ ^(02|03|05|06)(,(02|03|05|06))*$ ]] || usage ;;
+esac
+has() { [[ ",$profiles," == *",$1,"* ]]; }
+if (has 03 || has 05 || has 06) && ! has 02; then usage; fi
+[[ -f "$reference/grasp-audit/Cargo.toml" ]] || usage
+repo=$(cd "$(dirname "$0")/.." && pwd -P)
+if [[ -d "$HOME/Library/Caches" ]]; then parent="$HOME/Library/Caches"; else parent="$HOME"; fi
+# Production rejects world-writable ancestors (including /tmp) for PR storage.
+run=$(mktemp -d "$parent/grasp-audit-local.XXXXXXXX")
+label="grasp-audit-local=${run##*.}"
+forge="grasp-audit-gitea-${run##*.}"
+builder="grasp-audit-hook-${run##*.}"
+bridge_pid= child_pid=
+stop_group() {
+ local pid=$1
+ [[ -n $pid ]] || return 0
+ kill -TERM -- "-$pid" 2>/dev/null || kill -TERM "$pid" 2>/dev/null || :
+ wait "$pid" 2>/dev/null || :
+ # Discard descendants that outlived their leader.
+ kill -KILL -- "-$pid" 2>/dev/null || :
+}
+cleanup() {
+ local rc=$?
+ trap - EXIT
+ trap '' INT TERM HUP
+ docker rm -fv "$builder" "$forge" >/dev/null 2>&1 || :
+ stop_group "$child_pid"
+ stop_group "$bridge_pid"
+ local remaining
+ if remaining=$(docker ps -aq --filter "label=$label" 2>/dev/null) && [[ -n $remaining ]]; then
+  printf 'cleanup could not remove task containers: %s\n' "$remaining" >&2
+ fi
+ python3 - "$run" <<'PY'
+import pathlib, shutil, sys
+p = pathlib.Path(sys.argv[1])
+if not p.is_absolute() or not p.name.startswith('grasp-audit-local.'):
+    raise SystemExit('refused cleanup of unexpected path')
+shutil.rmtree(p)
+PY
+ exit "$rc"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+trap 'exit 129' HUP
+mkdir "$run/tmp"
+export TMPDIR="$run/tmp"
+cat >"$run/child.py" <<'PY'
+import os, sys
+os.setsid()
+os.execvp(sys.argv[1], sys.argv[1:])
+PY
+managed() {
+ local rc=0
+ python3 "$run/child.py" "$@" & child_pid=$!
+ wait "$child_pid" || rc=$?
+ child_pid=
+ return "$rc"
+}
+
+cd "$repo"
+export GIT_TERMINAL_PROMPT=0
+printf 'Building disposable binaries\n' >&2
+managed env CARGO_TARGET_DIR="$run/cargo" cargo build --locked --manifest-path "$reference/grasp-audit/Cargo.toml" --bin grasp-audit >&2
+managed go build -tags full -o "$run/bridge" ./cmd/grasp-bridge >&2
+# Build the Linux hook against the same checkout and cached modules. Do not
+# mount host credentials into the container or fetch dependencies from it.
+managed go mod download >&2
+managed docker run --rm --name "$builder" --label "$label" --network none \
+ -v "$repo:/src:ro" -v "$(go env GOMODCACHE):/gomod:ro" -v "$run:/out" \
+ -e GOMODCACHE=/gomod -e GOPROXY=off -e GOSUMDB=off -w /src golang:1.26-trixie \
+ go build -tags netgo -ldflags '-linkmode external -extldflags -static' -o /out/hook ./cmd/grasp-pre-receive >&2
+
+public=$((base+1)); embedded=$((base+2)); origin="http://127.0.0.1:$public"
+python3 - "$base" "$public" "$embedded" <<'PY'
+import socket, sys
+for address, port in zip(('127.0.0.1', '127.0.0.1', '0.0.0.0'), sys.argv[1:]):
+    with socket.socket() as s:
+        s.bind((address, int(port)))
+PY
+mkdir -p "$run/gitea/git/repositories" "$run/state"
+managed docker run --rm -d --name "$forge" --label "$label" --add-host host.docker.internal:host-gateway \
+ -p "127.0.0.1:$base:3000" -v "$run/gitea:/data" -v "$run/hook:/usr/local/bin/grasp-pre-receive:ro" \
+ -e GITEA__repository__ROOT=/data/git/repositories -e GITEA__database__DB_TYPE=sqlite3 \
+ -e GITEA__database__PATH=/data/gitea/gitea.db -e GITEA__security__INSTALL_LOCK=true \
+ -e "GITEA__server__ROOT_URL=$origin/" -e GITEA__server__DISABLE_SSH=true gitea/gitea:1.24.6 >&2
+managed curl --retry 15 --retry-all-errors --retry-delay 1 --max-time 3 -fsS "http://127.0.0.1:$base/api/v1/version" >&2
+managed docker exec -u git "$forge" gitea admin user create --username auditadmin \
+ --password "Audit-$(openssl rand -hex 20)" --email audit@example.test --admin --must-change-password=false >&2
+token=$(docker exec -u git "$forge" gitea admin user generate-access-token --username auditadmin --token-name local-audit --scopes all --raw)
+cat >"$run/key.go" <<'GO'
+package main
+import ("crypto/rand"; "fmt"; "fiatjaf.com/nostr/nip19")
+func main(){var k [32]byte; if _,err:=rand.Read(k[:]);err!=nil{panic(err)};fmt.Println(nip19.EncodeNsec(k))}
+GO
+umask 077
+managed go run "$run/key.go" >"$run/service-key"
+openssl rand -hex 32 >"$run/audit-key"
+flags=()
+for p in 02 03 05 06; do
+ enabled=false
+ if has "$p"; then enabled=true; fi
+ flags+=("GRASP${p}_ENABLED=$enabled")
+done
+if has 02; then flags+=("GRASP_SERVICE_SIGNER_FILE=$run/service-key"); fi
+# The empty environment prevents loading operator credentials, relay URLs,
+# policy files or features other than those enabled above.
+python3 "$run/child.py" env -i PATH="$PATH" HOME="$run" TMPDIR="$run/tmp" \
+ GITEA_URL="http://127.0.0.1:$base" GITEA_ADMIN_TOKEN="$token" GITEA_ADMIN_USER=auditadmin \
+ LISTEN="127.0.0.1:$public" DB_PATH="$run/state/bridge.db" GRASP_CONFIG_PATH="$run/state/config.json" \
+ GITEA_REPOSITORIES_PATH="$run/gitea/git/repositories" EMBEDDED_RELAY=true EMBEDDED_RELAY_PORT="$embedded" EMBEDDED_RELAY_DB="$run/state/relay" \
+ GRASP_PUBLIC_URL="$origin" BRIDGE_PUBLIC_URL="$origin" GRASP_RELAY_URL="ws://127.0.0.1:$public" CLONE_PREFIX="$origin" \
+ HOOK_BINARY_PATH=/usr/local/bin/grasp-pre-receive HOOK_RELAY_URL="ws://host.docker.internal:$embedded" \
+ RELAY_URLS= NOSTR_RELAYS= BRIDGE_TOKENS_ENABLED=false AUTH_ENABLED=false \
+ "${flags[@]}" "$run/bridge" >"$run/bridge.log" 2>&1 & bridge_pid=$!
+if ! managed curl --retry 15 --retry-all-errors --retry-delay 1 --max-time 3 -fsS -H 'Accept: application/nostr+json' "$origin/" >"$run/nip11.json"; then
+ tail -30 "$run/bridge.log" >&2; exit 2
+fi
+python3 - "$run/nip11.json" "$profiles" <<'PY'
+import json, sys
+advertised = set(json.load(open(sys.argv[1])).get('supported_grasps', []))
+expected = {'GRASP-01'} | ({'GRASP-'+p for p in sys.argv[2].split(',')} if sys.argv[2] != 'off' else set())
+if advertised != expected:
+    raise SystemExit('unexpected advertised profiles: %s (expected %s)' % (sorted(advertised), sorted(expected)))
+PY
+cmd=("$run/cargo/debug/grasp-audit" audit --service "$origin" --spec all --mode isolated --local --nsec-file "$run/audit-key" --json)
+printf '%q ' "${cmd[@]}" >&2; echo >&2
+rc=0
+managed "${cmd[@]}" >"$run/audit.json" || rc=$?
+cat "$run/audit.json"
+python3 - "$run/audit.json" "$rc" >&2 <<'PY' || :
+import json, sys
+print('audit exit:', sys.argv[2])
+try:
+    result = json.load(open(sys.argv[1]))
+except ValueError:
+    print('audit produced no valid JSON')
+    raise SystemExit(1)
+for spec in result['specs']:
+    print(spec['id'], *(f'{k}={v}' for k, v in spec['counts'].items()))
+    for test in spec['tests']:
+        if test['outcome'] != 'pass':
+            print(test['outcome'], test['id'], test.get('failure', test.get('skip_reason', '')))
+PY
+exit "$rc"

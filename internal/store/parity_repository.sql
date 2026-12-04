@@ -108,6 +108,23 @@ CREATE TABLE IF NOT EXISTS grasp06_submissions (
 );
 CREATE INDEX IF NOT EXISTS grasp06_scratch ON grasp06_submissions(submitter,identifier,phase);
 CREATE INDEX IF NOT EXISTS grasp06_expiry ON grasp06_submissions(phase,expires_at);
+-- Unsigned candidates compete only within bounded scratch quota, never for
+-- the signed submission's event ID binding.
+CREATE TABLE IF NOT EXISTS grasp06_candidates (
+    stage_key TEXT NOT NULL PRIMARY KEY,
+    event_id TEXT NOT NULL,
+    submitter TEXT NOT NULL,
+    identifier TEXT NOT NULL,
+    "commit" TEXT NOT NULL,
+    expires_at BIGINT NOT NULL,
+    UNIQUE (submitter,identifier,event_id,"commit")
+);
+CREATE INDEX IF NOT EXISTS grasp06_candidate_expiry ON grasp06_candidates(expires_at);
+CREATE TABLE IF NOT EXISTS grasp06_admissions (event_id TEXT NOT NULL PRIMARY KEY);
+INSERT OR IGNORE INTO grasp06_admissions SELECT event_id FROM grasp06_submissions WHERE target_coordinate IS NOT NULL;
+INSERT OR IGNORE INTO grasp06_candidates (stage_key,event_id,submitter,identifier,"commit",expires_at)
+ SELECT event_id,event_id,submitter,identifier,"commit",expires_at FROM grasp06_submissions WHERE phase='staged' AND target_coordinate IS NULL;
+DELETE FROM grasp06_submissions WHERE target_coordinate IS NULL AND phase IN ('staged','expired');
 CREATE TABLE IF NOT EXISTS blossom_refs (
     event_id TEXT NOT NULL,
     digest TEXT NOT NULL,

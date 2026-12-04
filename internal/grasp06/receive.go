@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strconv"
+	"strings"
 	"time"
 
 	"fiatjaf.com/nostr"
@@ -38,17 +39,6 @@ while IFS=' ' read -r old new ref; do
 done
 `
 
-func (s *Service) reserve(bytes int64) (func(), error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	n := 2*bytes + (256 << 10)
-	if _, err := proactivesync.GitDiskUsage(s.root, s.maxDisk-s.reserved-n); err != nil {
-		return nil, errQuota
-	}
-	s.reserved += n
-	return func() { s.mu.Lock(); defer s.mu.Unlock(); s.reserved -= n }, nil
-}
-
 func (s *Service) receive(ctx context.Context, w http.ResponseWriter, r *http.Request, sc scope) {
 	if r.Header.Get("Content-Encoding") != "" {
 		http.Error(w, "unsupported Git receive encoding", 415)
@@ -70,7 +60,7 @@ func (s *Service) receive(ctx context.Context, w http.ResponseWriter, r *http.Re
 		http.Error(w, "submission cleanup unavailable", 503)
 		return
 	}
-	release, err := s.reserve(limit)
+	release, err := s.reserve(roundBlocks(limit+1, s.blockSize)+s.blockSize, 1)
 	if err != nil {
 		http.Error(w, "submission disk quota exhausted", 507)
 		return
@@ -88,6 +78,31 @@ func (s *Service) receive(ctx context.Context, w http.ResponseWriter, r *http.Re
 		return
 	}
 	defer discard(spool)
+	cmd, pack, objects, err := inspectReceive(spool, s.maxRefs)
+	if err != nil {
+		status := 400
+		if errors.Is(err, errQuota) {
+			status = 413
+		}
+		http.Error(w, "submission command or pack limit exceeded", status)
+		return
+	}
+	if len(cmd.refs) == 0 {
+		return
+	}
+	for ref, tip := range cmd.refs {
+		id, ok := strings.CutPrefix(ref, refPrefix)
+		if !ok || !fullHex(id, 64) || strings.Trim(tip, "0") == "" {
+			writeReceiveReport(w, cmd, "only commit pushes to refs/nostr/<event-id> are allowed")
+			return
+		}
+	}
+	maxFile, releaseGit, err := s.acquireReceive(pack, objects, len(cmd.refs))
+	if err != nil {
+		http.Error(w, "submission disk quota exhausted", 507)
+		return
+	}
+	defer func() { releaseGit() }()
 	scratch, err := os.MkdirTemp(s.incoming(), "receive-")
 	if err != nil {
 		http.Error(w, "submission quarantine unavailable", 503)
@@ -107,25 +122,31 @@ func (s *Service) receive(ctx context.Context, w http.ResponseWriter, r *http.Re
 		http.Error(w, "submission quarantine unavailable", 503)
 		return
 	}
-	out, err := proactivesync.RunLocalGit(ctx, s.logger, scratch, spool, nil, gitOutput,
-		"-c", "receive.fsckObjects=true", "-c", "receive.denyDeletes=true", "-c", "receive.unpackLimit=1",
-		"-c", "receive.maxInputSize="+strconv.FormatInt(s.maxPush, 10), "receive-pack", "--stateless-rpc", ".")
+	args := append(append([]string(nil), packedOnly...), "-c", "receive.fsckObjects=true", "-c", "receive.denyDeletes=true", "-c", "receive.unpackLimit=1", "-c", "receive.maxInputSize="+strconv.FormatInt(max(pack, 1), 10), "receive-pack", "--stateless-rpc", ".")
+	_, err = proactivesync.RunLimitedLocalGit(ctx, s.logger, scratch, spool, gitOutput, maxFile, args...)
 	if err != nil {
 		http.Error(w, "submission Git receive refused", 400)
 		return
 	}
 	refs, err := s.refs(ctx, scratch)
-	if err == nil && len(refs) > 0 {
+	if err == nil {
+		for ref, tip := range cmd.refs {
+			if refs[strings.TrimPrefix(ref, refPrefix)] != tip {
+				writeReceiveReport(w, cmd, "submission Git receive refused")
+				return
+			}
+		}
 		discard(spool)
 		release()
 		release = func() {}
+		releaseGit()
+		releaseGit = func() {}
 		err = s.record(ctx, sc, scratch, refs)
 	}
 	if errors.Is(err, ErrBinding) {
 		// This is a semantic ref refusal, not a broken HTTP transport.
 		// Discard the quarantine's success report and never publish its refs.
-		w.Header().Set("Content-Type", "application/x-git-receive-pack-result")
-		writeRefusal(w, out, refs)
+		writeReceiveReport(w, cmd, "submission does not match signed author, clone or commit")
 		return
 	}
 	if err != nil {
@@ -136,14 +157,14 @@ func (s *Service) receive(ctx context.Context, w http.ResponseWriter, r *http.Re
 		http.Error(w, "submission could not be staged", status)
 		return
 	}
-	w.Header().Set("Content-Type", "application/x-git-receive-pack-result")
-	_, _ = w.Write(out)
+	writeReceiveReport(w, cmd, "")
 }
 
-// receive-pack negotiated capabilities in quarantine. Preserve its sideband
-// framing, if any, while replacing the unpublished success report.
-func writeRefusal(w io.Writer, original []byte, refs map[string]string) {
-	sideband := len(original) >= 5 && original[4] >= 1 && original[4] <= 3
+// Only bridge-generated statuses go on the wire. Git's diagnostics may
+// contain local paths; neither stdout sidebands nor stderr are forwarded.
+func writeReceiveReport(w http.ResponseWriter, cmd receiveCommands, reason string) {
+	w.Header().Set("Content-Type", "application/x-git-receive-pack-result")
+	sideband := cmd.sideband
 	line := func(payload string) {
 		packet := fmt.Sprintf("%04x%s", len(payload)+4, payload)
 		if sideband {
@@ -153,8 +174,12 @@ func writeRefusal(w io.Writer, original []byte, refs map[string]string) {
 		}
 	}
 	line("unpack ok\n")
-	for _, id := range slices.Sorted(maps.Keys(refs)) {
-		line("ng " + refPrefix + id + " submission does not match signed author, clone or commit\n")
+	for _, ref := range slices.Sorted(maps.Keys(cmd.refs)) {
+		if reason == "" {
+			line("ok " + ref + "\n")
+		} else {
+			line("ng " + ref + " " + reason + "\n")
+		}
 	}
 	if sideband {
 		_, _ = io.WriteString(w, "0009\x010000")
@@ -168,21 +193,41 @@ func (s *Service) record(ctx context.Context, sc scope, scratch string, refs map
 	if _, err = s.cleanup(ctx, false); err != nil {
 		return err
 	}
+	if _, err := s.repo(sc, false); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return ErrBinding
+	}
 	existing, err := s.ledger.Submissions(ctx, sc.owner, sc.identifier)
 	if err != nil {
 		return err
 	}
+	candidates, err := s.ledger.SubmissionCandidates(ctx, sc.owner, sc.identifier)
+	if err != nil {
+		return err
+	}
+	used := len(candidates)
+	for _, r := range existing {
+		if r.Phase == "active" || r.Phase == "promoting" {
+			used++
+		}
+	}
 	now := s.now()
-	var add []store.Submission
+	var add []store.SubmissionCandidate
 	for id, tip := range refs {
 		prior, err := s.ledger.Submission(ctx, id)
 		if err == nil {
 			if prior.Phase == "expired" || prior.Submitter != sc.owner || prior.Identifier != sc.identifier || prior.Commit != tip {
 				return ErrBinding
 			}
-			continue
+			if prior.Phase != "staged" {
+				continue
+			}
+		} else if !errors.Is(err, sql.ErrNoRows) {
+			return err
 		}
-		if !errors.Is(err, sql.ErrNoRows) {
+		c := candidate(sc, id, tip)
+		if _, err := s.ledger.SubmissionCandidate(ctx, c); err == nil {
+			continue
+		} else if !errors.Is(err, sql.ErrNoRows) {
 			return err
 		}
 		a, err := s.ledger.Admission(ctx, id)
@@ -198,9 +243,10 @@ func (s *Service) record(ctx context.Context, sc scope, scratch string, refs map
 		} else if !errors.Is(err, sql.ErrNoRows) {
 			return err
 		}
-		add = append(add, store.Submission{ID: id, Submitter: sc.owner, Identifier: sc.identifier, Commit: tip, Expires: now.Add(StagingLifetime)})
+		c.Expires = now.Add(StagingLifetime)
+		add = append(add, c)
 	}
-	if len(existing)+len(add) > s.maxRefs {
+	if used+len(add) > s.maxRefs {
 		return errQuota
 	}
 	var created []string
@@ -212,14 +258,11 @@ func (s *Service) record(ctx context.Context, sc scope, scratch string, refs map
 		}
 	}()
 	for _, row := range add {
-		total, e := proactivesync.GitDiskUsage(s.root, s.maxDisk-s.reserved)
+		limit, e := s.transferLimitLocked(false)
 		if e != nil {
-			return errQuota
+			return e
 		}
-		if _, e = proactivesync.GitDiskUsage(scratch, s.maxDisk-s.reserved-total); e != nil {
-			return errQuota
-		}
-		path := s.stage(row.ID)
+		path := s.stage(row.Key)
 		if e = os.RemoveAll(path); e != nil {
 			return e
 		} // an unjournaled interrupted receive
@@ -231,18 +274,18 @@ func (s *Service) record(ctx context.Context, sc scope, scratch string, refs map
 		if e = s.init(ctx, path); e != nil {
 			return e
 		}
-		if e = s.transfer(ctx, scratch, path, ref, row.Commit); e != nil {
+		if e = s.transferWithLimit(ctx, scratch, path, ref, row.Commit, limit); e != nil {
 			return e
 		}
 		if e = s.setRef(ctx, path, ref, row.Commit); e != nil {
 			return e
 		}
 	}
-	if _, e := proactivesync.GitDiskUsage(s.root, s.maxDisk-s.reserved); e != nil {
+	if _, _, e := s.roomLocked(false); e != nil {
 		return errQuota
 	}
 	if len(add) > 0 {
-		if err = s.ledger.StageSubmissions(ctx, add, now); err != nil {
+		if err = s.ledger.StageCandidates(ctx, add); err != nil {
 			return err
 		}
 		s.Wake()
