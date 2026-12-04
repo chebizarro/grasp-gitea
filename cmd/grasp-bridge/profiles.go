@@ -3,6 +3,8 @@ package main
 import (
 	"slices"
 	"sync/atomic"
+
+	"github.com/sharegap/grasp-gitea/internal/graspprivate"
 )
 
 // profileRegistry is boot wiring plus runtime worker readiness, not an
@@ -12,6 +14,7 @@ type profileRegistry struct {
 	git     atomic.Bool
 	mailbox atomic.Bool
 	archive atomic.Bool
+	private *graspprivate.Gate // assigned before any private listener is served
 }
 
 func (p *profileRegistry) relayReady(live, retained bool) {

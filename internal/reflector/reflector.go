@@ -72,6 +72,7 @@ type Reflector struct {
 	repositoriesDir         string
 	logger                  *slog.Logger
 	statusSyncEnabled       bool
+	localStatusAuthority    func(context.Context, store.Mapping, nostr.PubKey) (bool, error)
 	patchRejectionPublisher PatchRejectionPublisher
 	validateGitCloneURL     func(context.Context, string) error
 }
@@ -91,6 +92,11 @@ func New(st Store, g GiteaClient, repositoriesDir string, logger *slog.Logger) *
 
 func (r *Reflector) SetParityGitGate(gate func(context.Context, nostr.Event, store.Mapping, func() error) (bool, error)) {
 	r.parityGitGate = gate
+}
+
+// SetLocalStatusAuthority disables relay fallback for private reflection.
+func (r *Reflector) SetLocalStatusAuthority(resolve func(context.Context, store.Mapping, nostr.PubKey) (bool, error)) {
+	r.localStatusAuthority = resolve
 }
 
 func (r *Reflector) SetStatusSyncEnabled(enabled bool) {
@@ -373,6 +379,10 @@ func (r *Reflector) issueStatusAuthorized(ctx context.Context, mapping store.Map
 	}
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return false, fmt.Errorf("lookup issue root author: %w", err)
+	}
+
+	if r.localStatusAuthority != nil {
+		return r.localStatusAuthority(ctx, mapping, ev.PubKey)
 	}
 
 	var ownerAnnouncement nostr.Event

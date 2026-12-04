@@ -33,6 +33,8 @@ const (
 )
 
 type Server struct {
+	private                 *privateBoundary
+	privateRequired         bool
 	pendingGit              func(http.ResponseWriter, *http.Request, string, string, string) bool
 	provisioner             *provisioner.Service
 	publisher               *publisher.Service
@@ -66,6 +68,7 @@ func New(cfg config.Config, provisionerSvc *provisioner.Service, publisherSvc *p
 		logger = slog.New(slog.DiscardHandler)
 	}
 	s := &Server{
+		privateRequired:         cfg.GRASP08Enabled,
 		provisioner:             provisionerSvc,
 		publisher:               publisherSvc,
 		store:                   st,
@@ -191,6 +194,12 @@ func (s *Server) Handler() http.Handler {
 
 	mux.HandleFunc("/", s.rootHandler)
 
+	if s.private != nil {
+		return s.privateIngress(mux)
+	}
+	if s.privateRequired {
+		return http.HandlerFunc(http.NotFound)
+	}
 	return mux
 }
 

@@ -467,9 +467,13 @@ func (c *Client) RemoveCollaborator(ctx context.Context, owner, repo, user strin
 // CreateRepo creates a new repository and fails if org/repo already exists.
 // Use this when no durable ownership link exists for the repository.
 func (c *Client) CreateRepo(ctx context.Context, org string, repo string) (Repository, error) {
+	return c.CreateRepoWithVisibility(ctx, org, repo, false)
+}
+
+func (c *Client) CreateRepoWithVisibility(ctx context.Context, org, repo string, private bool) (Repository, error) {
 	body := map[string]any{
 		"name":      repo,
-		"private":   false,
+		"private":   private,
 		"auto_init": false,
 	}
 	resp, err := c.doJSON(ctx, http.MethodPost, "/api/v1/orgs/"+url.PathEscape(org)+"/repos", body)
@@ -489,6 +493,10 @@ func (c *Client) CreateRepo(ctx context.Context, org string, repo string) (Repos
 // EnsureRepo is idempotent and may accept an existing repository. Callers must
 // use it only after a durable ownership link has been established.
 func (c *Client) EnsureRepo(ctx context.Context, org string, repo string) (Repository, error) {
+	return c.EnsureRepoWithVisibility(ctx, org, repo, false)
+}
+
+func (c *Client) EnsureRepoWithVisibility(ctx context.Context, org, repo string, private bool) (Repository, error) {
 	existing, err := c.GetRepo(ctx, org, repo)
 	if err == nil {
 		return existing, nil
@@ -499,7 +507,7 @@ func (c *Client) EnsureRepo(ctx context.Context, org string, repo string) (Repos
 
 	body := map[string]any{
 		"name":      repo,
-		"private":   false,
+		"private":   private,
 		"auto_init": false,
 	}
 	resp, err := c.doJSON(ctx, http.MethodPost, "/api/v1/orgs/"+url.PathEscape(org)+"/repos", body)

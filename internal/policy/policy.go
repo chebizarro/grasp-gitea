@@ -158,6 +158,17 @@ type Snapshot struct {
 	EnvSeedImport          *EnvSeedImport
 }
 
+// RequireGuardedRepositoryIngress is shared by boot and live policy validation.
+func RequireGuardedRepositoryIngress(cfg config.Config, enabled bool) error {
+	if !enabled && cfg.GRASP08Enabled {
+		return errors.New("full_proxy.enabled is required for GRASP-08 private ingress")
+	}
+	if !enabled && cfg.GRASP05Enabled {
+		return errors.New("full_proxy.enabled is required for GRASP-05 read-only repository administration")
+	}
+	return nil
+}
+
 // Store owns persistence and atomically publishes validated snapshots.
 type Store struct {
 	current  atomic.Pointer[Snapshot]
@@ -370,8 +381,8 @@ func (s *Store) validate(doc Document) error {
 	if doc.ProfileSync.Enabled && s.boot.GiteaAdminUser == "" {
 		return errors.New("profile_sync.enabled requires immutable GITEA_ADMIN_USER")
 	}
-	if s.boot.GRASP05Enabled && !doc.FullProxy.Enabled {
-		return errors.New("full_proxy.enabled is required for GRASP-05 read-only repository administration")
+	if err := RequireGuardedRepositoryIngress(s.boot, doc.FullProxy.Enabled); err != nil {
+		return err
 	}
 	if s.boot.BridgeTokensEnabled && !doc.FullProxy.Enabled {
 		return errors.New("full_proxy.enabled is required while bridge tokens are enabled")

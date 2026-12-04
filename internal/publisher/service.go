@@ -36,6 +36,8 @@ type Service struct {
 	logger              *slog.Logger
 	repositoriesDir     string
 	relayURLs           []string
+	privatePublish      func(context.Context, nostr.Event) error
+	privateRead         func(context.Context, nostr.ID) (*nostr.Event, error)
 	additionalRelayURLs []string
 
 	bridgeSigner      ServerSigner
@@ -524,7 +526,15 @@ func (s *Service) SetPolicyStore(store *policy.Store) {
 	s.policy = store
 }
 
+// SetPrivateRelay selects local admission and disables all network fallback.
+func (s *Service) SetPrivateRelay(publish func(context.Context, nostr.Event) error, read func(context.Context, nostr.ID) (*nostr.Event, error)) {
+	s.privatePublish, s.privateRead = publish, read
+}
+
 func (s *Service) currentRelayURLs() []string {
+	if s.privatePublish != nil {
+		return nil
+	}
 	if snapshot := s.policy.Current(); snapshot != nil {
 		urls := append([]string(nil), snapshot.RelayURLs...)
 		if snapshot.EmbeddedRelay {
@@ -559,6 +569,13 @@ func appendUnique(urls []string, additions ...string) []string {
 // (nil, nil) when the event is not found on any relay (a normal condition,
 // not an error), and a non-nil error only when no relay could be queried.
 func (s *Service) FetchEvent(ctx context.Context, id string) (*nostr.Event, error) {
+	if s.privateRead != nil {
+		eid, err := nostr.IDFromHex(id)
+		if err != nil {
+			return nil, err
+		}
+		return s.privateRead(ctx, eid)
+	}
 	relayURLs := s.currentRelayURLs()
 	if len(relayURLs) == 0 {
 		return nil, fmt.Errorf("no relay URLs configured")
@@ -601,6 +618,9 @@ func (s *Service) FetchEvent(ctx context.Context, id string) (*nostr.Event, erro
 // publishToRelays publishes an event to all configured relays.
 // Returns an error only if no relay accepted the event.
 func (s *Service) publishToRelays(ctx context.Context, ev *nostr.Event) error {
+	if s.privatePublish != nil {
+		return s.privatePublish(ctx, *ev)
+	}
 	relayURLs := s.currentRelayURLs()
 	if len(relayURLs) == 0 {
 		return fmt.Errorf("no relay URLs configured")

@@ -335,7 +335,7 @@ func (s *Service) provisionFromAnnouncement(ctx context.Context, npub string, pu
 	collaboratorUser := ""
 	var repo gitea.Repository
 	repoCreated := false
-	createRepo := s.gitea.CreateRepo
+	createRepo := s.createRepository
 	archivePlacement := s.cfg.GRASP05Enabled && localOnly
 	if s.cfg.GRASP05Enabled {
 		repoName = strings.ToLower(repoName)
@@ -447,7 +447,7 @@ func (s *Service) provisionFromAnnouncement(ctx context.Context, npub string, pu
 	}
 
 	if exactLinked {
-		repo, err = s.gitea.EnsureRepo(ctx, orgName, repoName)
+		repo, err = s.gitea.EnsureRepoWithVisibility(ctx, orgName, repoName, s.cfg.GRASP08Enabled)
 		if err != nil {
 			return fmt.Errorf("ensure linked repo %s/%s: %w", orgName, repoName, err)
 		}
@@ -484,6 +484,9 @@ func (s *Service) provisionFromAnnouncement(ctx context.Context, npub string, pu
 	}
 	if err := s.withPlacementKey(mapping.Npub, mapping.RepoID, func() error { return s.store.UpsertMapping(ctx, mapping) }); err != nil {
 		return fmt.Errorf("save mapping: %w", err)
+	}
+	if err := s.sealPrivateRepository(ctx, orgName, repoName, repo); err != nil {
+		return err
 	}
 	// Persist the immutable ID first so a failed PATCH can retry safely.
 	// The pending lifecycle and physical reservation still deny exposure.
@@ -759,6 +762,9 @@ func getTagValue(tags nostr.Tags, key string) string {
 // serviceRelayURL returns the relay URL announcements must advertise: the
 // canonical GRASP relay origin when configured, otherwise the hook relay.
 func (s *Service) serviceRelayURL() string {
+	if s.cfg.GRASP08Enabled {
+		return s.cfg.GraspRelayURL // private transport identity is fixed at boot
+	}
 	graspRelayURL, hookRelayURL := s.cfg.GraspRelayURL, s.cfg.HookRelayURL
 	if snapshot := s.policy.Current(); snapshot != nil {
 		graspRelayURL, hookRelayURL = snapshot.GraspRelayURL, snapshot.HookRelayURL

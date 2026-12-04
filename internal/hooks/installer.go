@@ -37,11 +37,14 @@ type Installer struct {
 	hookRelayURL     string
 	policy           *policy.Store
 	archiveAccess    bool
+	privateMode      bool
 }
 
 func (i *Installer) SetPolicyStore(store *policy.Store) { i.policy = store }
 
 func (i *Installer) SetArchiveAccess(enabled bool) { i.archiveAccess = enabled }
+
+func (i *Installer) SetPrivateMode(enabled bool) { i.privateMode = enabled }
 
 func (i *Installer) relayURL() string {
 	if snapshot := i.policy.Current(); snapshot != nil && snapshot.HookRelayURL != "" {
@@ -120,6 +123,9 @@ func (i *Installer) renderHook(npub, repoID string, migrationAware bool) (string
 	}
 	if i.archiveAccess {
 		guard += archiveHookExport
+	}
+	if i.privateMode {
+		guard += "export GRASP_HOOK_PRIVATE_MODE=1\n"
 	}
 	return fmt.Sprintf("#!/bin/sh\n%sexport GRASP_HOOK_RELAY_URL='%s'\nexport GRASP_REPO_NPUB='%s'\nexport GRASP_REPO_ID='%s'\nexec '%s' \"$@\"\n", guard, hookRelayURL, npub, repoID, i.hookBinaryPath), nil
 }

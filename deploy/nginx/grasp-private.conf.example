@@ -1,0 +1,55 @@
+# GRASP-08: use this instead of the public/native Gitea vhost. No route
+# proxies directly to Gitea. Run this edge in the bridge/backend namespace.
+# Set LISTEN=127.0.0.1:8090; GITEA_URL=http://127.0.0.1:3000.
+# The backend must bind only loopback and have all Git SSH access disabled.
+
+map $http_upgrade $grasp_private_upgrade {
+    default "";
+    ~*^websocket$ upgrade;
+}
+
+server {
+    listen 443 ssl;
+    server_name private.example.net;
+    ssl_certificate     /etc/nginx/tls/private.fullchain.pem;
+    ssl_certificate_key /etc/nginx/tls/private.key;
+    access_log off;
+
+    location / {
+        proxy_pass http://127.0.0.1:8090;
+        proxy_http_version 1.1;
+        proxy_set_header Host private.example.net;
+        proxy_set_header X-Forwarded-Proto https;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection $grasp_private_upgrade;
+        proxy_set_header X-Grasp-Operator "";
+        proxy_set_header X-Grasp-Public 1;
+        proxy_set_header Cookie "";
+        proxy_buffering off;
+        proxy_request_buffering off;
+        proxy_read_timeout 300s;
+        client_max_body_size 0;
+    }
+}
+
+server {
+    listen 443 ssl;
+    server_name private-operator.example.net;
+    ssl_certificate     /etc/nginx/tls/operator.fullchain.pem;
+    ssl_certificate_key /etc/nginx/tls/operator.key;
+    ssl_client_certificate /etc/nginx/tls/operator-client-ca.pem;
+    ssl_verify_client on;
+    access_log off;
+
+    location / {
+        proxy_pass http://127.0.0.1:8090;
+        proxy_http_version 1.1;
+        proxy_set_header Host private-operator.example.net;
+        proxy_set_header X-Forwarded-Proto https;
+        proxy_set_header X-Grasp-Public "";
+        # Root-owned include containing:
+        # proxy_set_header X-Grasp-Operator "<GRASP_EDGE_SHARED_SECRET>";
+        include /etc/nginx/secrets/grasp-private-operator.conf;
+        proxy_request_buffering off;
+    }
+}

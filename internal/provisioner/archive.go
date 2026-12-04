@@ -30,7 +30,7 @@ func (s *Service) createParityRepository(ctx context.Context, owner, name, coord
 	if err := archiveplacement.Reserve(dir, owner, name, coordinate); err != nil {
 		return gitea.Repository{}, err
 	}
-	repo, err := s.gitea.CreateRepo(ctx, owner, name)
+	repo, err := s.createRepository(ctx, owner, name)
 	var response *gitea.HTTPError
 	if errors.As(err, &response) && response.StatusCode == 409 {
 		err = errors.Join(err, archiveplacement.Release(dir, owner, name, coordinate))
@@ -76,6 +76,9 @@ func (s *Service) ApplyArchiveTransition(ctx context.Context, a store.AdmissionR
 	}
 	if repo.ID != m.GiteaRepoID {
 		return errors.New("Gitea repository identity changed")
+	}
+	if err := s.sealPrivateRepository(ctx, m.Owner, m.RepoName, repo); err != nil {
+		return err
 	}
 	sealID := archiveSealID(a.Coordinate, m.GiteaRepoID)
 	if want {

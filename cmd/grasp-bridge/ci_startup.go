@@ -219,6 +219,7 @@ func openCISecretInbox(cfg config.Config, intake *graspci.Coordinator, ledger *s
 type ciRelayDialer struct {
 	remote, local *relay.Client
 	localEndpoint string
+	privateRemote func(context.Context, string) (*relay.Session, error)
 }
 
 func (d ciRelayDialer) Connect(ctx context.Context, endpoint string) (*relay.Session, error) {
@@ -228,6 +229,9 @@ func (d ciRelayDialer) Connect(ctx context.Context, endpoint string) (*relay.Ses
 	}
 	if d.local != nil && normalized == d.localEndpoint {
 		return d.local.Connect(ctx, normalized)
+	}
+	if d.privateRemote != nil {
+		return d.privateRemote(ctx, normalized)
 	}
 	return d.remote.Connect(ctx, normalized)
 }
