@@ -91,14 +91,14 @@ func (s *SQLiteStore) AdmissionIntents(ctx context.Context) ([]AdmissionRecord, 
 // WriteAdmission atomically records a hold or an intent and the associated
 // visibility suppression. The caller owns the LMDB writer until finalization.
 func (s *SQLiteStore) WriteAdmission(ctx context.Context, a AdmissionRecord, hold *PurgatoryEvent, suppress []string, hydrateAt ...time.Time) error {
-	return s.writeAdmission(ctx, a, hold, suppress, false, hydrateAt...)
+	return s.writeAdmission(ctx, a, hold, suppress, false, 0, hydrateAt...)
 }
 
 func (s *SQLiteStore) WriteSubmissionAdmission(ctx context.Context, a AdmissionRecord, hold *PurgatoryEvent) error {
-	return s.writeAdmission(ctx, a, hold, nil, true)
+	return s.writeAdmission(ctx, a, hold, nil, true, 0)
 }
 
-func (s *SQLiteStore) writeAdmission(ctx context.Context, a AdmissionRecord, hold *PurgatoryEvent, suppress []string, submission bool, hydrateAt ...time.Time) (err error) {
+func (s *SQLiteStore) writeAdmission(ctx context.Context, a AdmissionRecord, hold *PurgatoryEvent, suppress []string, submission bool, historyUntil int64, hydrateAt ...time.Time) (err error) {
 	defer func() { err = retryableAdmissionStorage(err) }()
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -171,6 +171,11 @@ func (s *SQLiteStore) writeAdmission(ctx context.Context, a AdmissionRecord, hol
 		}
 	}
 	for _, id := range suppress {
+		if historyUntil != 0 {
+			if err := captureLifecyclePredecessor(ctx, tx, id, historyUntil); err != nil {
+				return err
+			}
+		}
 		r, err := tx.ExecContext(ctx, `UPDATE repo_event_index SET visible=FALSE WHERE event_id=? AND visible`, id)
 		if err != nil {
 			return err

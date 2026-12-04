@@ -177,6 +177,9 @@ func (c *Config) validateParitySettings() error {
 	if (p.GRASP03Enabled || p.GRASP05Enabled || p.GRASP06Enabled || p.GRASP08Enabled) && !p.GRASP02Enabled {
 		return fmt.Errorf("GRASP03_ENABLED, GRASP05_ENABLED, GRASP06_ENABLED and GRASP08_ENABLED require GRASP02_ENABLED")
 	}
+	if p.GRASPLifecycleEnabled && !p.GRASP02Enabled {
+		return fmt.Errorf("GRASP_LIFECYCLE_ENABLED requires GRASP02_ENABLED")
+	}
 	if p.GRASP06Enabled && p.GRASP08Enabled {
 		return fmt.Errorf("GRASP06_ENABLED cannot be combined with GRASP08_ENABLED")
 	}

@@ -104,6 +104,18 @@ func TestParityDependencyAndBuildGates(t *testing.T) {
 	}
 }
 
+func TestLifecycleRequiresGRASP02(t *testing.T) {
+	parityTestEnv(t)
+	t.Setenv("GRASP_LIFECYCLE_ENABLED", "true")
+	want := "requires build tag 'full'"
+	if parityFullBuild {
+		want = "GRASP_LIFECYCLE_ENABLED requires GRASP02_ENABLED"
+	}
+	if _, err := Load(); err == nil || !strings.Contains(err.Error(), want) {
+		t.Fatalf("expected %q, got %v", want, err)
+	}
+}
+
 func TestParityPRSRejectsWritableAncestor(t *testing.T) {
 	base, err := filepath.EvalSymlinks(t.TempDir())
 	if err != nil {

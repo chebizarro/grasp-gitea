@@ -6,6 +6,7 @@ import (
 	"errors"
 	"path/filepath"
 	"testing"
+	"time"
 )
 
 func TestLifecycleIntentDeadlinesSurviveRestart(t *testing.T) {
@@ -147,6 +148,37 @@ func TestLifecycleIntentSuppressesBeforeBackendEffects(t *testing.T) {
 	intent, err := st.Admission(ctx, request.ID)
 	if err != nil || intent.Phase != "intent" {
 		t.Fatalf("deletion journal: %v, %v", intent.Phase, err)
+	}
+}
+
+func TestLifecycleHistoryCapturesBeforeReplacement(t *testing.T) {
+	ctx := context.Background()
+	st, err := Open(filepath.Join(t.TempDir(), "lifecycle.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	old := AdmissionRecord{ID: "old", Coordinate: "30617:owner:repo", Kind: 30618, Created: 80, Raw: []byte("old signed state"), Phase: "intent", Origin: "client", Parents: "[]"}
+	if err := st.WriteAdmission(ctx, old, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.FinishAdmission(ctx, old, false); err != nil {
+		t.Fatal(err)
+	}
+	next := old
+	next.ID, next.Coordinate, next.Created, next.Received = "new", "30617:other:repo", 90, 100
+	deadline := time.UnixMilli(200)
+	if err := st.WriteAdmissionWithHistory(ctx, next, []string{old.ID}, deadline); err != nil {
+		t.Fatal(err)
+	}
+	if _, visible, err := st.AdmissionVisibility(ctx, old.ID); visible || err != nil {
+		t.Fatalf("old state visibility: %v, %v", visible, err)
+	}
+	if got, err := st.LifecycleHistory(ctx, old.Coordinate, old.Kind, deadline.Add(-time.Millisecond), 10); len(got) != 1 || err != nil || got[0].ID != old.ID || string(got[0].Raw) != string(old.Raw) {
+		t.Fatalf("history: %+v, %v", got, err)
+	}
+	if got, err := st.LifecycleHistory(ctx, old.Coordinate, old.Kind, deadline, 10); len(got) != 0 || err != nil {
+		t.Fatalf("expired history: %+v, %v", got, err)
 	}
 }
 
