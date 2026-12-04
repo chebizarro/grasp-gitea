@@ -7,26 +7,25 @@ import (
 	"time"
 )
 
-var ErrBlossomQuota = errors.New("keeper pool quota exhausted")
+var (
+	ErrBlossomQuota   = errors.New("keeper pool quota exhausted")
+	ErrBlossomPending = errors.New("keeper pending reference limit exhausted")
+)
+
+const MaxBlossomPendingPerCoordinate = 256
+const MaxBlossomPendingGlobal = 8192
 
 type BlossomBlob struct {
-	Digest, State  string
-	Size, Attempts int64
+	Digest, State            string
+	Size, Attempts, Revision int64
 }
 type BlossomRef struct{ EventID, Coordinate, Pool string }
 type BlossomQuotas struct{ Member, NonMember int64 }
 
-func (q BlossomQuotas) limit(pool string) int64 {
-	if pool == "member" {
-		return q.Member
-	}
-	return q.NonMember
-}
-
 // BlossomTrack adds an idempotent reason. A pending, never verified digest
 // has size zero and does not consume quota. Verified shared bytes do not need
 // to be downloaded again to accept another reason.
-func (s *SQLiteStore) BlossomTrack(ctx context.Context, digest string, ref BlossomRef, q BlossomQuotas, received int64, now time.Time) error {
+func (s *SQLiteStore) BlossomTrack(ctx context.Context, digest string, ref BlossomRef, received int64, now time.Time, hasClaim bool) error {
 	tx, err := s.db.BeginTx(ctx, nil) // SQLite's configured immediate transaction
 	if err != nil {
 		return err
@@ -35,82 +34,46 @@ func (s *SQLiteStore) BlossomTrack(ctx context.Context, digest string, ref Bloss
 	if _, err = tx.ExecContext(ctx, `INSERT OR IGNORE INTO blossom_blobs(digest,state,last_seen_at,next_attempt_at) VALUES(?,'pending',?,?)`, digest, received, now.UnixMilli()); err != nil {
 		return err
 	}
-	var size int64
-	if err = tx.QueryRowContext(ctx, `SELECT verified_bytes FROM blossom_blobs WHERE digest=?`, digest).Scan(&size); err != nil {
+	var state string
+	var existing bool
+	if err := tx.QueryRowContext(ctx, `SELECT state, EXISTS(SELECT 1 FROM blossom_refs WHERE event_id=? AND digest=?) FROM blossom_blobs WHERE digest=?`, ref.EventID, digest, digest).Scan(&state, &existing); err != nil {
 		return err
 	}
-	result, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO blossom_refs(event_id,digest,coordinate,pool) VALUES(?,?,?,?)`, ref.EventID, digest, ref.Coordinate, ref.Pool)
+	if !existing && state != "retained" && !hasClaim {
+		var local, global int
+		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FILTER (WHERE r.coordinate=?), COUNT(*) FROM blossom_refs r JOIN blossom_blobs b ON b.digest=r.digest WHERE b.state='pending'`, ref.Coordinate).Scan(&local, &global); err != nil {
+			return err
+		}
+		if local >= MaxBlossomPendingPerCoordinate || global >= MaxBlossomPendingGlobal {
+			return ErrBlossomPending
+		}
+	}
+	result, err := tx.ExecContext(ctx, `INSERT INTO blossom_refs(event_id,digest,coordinate,pool) VALUES(?,?,?,?) ON CONFLICT(event_id,digest) DO UPDATE SET pool=excluded.pool,coordinate=excluded.coordinate WHERE blossom_refs.pool<>excluded.pool OR blossom_refs.coordinate<>excluded.coordinate`, ref.EventID, digest, ref.Coordinate, ref.Pool)
 	if err != nil {
 		return err
 	}
 	if n, err := result.RowsAffected(); err != nil || n == 0 {
 		return err
 	}
-	if size > 0 {
-		if err = blossomFit(ctx, tx, digest, ref.Pool, size, q.limit(ref.Pool)); err != nil {
-			return err
-		}
-	}
-	_, err = tx.ExecContext(ctx, `UPDATE blossom_blobs SET state=CASE WHEN state='releasing' THEN 'pending' ELSE state END,next_attempt_at=MIN(next_attempt_at,?) WHERE digest=?`, now.UnixMilli(), digest)
+	_, err = tx.ExecContext(ctx, `UPDATE blossom_blobs SET state=CASE WHEN state='releasing' THEN 'pending' ELSE state END,last_seen_at=last_seen_at+1,next_attempt_at=CASE WHEN state='releasing' OR NOT ? THEN ? ELSE next_attempt_at END WHERE digest=?`, existing, now.UnixMilli(), digest)
 	if err != nil {
 		return err
 	}
 	return tx.Commit()
 }
 
-// A mixed digest is charged to members, but reserves space in nonmembers too:
-// removing the last member edge must not overcommit or release surviving edges.
-// Shared victims cannot be evicted. A failed fit rolls back all candidate changes.
-func blossomFit(ctx context.Context, tx *sql.Tx, digest, pool string, size, limit int64) error {
-	if size > limit {
-		return ErrBlossomQuota
-	}
-	var used int64
-	if err := tx.QueryRowContext(ctx, `SELECT COALESCE(SUM(b.verified_bytes),0) FROM blossom_blobs b WHERE b.digest<>? AND EXISTS (SELECT 1 FROM blossom_refs r WHERE r.digest=b.digest AND r.pool=?)`, digest, pool).Scan(&used); err != nil {
-		return err
-	}
-	for used > limit-size {
-		var victim string
-		var bytes int64
-		err := tx.QueryRowContext(ctx, `SELECT b.digest,b.verified_bytes FROM blossom_blobs b JOIN blossom_refs r ON r.digest=b.digest WHERE b.digest<>? AND b.verified_bytes>0 AND r.pool=? AND (SELECT COUNT(*) FROM blossom_refs rr WHERE rr.digest=b.digest)=1 AND (b.last_seen_at,b.digest)<(SELECT last_seen_at,digest FROM blossom_blobs WHERE digest=?) ORDER BY b.last_seen_at,b.digest LIMIT 1`, digest, pool, digest).Scan(&victim, &bytes)
-		if errors.Is(err, sql.ErrNoRows) {
-			return ErrBlossomQuota
-		}
-		if err != nil {
-			return err
-		}
-		if _, err := tx.ExecContext(ctx, `DELETE FROM blossom_refs WHERE digest=?`, victim); err != nil {
-			return err
-		}
-		if _, err := tx.ExecContext(ctx, `UPDATE blossom_blobs SET state='releasing',next_attempt_at=0,attempts=0 WHERE digest=?`, victim); err != nil {
-			return err
-		}
-		used -= bytes
-	}
-	return nil
+func (s *SQLiteStore) BlossomVerified(ctx context.Context, digest string, size int64) error {
+	_, err := s.db.ExecContext(ctx, `UPDATE blossom_blobs SET verified_bytes=? WHERE digest=?`, size, digest)
+	return err
 }
 
-func (s *SQLiteStore) BlossomReserve(ctx context.Context, digest string, size int64, q BlossomQuotas) error {
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
-	for _, pool := range []string{"member", "nonmember"} {
-		var needed bool
-		if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM blossom_refs WHERE digest=? AND pool=?)`, digest, pool).Scan(&needed); err != nil {
-			return err
-		}
-		if needed {
-			if err := blossomFit(ctx, tx, digest, pool, size, q.limit(pool)); err != nil {
-				return err
-			}
-		}
-	}
-	if _, err := tx.ExecContext(ctx, `UPDATE blossom_blobs SET verified_bytes=? WHERE digest=?`, size, digest); err != nil {
-		return err
-	}
-	return tx.Commit()
+// BlossomCaughtUp checks the durable acknowledgement against a head read
+// after dropping the last edge. Backfill rows are never delivered to this
+// consumer; its local visibility snapshot covers them separately.
+func (s *SQLiteStore) BlossomCaughtUp(ctx context.Context, consumer string, head int64) (bool, error) {
+	var caught bool
+	err := s.db.QueryRowContext(ctx, `SELECT NOT EXISTS(SELECT 1 FROM repo_feed f JOIN repo_admission a ON a.event_id=f.event_id WHERE f.accepted_seq<=? AND f.accepted_seq>COALESCE((SELECT accepted_seq FROM repo_feed_offsets WHERE consumer=?),0) AND f.transition_id NOT LIKE 'backfill:%')`, head, consumer).Scan(&caught)
+	return caught, err
 }
 
 func (s *SQLiteStore) BlossomDrop(ctx context.Context, eventID, coordinate string) error {
@@ -122,10 +85,47 @@ func (s *SQLiteStore) BlossomDrop(ctx context.Context, eventID, coordinate strin
 	if _, err := tx.ExecContext(ctx, `UPDATE blossom_blobs SET state='releasing',next_attempt_at=0,attempts=0 WHERE digest IN (SELECT digest FROM blossom_refs WHERE event_id=? AND coordinate=?) AND NOT EXISTS (SELECT 1 FROM blossom_refs r WHERE r.digest=blossom_blobs.digest AND (r.event_id<>? OR r.coordinate<>?))`, eventID, coordinate, eventID, coordinate); err != nil {
 		return err
 	}
+	if _, err := tx.ExecContext(ctx, `UPDATE blossom_blobs SET last_seen_at=last_seen_at+1 WHERE digest IN (SELECT digest FROM blossom_refs WHERE event_id=? AND coordinate=?)`, eventID, coordinate); err != nil {
+		return err
+	}
 	if _, err := tx.ExecContext(ctx, `DELETE FROM blossom_refs WHERE event_id=? AND coordinate=?`, eventID, coordinate); err != nil {
 		return err
 	}
 	return tx.Commit()
+}
+
+func (s *SQLiteStore) BlossomCoordinateEvents(ctx context.Context, coordinate string) ([]string, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT DISTINCT event_id FROM blossom_refs WHERE coordinate=? ORDER BY event_id`, coordinate)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var ids []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		ids = append(ids, id)
+	}
+	return ids, rows.Err()
+}
+
+func (s *SQLiteStore) BlossomEventDigests(ctx context.Context, eventID, coordinate string) ([]string, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT digest FROM blossom_refs WHERE event_id=? AND coordinate=?`, eventID, coordinate)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var digests []string
+	for rows.Next() {
+		var d string
+		if err := rows.Scan(&d); err != nil {
+			return nil, err
+		}
+		digests = append(digests, d)
+	}
+	return digests, rows.Err()
 }
 
 func (s *SQLiteStore) BlossomRefs(ctx context.Context, digest string) ([]BlossomRef, error) {
@@ -146,7 +146,7 @@ func (s *SQLiteStore) BlossomRefs(ctx context.Context, digest string) ([]Blossom
 }
 
 func (s *SQLiteStore) BlossomIndex(ctx context.Context) ([]BlossomBlob, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT digest,state,verified_bytes,attempts FROM blossom_blobs ORDER BY digest`)
+	rows, err := s.db.QueryContext(ctx, `SELECT digest,state,verified_bytes,attempts,last_seen_at FROM blossom_blobs ORDER BY digest`)
 	if err != nil {
 		return nil, err
 	}
@@ -154,7 +154,7 @@ func (s *SQLiteStore) BlossomIndex(ctx context.Context) ([]BlossomBlob, error) {
 	var blobs []BlossomBlob
 	for rows.Next() {
 		var b BlossomBlob
-		if err := rows.Scan(&b.Digest, &b.State, &b.Size, &b.Attempts); err != nil {
+		if err := rows.Scan(&b.Digest, &b.State, &b.Size, &b.Attempts, &b.Revision); err != nil {
 			return nil, err
 		}
 		blobs = append(blobs, b)
@@ -164,7 +164,7 @@ func (s *SQLiteStore) BlossomIndex(ctx context.Context) ([]BlossomBlob, error) {
 
 func (s *SQLiteStore) BlossomNext(ctx context.Context, now time.Time) (BlossomBlob, bool, error) {
 	var b BlossomBlob
-	err := s.db.QueryRowContext(ctx, `SELECT digest,state,verified_bytes,attempts FROM blossom_blobs WHERE state<>'retained' AND next_attempt_at<=? ORDER BY next_attempt_at,digest LIMIT 1`, now.UnixMilli()).Scan(&b.Digest, &b.State, &b.Size, &b.Attempts)
+	err := s.db.QueryRowContext(ctx, `SELECT digest,state,verified_bytes,attempts,last_seen_at FROM blossom_blobs WHERE state<>'retained' AND next_attempt_at<=? ORDER BY next_attempt_at,digest LIMIT 1`, now.UnixMilli()).Scan(&b.Digest, &b.State, &b.Size, &b.Attempts, &b.Revision)
 	if errors.Is(err, sql.ErrNoRows) {
 		return b, false, nil
 	}
@@ -185,8 +185,8 @@ func (s *SQLiteStore) BlossomRetained(ctx context.Context, digest string) error 
 	return err
 }
 
-func (s *SQLiteStore) BlossomRetry(ctx context.Context, digest string, due time.Time) error {
-	_, err := s.db.ExecContext(ctx, `UPDATE blossom_blobs SET attempts=attempts+1,next_attempt_at=? WHERE digest=?`, due.UnixMilli(), digest)
+func (s *SQLiteStore) BlossomRetry(ctx context.Context, digest string, revision int64, due time.Time) error {
+	_, err := s.db.ExecContext(ctx, `UPDATE blossom_blobs SET attempts=attempts+1,next_attempt_at=? WHERE digest=? AND last_seen_at=?`, due.UnixMilli(), digest, revision)
 	return err
 }
 
@@ -196,12 +196,17 @@ func (s *SQLiteStore) BlossomReleased(ctx context.Context, digest string) error 
 }
 
 func (s *SQLiteStore) BlossomMissing(ctx context.Context, digest string, now time.Time) error {
-	_, err := s.db.ExecContext(ctx, `UPDATE blossom_blobs SET state='pending',attempts=0,next_attempt_at=? WHERE digest=? AND state='retained'`, now.UnixMilli(), digest)
+	_, err := s.db.ExecContext(ctx, `UPDATE blossom_blobs SET state='pending',attempts=0,last_seen_at=last_seen_at+1,next_attempt_at=? WHERE digest=? AND state='retained'`, now.UnixMilli(), digest)
 	return err
 }
 
-func (s *SQLiteStore) BlossomUnknown(ctx context.Context, digest string, now time.Time) error {
-	_, err := s.db.ExecContext(ctx, `INSERT OR IGNORE INTO blossom_blobs(digest,state,last_seen_at,next_attempt_at) VALUES(?,'releasing',?,?)`, digest, now.UnixMilli(), now.UnixMilli())
+func (s *SQLiteStore) BlossomStop(ctx context.Context, digest string, revision int64) error {
+	_, err := s.db.ExecContext(ctx, `UPDATE blossom_blobs SET next_attempt_at=9223372036854775807,attempts=attempts+1 WHERE digest=? AND last_seen_at=?`, digest, revision)
+	return err
+}
+
+func (s *SQLiteStore) BlossomOrphan(ctx context.Context, digest string) error {
+	_, err := s.db.ExecContext(ctx, `INSERT OR IGNORE INTO blossom_blobs(digest,state,last_seen_at,next_attempt_at) VALUES(?,'releasing',0,0)`, digest)
 	return err
 }
 

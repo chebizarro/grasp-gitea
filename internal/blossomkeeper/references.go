@@ -46,6 +46,9 @@ func fromURL(raw string) string {
 // references maps each digest to a bounded list of source hints. A bare hash
 // is a lookup on the configured keeper only, never a synthesized third-party URL.
 func references(ev nostr.Event) map[string][]string {
+	if ev.Kind == 9842 {
+		return nil
+	}
 	out := make(map[string][]string)
 	add := func(digest, source string) {
 		if digest == "" || (len(out) >= maxReferences && out[digest] == nil) {
@@ -87,45 +90,71 @@ func references(ev nostr.Event) map[string][]string {
 			}
 		}
 	}
-	var digest string
-	var conflictingHashes bool
-	var sources []string
-	for _, tag := range ev.Tags {
-		if len(tag) < 2 {
-			continue
+	declare := func(hashes, urls []string) {
+		if len(hashes) > 1 {
+			return
 		}
-		if tag[0] == "imeta" {
-			var hash string
-			var urls []string
-			for _, field := range tag[1:] {
-				key, value, _ := strings.Cut(field, " ")
-				switch key {
-				case "x":
-					hash = normalizeDigest(value)
-				case "url", "fallback":
-					urls = append(urls, value)
+		var digest string
+		for _, raw := range hashes {
+			h := normalizeDigest(raw)
+			if h == "" || digest != "" && h != digest {
+				return
+			}
+			digest = h
+		}
+		// A URL in a single-file declaration may not name a different file.
+		for _, raw := range urls {
+			h := fromURL(raw)
+			if h != "" {
+				if digest != "" && digest != h {
+					return
 				}
+				digest = h
 			}
-			add(hash, "")
-			for _, raw := range urls {
-				add(hash, raw)
-				scan(raw)
-			}
+		}
+		add(digest, "")
+		for _, raw := range urls {
+			add(digest, raw)
+			scan(raw)
+		}
+	}
+	var hashes, sources []string
+	for _, tag := range ev.Tags {
+		if len(tag) == 0 {
 			continue
 		}
 		if ev.Kind == 1063 || ev.Kind == 30063 {
 			switch tag[0] {
 			case "x":
-				if hash := normalizeDigest(tag[1]); hash != "" {
-					add(hash, "")
-					if digest != "" && digest != hash {
-						conflictingHashes = true
-					}
-					digest = hash
+				hash := ""
+				if len(tag) > 1 {
+					hash = tag[1]
 				}
+				hashes = append(hashes, hash)
+				continue
 			case "url", "fallback":
-				sources = append(sources, tag[1])
+				if len(tag) > 1 {
+					sources = append(sources, tag[1])
+				}
+				continue
 			}
+		}
+		if len(tag) < 2 {
+			continue
+		}
+		if tag[0] == "imeta" {
+			var hashes, urls []string
+			for _, field := range tag[1:] {
+				key, value, _ := strings.Cut(field, " ")
+				switch key {
+				case "x":
+					hashes = append(hashes, value)
+				case "url", "fallback":
+					urls = append(urls, value)
+				}
+			}
+			declare(hashes, urls)
+			continue
 		}
 		// Only declared CI artifacts/logs are sources, not quotes or log tails.
 		if ciKind(ev.Kind) && tag[0] != "logs" && tag[0] != "artifact" && tag[0] != "artifacts" {
@@ -135,10 +164,12 @@ func references(ev nostr.Event) map[string][]string {
 			scan(value)
 		}
 	}
-	if !conflictingHashes {
+	if ev.Kind == 30063 && len(hashes) == 0 {
 		for _, source := range sources {
-			add(digest, source)
+			scan(source)
 		}
+	} else {
+		declare(hashes, sources)
 	}
 	if !ciKind(ev.Kind) {
 		scan(ev.Content)

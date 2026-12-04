@@ -55,6 +55,11 @@ func TestKeeperBootConfiguration(t *testing.T) {
 	if key != keeperKey {
 		t.Fatal("wrong keeper signer")
 	}
+	if _, err := cfg.OpenBlossomKeeperSigner(keeperKey.Public().Hex()); err == nil || !strings.Contains(err.Error(), "connected bridge signer") {
+		t.Fatalf("active signer reuse was not rejected: %v", err)
+	}
+	_, err = cfg.OpenBlossomKeeperSigner(serviceKey.Public().Hex())
+	must(t, err)
 	t.Setenv("GRASP02_ENABLED", "true")
 	t.Setenv("GRASP08_ENABLED", "true")
 	t.Setenv("GRASP_PRIVATE_PUBLIC_ORIGIN", "https://grasp.example")

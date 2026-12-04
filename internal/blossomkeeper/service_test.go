@@ -3,18 +3,22 @@ package blossomkeeper
 import (
 	"context"
 	"crypto/sha256"
+	"crypto/x509"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -23,6 +27,7 @@ import (
 	"github.com/sharegap/grasp-gitea/internal/nostrauthz"
 	"github.com/sharegap/grasp-gitea/internal/repoadmission"
 	"github.com/sharegap/grasp-gitea/internal/repolifecycle"
+	"github.com/sharegap/grasp-gitea/internal/safefetch"
 	"github.com/sharegap/grasp-gitea/internal/store"
 )
 
@@ -31,6 +36,9 @@ type fakeBlossom struct {
 	server           *httptest.Server
 	sources, owned   map[string]string
 	uploads, deletes map[string]int
+	failDeletes      map[string]bool
+	loseUploadAck    map[string]bool
+	onUpload         func(string)
 }
 
 func hash(s string) string { h := sha256.Sum256([]byte(s)); return hex.EncodeToString(h[:]) }
@@ -38,7 +46,7 @@ func hash(s string) string { h := sha256.Sum256([]byte(s)); return hex.EncodeToS
 func fakeKeeper(t *testing.T) (*fakeBlossom, *Client) {
 	t.Helper()
 	k := nostr.SecretKey{31: 7}
-	f := &fakeBlossom{sources: map[string]string{}, owned: map[string]string{}, uploads: map[string]int{}, deletes: map[string]int{}}
+	f := &fakeBlossom{sources: map[string]string{}, owned: map[string]string{}, uploads: map[string]int{}, deletes: map[string]int{}, failDeletes: map[string]bool{}, loseUploadAck: map[string]bool{}}
 	f.server = httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		f.mu.Lock()
 		defer f.mu.Unlock()
@@ -69,6 +77,9 @@ func fakeKeeper(t *testing.T) (*fakeBlossom, *Client) {
 		}
 		switch op {
 		case "upload":
+			if f.onUpload != nil {
+				f.onUpload(d)
+			}
 			body, err := io.ReadAll(r.Body)
 			if err != nil || hash(string(body)) != d {
 				t.Error("upload was not byte-verified")
@@ -77,8 +88,16 @@ func fakeKeeper(t *testing.T) (*fakeBlossom, *Client) {
 			}
 			f.owned[d] = string(body)
 			f.uploads[d]++
+			if f.loseUploadAck[d] {
+				w.WriteHeader(500)
+				return
+			}
 			_ = json.NewEncoder(w).Encode(descriptor{Digest: d, Size: int64(len(body)), Uploaded: 100})
 		case "delete":
+			if f.failDeletes[d] {
+				w.WriteHeader(500)
+				return
+			}
 			delete(f.owned, d)
 			f.deletes[d]++
 			w.WriteHeader(204)
@@ -106,14 +125,11 @@ func fakeKeeper(t *testing.T) (*fakeBlossom, *Client) {
 		}
 	}))
 	t.Cleanup(f.server.Close)
+	// The wire-protocol fixture exercises a disposable loopback server.
+	// TestBlossomRejectsLoopbackBeforeConnect tests the untouched production guard.
 	client, err := NewClient(f.server.URL, k)
 	must(t, err)
-	// The production transport must deny this loopback destination. Only the
-	// disposable fake uses httptest's explicit local TLS transport.
-	if _, err := client.head(t.Context(), hash("a")); err == nil {
-		t.Fatal("production transport dialed loopback")
-	}
-	client.http = f.server.Client()
+	client.http, client.source = f.server.Client(), f.server.Client()
 	return f, client
 }
 
@@ -158,6 +174,16 @@ func TestBlossomKeeperRetention(t *testing.T) {
 	f, client := fakeKeeper(t)
 	ctx := t.Context()
 	dbPath := filepath.Join(t.TempDir(), "keeper.sqlite")
+	f.onUpload = func(digest string) {
+		disk, err := openJournal(dbPath+".claims", client.base, client.key.Public().Hex())
+		if err != nil {
+			t.Errorf("upload without readable ownership journal: %v", err)
+			return
+		}
+		if _, ok := disk.Claims[digest]; !ok {
+			t.Errorf("upload began without durable intent for %s", digest)
+		}
+	}
 	db, err := store.Open(dbPath)
 	must(t, err)
 	defer func() { db.Close() }()
@@ -185,7 +211,8 @@ func TestBlossomKeeperRetention(t *testing.T) {
 			return repoadmission.Decision{Coordinate: coord("one")}, nil
 		}, nil, repoadmission.WithClock(func() time.Time { return clock }), repoadmission.WithLifecycle(lifecycle, 90*24*time.Hour),
 			repoadmission.WithLifecycleArchive(func(context.Context, store.LifecycleHeldRecord) error { return nil }))
-		svc = New(db, admission, nil, client, store.BlossomQuotas{Member: 6, NonMember: 6}, logger)
+		svc, err = New(db, admission, nil, client, store.BlossomQuotas{Member: 6, NonMember: 6}, logger, dbPath+".claims")
+		must(t, err)
 		svc.now = func() time.Time { return clock }
 		svc.maxBytes = 8
 	}
@@ -220,6 +247,12 @@ func TestBlossomKeeperRetention(t *testing.T) {
 		if !seen {
 			t.Fatal("keeper feed did not reach next item")
 		}
+		row, err := db.NextAdmissionFeed(ctx, Consumer)
+		must(t, err)
+		if row.EventID != stop.ID.Hex() {
+			t.Fatalf("unacknowledged item is not the test marker: %s", row.EventID)
+		}
+		must(t, db.AckAdmissionFeed(ctx, Consumer, row.Seq))
 	}
 	work := func() {
 		for range 100 {
@@ -235,6 +268,11 @@ func TestBlossomKeeperRetention(t *testing.T) {
 		d := hash(data)
 		return signed(key, 1, repo, nostr.Tag{"imeta", "x " + d, "url " + f.source(d, data)})
 	}
+	place := func(repo string, hooked bool) {
+		must(t, db.UpsertMapping(ctx, store.Mapping{Npub: owner.Public().Hex(), Pubkey: owner.Public().Hex(), RepoID: repo, Owner: "fixture", RepoName: repo, GiteaRepoID: 1, HookInstalled: hooked}))
+	}
+	place("one", true)
+	place("two", true)
 	submit(signed(owner, 30617, "one"))
 	submit(signed(owner, 30617, "two"))
 	a := media(owner, "one", "abc")
@@ -256,12 +294,16 @@ func TestBlossomKeeperRetention(t *testing.T) {
 	}
 	// Trigger durable suppression and restoration records. The same feed
 	// callback is used regardless of which admission policy parked the item.
-	suppress := func(ev nostr.Event, repo string) store.AdmissionRecord {
+	stageSuppression := func(ev nostr.Event, repo string) store.AdmissionRecord {
 		mutation := signed(owner, 1, repo)
 		payload, err := json.Marshal(mutation)
 		must(t, err)
 		row := store.AdmissionRecord{ID: mutation.ID.Hex(), Coordinate: coord(repo).String(), Kind: 1, Phase: "intent", Created: int64(mutation.CreatedAt), Raw: payload, Received: clock.UnixMilli()}
 		must(t, db.WriteAdmission(ctx, row, nil, []string{ev.ID.Hex()}))
+		return row
+	}
+	suppress := func(ev nostr.Event, repo string) store.AdmissionRecord {
+		row := stageSuppression(ev, repo)
 		drain()
 		work()
 		return row
@@ -285,18 +327,21 @@ func TestBlossomKeeperRetention(t *testing.T) {
 	drain()
 	work()
 	clock = clock.Add(time.Minute)
-	fresh := media(owner, "one", "ghi")
+	fresh := media(owner, "two", "ghi")
 	submit(fresh)
 	drain()
 	work()
 	f.expect(t, d, true, 2, 1) // shared, hence not eligible
-	f.expect(t, hash("def"), false, 1, 1)
-	f.expect(t, hash("ghi"), true, 1, 0)
+	f.expect(t, hash("def"), true, 1, 0)
+	f.expect(t, hash("ghi"), false, 0, 0)
 	bad := hash("jkl")
 	big := hash("oversized-data")
 	overquota := hash("1234567")
+	failedEvents := map[string]nostr.Event{}
 	for _, p := range []struct{ digest, data string }{{bad, "tamper"}, {big, "oversized-data"}, {overquota, "1234567"}} {
-		submit(signed(owner, 1063, "one", nostr.Tag{"x", p.digest}, nostr.Tag{"url", f.source(p.digest, p.data)}))
+		event := signed(owner, 1063, "one", nostr.Tag{"x", p.digest}, nostr.Tag{"url", f.source(p.digest, p.data)})
+		submit(event)
+		failedEvents[p.digest] = event
 	}
 	drain()
 	work()
@@ -312,6 +357,17 @@ func TestBlossomKeeperRetention(t *testing.T) {
 			}
 		}
 	}
+	clock = clock.Add(time.Minute)
+	work()
+	index, err = db.BlossomIndex(ctx)
+	must(t, err)
+	for _, blob := range index {
+		if (blob.Digest == bad || blob.Digest == big) && blob.Attempts != 1 {
+			t.Fatalf("permanent refusal retried: %+v", blob)
+		}
+	}
+	suppress(failedEvents[bad], "one")
+	f.expect(t, bad, false, 0, 0) // an unverified digest never acquires DELETE authority
 	// Restart with a due acquisition and reconcile a missing claim and an
 	// unknown keeper-owned claim against the durable database.
 	restart := media(outsider, "two", "mno")
@@ -323,13 +379,21 @@ func TestBlossomKeeperRetention(t *testing.T) {
 	reopen()
 	f.mu.Lock()
 	delete(f.owned, d)
-	unknown := hash("lost index")
-	f.owned[unknown] = "lost index"
+	unknown := hash("unowned")
+	f.owned[unknown] = "unowned"
 	f.mu.Unlock()
 	must(t, svc.reconcile(ctx))
 	work()
 	f.expect(t, d, true, 3, 1)
-	f.expect(t, unknown, false, 0, 1)
+	f.expect(t, unknown, true, 0, 0)
+	svc.quotas.Member = 64 // make an unguarded adoption fit
+	unownedRef := media(owner, "one", "unowned")
+	submit(unownedRef)
+	drain()
+	work()
+	suppress(unownedRef, "one")
+	f.expect(t, unknown, true, 0, 0)
+	svc.quotas.Member = 6
 	f.expect(t, hash("mno"), true, 1, 0)
 	// A contributor submission with no hosted mapping must acknowledge and
 	// leave the following event free to reach the consumer.
@@ -365,16 +429,29 @@ func TestBlossomKeeperRetention(t *testing.T) {
 	f.expect(t, hash("mno"), true, 2, 1)
 
 	// Exercise the actual lifecycle removal feed for kind 5 and kind 62.
-	submit(signed(owner, 5, "one", nostr.Tag{"e", fresh.ID.Hex()}))
+	f.mu.Lock()
+	f.failDeletes[hash("def")] = true
+	f.mu.Unlock()
+	submit(signed(owner, 5, "one", nostr.Tag{"e", old.ID.Hex()}))
 	drain()
 	work()
-	f.expect(t, hash("ghi"), false, 1, 1)
+	f.expect(t, hash("def"), true, 1, 0)
+	if svc.journal.fits(hash("new"), claim{Size: 3, Pool: "member"}, svc.quotas) {
+		t.Fatal("failed DELETE freed quota")
+	}
+	f.mu.Lock()
+	delete(f.failDeletes, hash("def"))
+	f.mu.Unlock()
+	clock = clock.Add(5 * time.Second)
+	work()
+	f.expect(t, hash("def"), false, 1, 1)
 	submit(signed(outsider, 62, "two", nostr.Tag{"relay", "ALL_RELAYS"}))
 	drain()
 	work()
 	f.expect(t, hash("mno"), false, 2, 2)
 	f.expect(t, d, true, 3, 1)
 
+	svc.quotas.Member = 32
 	hold := media(owner, "one", "hold")
 	submit(hold)
 	drain()
@@ -391,6 +468,188 @@ func TestBlossomKeeperRetention(t *testing.T) {
 	drain()
 	work()
 	f.expect(t, hash("hold"), false, 1, 1)
+
+	// Acceptance of B precedes the release decision, but its feed item is
+	// deliberately left behind A's dropped edge.
+	lagA, lagB := media(owner, "one", "lag"), media(owner, "two", "lag")
+	submit(lagA)
+	drain()
+	work()
+	stageSuppression(lagA, "one")
+	submit(lagB)
+	must(t, svc.Handle(ctx, repoadmission.FeedItem{EventID: lagA.ID.Hex(), Coordinate: coord("one"), Visible: false}))
+	work()
+	f.expect(t, hash("lag"), true, 1, 0)
+	drain()
+	clock = clock.Add(time.Second)
+	work()
+	f.expect(t, hash("lag"), true, 1, 0)
+
+	// Ordinary accepted media cannot bypass placement, and loss of a
+	// provisioned mapping removes a previously acquired claim.
+	plain := media(owner, "no-placement", "plain")
+	submit(plain)
+	drain()
+	work()
+	f.expect(t, hash("plain"), false, 0, 0)
+	place("no-placement", true)
+	must(t, svc.reconcile(ctx))
+	work()
+	f.expect(t, hash("plain"), true, 1, 0)
+	place("no-placement", false)
+	must(t, svc.reconcile(ctx))
+	work()
+	f.expect(t, hash("plain"), false, 1, 1)
+
+	// One-way invitees never charge member space. A confirmed writer shares
+	// one member charge with the invitee, then reclassifies on revocation.
+	invite, confirmed := nostr.SecretKey{31: 9}, nostr.SecretKey{31: 10}
+	svc.quotas.NonMember = 32
+	place("roles", true)
+	submit(signed(owner, 30617, "roles", nostr.Tag{"maintainers", invite.Public().Hex(), confirmed.Public().Hex()}))
+	submit(signed(confirmed, 30617, "roles", nostr.Tag{"maintainers", owner.Public().Hex()}))
+	submit(media(invite, "roles", "role"))
+	drain()
+	work()
+	role := hash("role")
+	if svc.journal.Claims[role].Pool != "nonmember" {
+		t.Fatal("one-way invitee was charged as member")
+	}
+	submit(media(confirmed, "roles", "role"))
+	drain()
+	work()
+	if svc.journal.Claims[role].Pool != "member" {
+		t.Fatal("mixed digest did not move into the member pool")
+	}
+	if !svc.journal.fits(hash("other"), claim{Size: 32, Pool: "nonmember"}, svc.quotas) {
+		t.Fatal("mixed digest still charged against nonmember pool")
+	}
+	submit(signed(owner, 30617, "roles"))
+	drain()
+	work()
+	if svc.journal.Claims[role].Pool != "nonmember" {
+		t.Fatal("revoked author kept the member charge")
+	}
+	f.expect(t, role, true, 1, 0)
+
+	// A response lost after storage is not authorization to DELETE. Listing
+	// proves the bytes are present, not which operation established the claim.
+	uncertain := media(owner, "one", "unclear")
+	unclear := hash("unclear")
+	f.mu.Lock()
+	f.loseUploadAck[unclear] = true
+	f.mu.Unlock()
+	submit(uncertain)
+	drain()
+	work()
+	if svc.journal.Claims[unclear].Confirmed {
+		t.Fatal("failed upload response was treated as a receipt")
+	}
+	suppress(uncertain, "one")
+	must(t, svc.reconcile(ctx))
+	work()
+	f.expect(t, unclear, true, 1, 0)
+}
+
+func TestPendingReferenceCaps(t *testing.T) {
+	ctx := t.Context()
+	db, err := store.Open(filepath.Join(t.TempDir(), "pending.sqlite"))
+	must(t, err)
+	defer db.Close()
+	now := time.Unix(1800000000, 0)
+	add := func(i, repo int) error {
+		id := strconv.Itoa(i)
+		ref := store.BlossomRef{EventID: hash("event" + id), Coordinate: strconv.Itoa(repo), Pool: "nonmember"}
+		return db.BlossomTrack(ctx, hash("blob"+id), ref, now.UnixMilli(), now, false)
+	}
+	for i := 0; i < store.MaxBlossomPendingPerCoordinate; i++ {
+		must(t, add(i, 0))
+	}
+	if err := add(-1, 0); !errors.Is(err, store.ErrBlossomPending) {
+		t.Fatalf("coordinate limit: %v", err)
+	}
+	for i := store.MaxBlossomPendingPerCoordinate; i < store.MaxBlossomPendingGlobal; i++ {
+		must(t, add(i, i/store.MaxBlossomPendingPerCoordinate))
+	}
+	if err := add(-2, -1); !errors.Is(err, store.ErrBlossomPending) {
+		t.Fatalf("global limit: %v", err)
+	}
+	// A verified journaled digest doesn't create distinct unverified work.
+	// These edges still have to protect it, even at the pending limit.
+	must(t, db.BlossomTrack(ctx, hash("blob0"), store.BlossomRef{EventID: hash("new event"), Coordinate: "0", Pool: "nonmember"}, now.UnixMilli(), now, true))
+}
+
+func TestSupersededFailureDoesNotStopNewSource(t *testing.T) {
+	ctx := t.Context()
+	now := time.Unix(1800000000, 0)
+	db, err := store.Open(filepath.Join(t.TempDir(), "work.sqlite"))
+	must(t, err)
+	defer db.Close()
+	digest := hash("blob")
+	must(t, db.BlossomTrack(ctx, digest, store.BlossomRef{EventID: "old", Coordinate: "repo", Pool: "nonmember"}, now.UnixMilli(), now, false))
+	attempt, ok, err := db.BlossomNext(ctx, now)
+	must(t, err)
+	if !ok {
+		t.Fatal("missing attempt")
+	}
+	must(t, db.BlossomTrack(ctx, digest, store.BlossomRef{EventID: "new", Coordinate: "repo", Pool: "nonmember"}, now.UnixMilli(), now, false))
+	must(t, db.BlossomStop(ctx, digest, attempt.Revision))
+	next, ok, err := db.BlossomNext(ctx, now)
+	must(t, err)
+	if !ok || next.Revision == attempt.Revision {
+		t.Fatal("stale failure suppressed newer work")
+	}
+}
+
+func TestBlossomRejectsLoopbackBeforeConnect(t *testing.T) {
+	var connections atomic.Int32
+	server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(204) }))
+	server.Config.ConnState = func(_ net.Conn, state http.ConnState) {
+		if state == http.StateNew {
+			connections.Add(1)
+		}
+	}
+	server.StartTLS()
+	defer server.Close()
+	roots := x509.NewCertPool()
+	roots.AddCert(server.Certificate())
+	client, err := newClient(server.URL, nostr.SecretKey{31: 7}, roots)
+	must(t, err)
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodHead, server.URL, nil)
+	must(t, err)
+	resp, err := client.http.Do(req)
+	if resp != nil {
+		resp.Body.Close()
+	}
+	if !errors.Is(err, safefetch.ErrPolicy) || connections.Load() != 0 {
+		t.Fatalf("wanted policy rejection before connect, got %v, connections=%d", err, connections.Load())
+	}
+	if _, err := client.fetch(t.Context(), server.URL, hash("a"), 8, false); !errors.Is(err, errPermanent) || connections.Load() != 0 {
+		t.Fatalf("source guard did not reject before connect: %v", err)
+	}
+	// Prove the endpoint itself is reachable and has a trusted fixture cert.
+	resp, err = server.Client().Do(req)
+	must(t, err)
+	resp.Body.Close()
+	if connections.Load() == 0 {
+		t.Fatal("positive control did not connect")
+	}
+}
+
+func TestRejectedStructuredDeclarationsCannotFallBack(t *testing.T) {
+	a, b := hash("a"), hash("b")
+	source := "https://media.example/" + a
+	for _, ev := range []nostr.Event{
+		{Kind: 1, Tags: nostr.Tags{{"imeta", "x " + a, "x " + b, "url " + source}}},
+		{Kind: 1063, Tags: nostr.Tags{{"x", a}, {"x", b}, {"url", source}}},
+		{Kind: 1, Tags: nostr.Tags{{"imeta", "x " + a, "x " + a, "url " + source}}},
+		{Kind: 1063, Tags: nostr.Tags{{"x", b}, {"url", source}}},
+		{Kind: 9842, Content: source, Tags: nostr.Tags{{"logs", source}}},
+	} {
+		if got := references(ev); len(got) != 0 {
+			t.Errorf("kind %d leaked rejected reference: %v", ev.Kind, got)
+		}
+	}
 }
 
 func TestReferenceFormats(t *testing.T) {

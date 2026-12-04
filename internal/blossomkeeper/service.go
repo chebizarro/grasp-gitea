@@ -5,12 +5,14 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log/slog"
 	"slices"
 	"sync"
 	"time"
 
 	"fiatjaf.com/nostr"
+	"github.com/sharegap/grasp-gitea/internal/graspci"
 	"github.com/sharegap/grasp-gitea/internal/graspci/wire"
 	"github.com/sharegap/grasp-gitea/internal/nostrauthz"
 	"github.com/sharegap/grasp-gitea/internal/repoadmission"
@@ -30,20 +32,26 @@ type Service struct {
 	admission Admission
 	ci        *store.ParityCILedger
 	client    *Client
+	journal   *journal
 	quotas    store.BlossomQuotas
 	log       *slog.Logger
 	// Serialize index decisions with feed ingestion. DELETE is fenced with
 	// new refs for its duration; no admission lock or SQL transaction spans it.
 	// Run has exactly one worker for remote side effects.
-	mu         sync.Mutex
-	wake       chan struct{}
-	now        func() time.Time
-	maxBytes   int64
-	deferredCI map[string]nostrauthz.RepositoryCoordinate
+	mu                  sync.Mutex
+	wake                chan struct{}
+	now                 func() time.Time
+	maxBytes            int64
+	deferredCI          map[string]nostrauthz.RepositoryCoordinate
+	releaseSnapshotHead int64
 }
 
-func New(db *store.SQLiteStore, admission Admission, ci *store.ParityCILedger, client *Client, quotas store.BlossomQuotas, logger *slog.Logger) *Service {
-	return &Service{db: db, admission: admission, ci: ci, client: client, quotas: quotas, log: logger, wake: make(chan struct{}, 1), now: time.Now, maxBytes: maxBlobBytes, deferredCI: make(map[string]nostrauthz.RepositoryCoordinate)}
+func New(db *store.SQLiteStore, admission Admission, ci *store.ParityCILedger, client *Client, quotas store.BlossomQuotas, logger *slog.Logger, journalPath string) (*Service, error) {
+	j, err := openJournal(journalPath, client.base, client.key.Public().Hex())
+	if err != nil {
+		return nil, err
+	}
+	return &Service{db: db, admission: admission, ci: ci, client: client, journal: j, quotas: quotas, log: logger, wake: make(chan struct{}, 1), now: time.Now, maxBytes: maxBlobBytes, deferredCI: make(map[string]nostrauthz.RepositoryCoordinate)}, nil
 }
 
 func (s *Service) notify() {
@@ -72,7 +80,13 @@ func (s *Service) Handle(ctx context.Context, item repoadmission.FeedItem) error
 			return err
 		}
 		delete(s.deferredCI, item.EventID)
-		return s.db.BlossomDrop(ctx, item.EventID, coord)
+		if err := s.drop(ctx, item.EventID, coord); err != nil {
+			return err
+		}
+		if ev.Kind == nostr.KindRepositoryAnnouncement {
+			return s.reclassify(ctx, item.Coordinate)
+		}
+		return nil
 	}
 	ev := item.Event
 	if ev.ID == (nostr.ID{}) {
@@ -82,12 +96,8 @@ func (s *Service) Handle(ctx context.Context, item repoadmission.FeedItem) error
 		if err != nil {
 			return err
 		}
-		item.Contributor, err = s.db.IsContributorAdmission(ctx, item.EventID)
-		if err != nil {
-			return err
-		}
 	}
-	if ev.Kind == 9842 && s.ci != nil {
+	if ev.Kind == 9842 && s.ci != nil && ev.PubKey.Hex() == s.ci.CoordinatorIdentity() {
 		// Final workflow evidence can become visible after an early job result.
 		for _, tag := range ev.Tags {
 			if len(tag) < 5 || tag[0] != "q" || normalizeDigest(tag[1]) != tag[1] {
@@ -98,13 +108,38 @@ func (s *Service) Handle(ctx context.Context, item repoadmission.FeedItem) error
 				return err
 			}
 			if job.Kind == 9841 {
-				if err := s.track(ctx, job, item.Coordinate, true); err != nil {
+				if err := s.track(ctx, job, item.Coordinate); err != nil {
 					return err
 				}
 			}
 		}
 	}
-	return s.track(ctx, ev, item.Coordinate, item.Contributor)
+	if ev.Kind == 9842 {
+		return nil
+	}
+	if ev.Kind == nostr.KindRepositoryAnnouncement {
+		if err := s.reclassify(ctx, item.Coordinate); err != nil {
+			return err
+		}
+	}
+	return s.track(ctx, ev, item.Coordinate)
+}
+
+func (s *Service) reclassify(ctx context.Context, coord nostrauthz.RepositoryCoordinate) error {
+	ids, err := s.db.BlossomCoordinateEvents(ctx, coord.String())
+	if err != nil {
+		return err
+	}
+	for _, id := range ids {
+		ev, err := s.load(ctx, id)
+		if err != nil {
+			return err
+		}
+		if err = s.track(ctx, ev, coord); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (s *Service) load(ctx context.Context, id string) (nostr.Event, error) {
@@ -131,10 +166,21 @@ func (s *Service) live(ctx context.Context, ev nostr.Event, coordinate string) (
 		return false, err
 	}
 	parked, err := s.db.IsCoordinateParked(ctx, coordinate)
-	return !parked && err == nil, err
+	if err != nil || parked {
+		return false, err
+	}
+	coord, err := nostrauthz.ParseRepositoryCoordinate(coordinate)
+	if err != nil {
+		return false, nil
+	}
+	m, err := s.db.GetProvisionedMappingByRepoAddr(ctx, coord.OwnerPubkey, coord.RepoID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	return err == nil && m.GiteaRepoID > 0, err
 }
 
-func (s *Service) track(ctx context.Context, ev nostr.Event, coord nostrauthz.RepositoryCoordinate, requireHosted bool) error {
+func (s *Service) track(ctx context.Context, ev nostr.Event, coord nostrauthz.RepositoryCoordinate) error {
 	refs := references(ev)
 	if len(refs) == 0 {
 		return nil
@@ -143,13 +189,6 @@ func (s *Service) track(ctx context.Context, ev nostr.Event, coord nostrauthz.Re
 	live, err := s.live(ctx, ev, raw)
 	if err != nil || !live {
 		return err
-	}
-	if requireHosted || ciKind(ev.Kind) {
-		if _, err := s.db.GetProvisionedMappingByRepoAddr(ctx, coord.OwnerPubkey, coord.RepoID); errors.Is(err, sql.ErrNoRows) {
-			return nil
-		} else if err != nil {
-			return err
-		}
 	}
 	if ciKind(ev.Kind) {
 		if s.ci == nil {
@@ -177,7 +216,7 @@ func (s *Service) track(ctx context.Context, ev nostr.Event, coord nostrauthz.Re
 		return err
 	}
 	pool := "nonmember"
-	if auth, err := nostrauthz.NewResolver(announcements).Resolve(raw); err == nil && auth.IsAuthorized(ev.PubKey.Hex()) {
+	if graspci.ConfirmedMaintainers(coord, announcements)[ev.PubKey.Hex()] {
 		pool = "member"
 	}
 	reason := store.BlossomRef{EventID: ev.ID.Hex(), Coordinate: raw, Pool: pool}
@@ -194,9 +233,12 @@ func (s *Service) track(ctx context.Context, ev nostr.Event, coord nostrauthz.Re
 	}
 	slices.Sort(digests)
 	for _, digest := range digests {
-		if err := s.db.BlossomTrack(ctx, digest, reason, s.quotas, row.Received, s.now()); errors.Is(err, store.ErrBlossomQuota) {
-			s.log.Warn("keeper quota refused shared reference", "event", reason.EventID, "pool", pool)
+		_, hasClaim := s.journal.Claims[digest]
+		if err := s.db.BlossomTrack(ctx, digest, reason, row.Received, s.now(), hasClaim); errors.Is(err, store.ErrBlossomPending) {
+			s.log.Warn("keeper pending limit reached", "coordinate", raw)
 		} else if err != nil {
+			return err
+		} else if err := s.syncCharge(ctx, digest); err != nil {
 			return err
 		}
 	}
@@ -242,7 +284,7 @@ func (s *Service) sources(ctx context.Context, digest string) (int, []string, er
 			return 0, nil, err
 		}
 		if !live {
-			if err = s.db.BlossomDrop(ctx, r.EventID, r.Coordinate); err != nil {
+			if err = s.drop(ctx, r.EventID, r.Coordinate); err != nil {
 				return 0, nil, err
 			}
 			continue
@@ -257,6 +299,54 @@ func (s *Service) sources(ctx context.Context, digest string) (int, []string, er
 	return count, sources, nil
 }
 
+var errPermanent = errors.New("permanent keeper refusal")
+var errFeedLag = errors.New("accepted feed has not caught up")
+
+// No new acquisitions can race these single-pool journal updates. A role
+// migration may fill the destination pool; the reference preserves the live
+// blob and refuses new admissions rather than evicting the surviving edge.
+func (s *Service) syncCharge(ctx context.Context, digest string) error {
+	c, owned := s.journal.Claims[digest]
+	if !owned {
+		return nil
+	}
+	pool, err := s.chargedPool(ctx, digest)
+	if err != nil || pool == "" || pool == c.Pool {
+		return err
+	}
+	c.Pool = pool
+	return s.journal.replace(digest, &c)
+}
+
+func (s *Service) drop(ctx context.Context, id, coordinate string) error {
+	digests, err := s.db.BlossomEventDigests(ctx, id, coordinate)
+	if err != nil {
+		return err
+	}
+	if err = s.db.BlossomDrop(ctx, id, coordinate); err != nil {
+		return err
+	}
+	for _, digest := range digests {
+		if err = s.syncCharge(ctx, digest); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (s *Service) chargedPool(ctx context.Context, digest string) (string, error) {
+	refs, err := s.db.BlossomRefs(ctx, digest)
+	if err != nil || len(refs) == 0 {
+		return "", err
+	}
+	for _, ref := range refs {
+		if ref.Pool == "member" {
+			return "member", nil
+		}
+	}
+	return "nonmember", nil
+}
+
 func (s *Service) step(ctx context.Context) (bool, error) {
 	b, ok, err := s.db.BlossomNext(ctx, s.now())
 	if err != nil || !ok {
@@ -268,8 +358,14 @@ func (s *Service) step(ctx context.Context) (bool, error) {
 	defer cancel()
 	if err = s.drive(attempt, b); err != nil && ctx.Err() == nil {
 		s.log.Warn("keeper work failed", "digest", b.Digest, "operation", b.State, "error", err)
+		if errors.Is(err, errPermanent) {
+			return true, s.db.BlossomStop(ctx, b.Digest, b.Revision)
+		}
 		delay := 5 * time.Second << min(b.Attempts, 9)
-		return true, s.db.BlossomRetry(ctx, b.Digest, s.now().Add(delay))
+		if errors.Is(err, errFeedLag) {
+			delay = time.Second
+		}
+		return true, s.db.BlossomRetry(ctx, b.Digest, b.Revision, s.now().Add(delay))
 	}
 	return true, err
 }
@@ -282,17 +378,24 @@ func (s *Service) drive(ctx context.Context, b store.BlossomBlob) error {
 		return err
 	}
 	if count == 0 {
-		// A new reason must not become durable between the last-ref
-		// decision and deleting the keeper's claim.
-		defer s.mu.Unlock()
-		ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
-		defer cancel()
-		if err := s.client.release(ctx, b.Digest); err != nil {
+		s.mu.Unlock()
+		return s.releaseOrphan(ctx, b.Digest)
+	}
+	c, journaled := s.journal.Claims[b.Digest]
+	s.mu.Unlock()
+	if !journaled || c.Confirmed {
+		listed, err := s.client.list(ctx)
+		if err != nil {
 			return err
 		}
-		return s.db.BlossomReleased(ctx, b.Digest)
+		if listed[b.Digest] {
+			if !journaled {
+				return fmt.Errorf("%w: keeper already lists an unjournaled claim", errPermanent)
+			}
+			// A previously confirmed claim can be revived without re-uploading.
+			return s.db.BlossomRetained(ctx, b.Digest)
+		}
 	}
-	s.mu.Unlock()
 	present, err := s.client.head(ctx, b.Digest)
 	if err != nil {
 		return err
@@ -301,21 +404,28 @@ func (s *Service) drive(ctx context.Context, b store.BlossomBlob) error {
 		sources = append([]string{s.client.base + "/" + b.Digest}, sources...)
 	}
 	var body *verifiedBody
-	err = errors.New("no available blob source")
+	var transient error
+	err = fmt.Errorf("%w: no available blob source", errPermanent)
 	for _, source := range sources {
-		body, err = s.client.fetch(ctx, source, b.Digest, s.maxBytes)
+		body, err = s.client.fetch(ctx, source, b.Digest, s.maxBytes, present && source == s.client.base+"/"+b.Digest)
 		if err == nil {
 			break
 		}
+		if !errors.Is(err, errPermanent) {
+			transient = err
+		}
 	}
 	if err != nil {
+		if transient != nil {
+			return transient
+		}
 		return err
 	}
 	defer body.close()
 	s.mu.Lock()
 	n, _, err := s.sources(ctx, b.Digest)
 	if err == nil && n != 0 {
-		err = s.db.BlossomReserve(ctx, b.Digest, body.size, s.quotas)
+		err = s.prepareUpload(ctx, b.Digest, body.size)
 	}
 	s.mu.Unlock()
 	if err != nil || n == 0 {
@@ -324,7 +434,100 @@ func (s *Service) drive(ctx context.Context, b store.BlossomBlob) error {
 	if err := s.client.upload(ctx, b.Digest, body); err != nil {
 		return err
 	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	c = s.journal.Claims[b.Digest]
+	c.Confirmed = true
+	if err := s.journal.replace(b.Digest, &c); err != nil {
+		return err
+	}
 	return s.db.BlossomRetained(ctx, b.Digest)
+}
+
+func (s *Service) releaseOrphan(ctx context.Context, digest string) error {
+	for pass := 0; pass < 2; pass++ {
+		s.mu.Lock()
+		n, _, err := s.sources(ctx, digest)
+		if err != nil || n != 0 {
+			s.mu.Unlock()
+			return err
+		}
+		c, owned := s.journal.Claims[digest]
+		if !owned || !c.Confirmed {
+			err = s.db.BlossomReleased(ctx, digest)
+			s.mu.Unlock()
+			return err
+		}
+		// Observe the head after pruning the last edge; a later head must
+		// pass the fence again. Do not hold the projection lock during catch-up.
+		head, err := s.db.AdmissionFeedHead(ctx)
+		if err != nil {
+			s.mu.Unlock()
+			return err
+		}
+		caught, err := s.db.BlossomCaughtUp(ctx, Consumer, head)
+		if err != nil || !caught {
+			s.mu.Unlock()
+			if err != nil {
+				return err
+			}
+			return errFeedLag
+		}
+		if head > s.releaseSnapshotHead {
+			s.mu.Unlock()
+			if pass != 0 {
+				return errFeedLag
+			}
+			// A previously cap-refused edge can now attach to a proved claim even
+			// at capacity. Refresh once per head before issuing any DELETE.
+			if err = s.refresh(ctx); err != nil {
+				return err
+			}
+			s.releaseSnapshotHead = head // only accessed by the single work driver
+			continue
+		}
+		defer s.mu.Unlock()
+		deletion, cancel := context.WithTimeout(ctx, 10*time.Second)
+		defer cancel()
+		if err := s.client.release(deletion, digest); err != nil {
+			return err
+		}
+		if err := s.journal.replace(digest, nil); err != nil {
+			return err
+		}
+		return s.db.BlossomReleased(ctx, digest)
+	}
+	return errFeedLag
+}
+
+func (s *Service) prepareUpload(ctx context.Context, digest string, size int64) error {
+	for existing := range s.journal.Claims {
+		if err := s.syncCharge(ctx, existing); err != nil {
+			return err
+		}
+	}
+	pool, err := s.chargedPool(ctx, digest)
+	if err != nil {
+		return err
+	}
+	if pool == "" {
+		return errors.New("keeper reference disappeared before upload")
+	}
+	c, have := s.journal.Claims[digest]
+	if !have {
+		c = claim{Size: size, Pool: pool}
+		if !s.journal.fits(digest, c, s.quotas) {
+			return store.ErrBlossomQuota
+		}
+		if err = s.journal.replace(digest, &c); err != nil {
+			return err
+		}
+	} else if c.Size != size {
+		return errors.New("verified size differs from claim journal")
+	} else if !s.journal.fits(digest, c, s.quotas) {
+		return store.ErrBlossomQuota
+	}
+	return s.db.BlossomVerified(ctx, digest, size)
 }
 
 // Dynamic blacklist reloads and NIP-40 expiry are evaluated by the local
@@ -353,12 +556,8 @@ func (s *Service) refresh(ctx context.Context) error {
 			if json.Unmarshal(row.Raw, &ev) != nil {
 				continue
 			}
-			contributor, err := s.db.IsContributorAdmission(ctx, id)
-			if err != nil {
-				return err
-			}
 			s.mu.Lock()
-			err = s.track(ctx, ev, coord, contributor)
+			err = s.track(ctx, ev, coord)
 			s.mu.Unlock()
 			if err != nil {
 				return err
@@ -370,6 +569,7 @@ func (s *Service) refresh(ctx context.Context) error {
 }
 
 func (s *Service) reconcile(ctx context.Context) error {
+	s.releaseSnapshotHead = 0
 	ctx, cancel := context.WithTimeout(ctx, 90*time.Second)
 	defer cancel()
 	// Repair first so keeper objects with live local references aren't
@@ -399,11 +599,32 @@ func (s *Service) reconcile(ctx context.Context) error {
 				return err
 			}
 		}
-		delete(listed, b.Digest)
+		if err := s.syncCharge(ctx, b.Digest); err != nil {
+			return err
+		}
 	}
 	for digest := range listed {
-		if err := s.db.BlossomUnknown(ctx, digest, s.now()); err != nil {
-			return err
+		c, have := s.journal.Claims[digest]
+		if !have || !c.Confirmed {
+			s.log.Warn("keeper listed a claim without confirmed ownership; leaving untouched", "digest", digest)
+		}
+	}
+	for digest, c := range s.journal.Claims {
+		if c.Confirmed {
+			// Restore release work after a projection loss, never from a list entry alone.
+			if err := s.db.BlossomOrphan(ctx, digest); err != nil {
+				return err
+			}
+		} else if !listed[digest] {
+			refs, err := s.db.BlossomRefs(ctx, digest)
+			if err != nil {
+				return err
+			}
+			if len(refs) == 0 {
+				if err = s.journal.replace(digest, nil); err != nil {
+					return err
+				}
+			}
 		}
 	}
 	return nil
@@ -429,7 +650,7 @@ func (s *Service) retryCI(ctx context.Context) {
 			}
 		}
 		if err == nil {
-			err = s.track(ctx, ev, coord, true)
+			err = s.track(ctx, ev, coord)
 		}
 		if err != nil {
 			s.log.Warn("keeper deferred CI lookup unavailable")

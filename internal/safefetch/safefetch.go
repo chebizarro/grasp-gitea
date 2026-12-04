@@ -4,6 +4,7 @@ package safefetch
 import (
 	"context"
 	"crypto/tls"
+	"crypto/x509"
 	"errors"
 	"fmt"
 	"net"
@@ -21,8 +22,9 @@ type ipResolver interface {
 }
 
 type guard struct {
-	resolver ipResolver
-	dialer   net.Dialer
+	resolver  ipResolver
+	dialer    net.Dialer
+	denyHosts []string
 }
 
 type guardedTransport struct {
@@ -66,9 +68,30 @@ func NewClient() *http.Client {
 	return newClient(net.DefaultResolver)
 }
 
-func newClient(resolver ipResolver) *http.Client {
+// NewClientExcluding blocks deployment origins by hostname and by every
+// literal or resolved address, including aliases. roots optionally supplies
+// the trust store; it never weakens URL or dial policy.
+func NewClientExcluding(roots *x509.CertPool, origins ...string) (*http.Client, error) {
+	var hosts []string
+	for _, origin := range origins {
+		if origin == "" {
+			continue
+		}
+		u, err := url.Parse(origin)
+		if err != nil || u.Hostname() == "" {
+			return nil, errors.New("invalid excluded outbound origin")
+		}
+		hosts = append(hosts, canonicalHost(u.Hostname()))
+	}
+	return newPolicyClient(net.DefaultResolver, roots, hosts), nil
+}
+
+func newClient(resolver ipResolver) *http.Client { return newPolicyClient(resolver, nil, nil) }
+
+func newPolicyClient(resolver ipResolver, roots *x509.CertPool, hosts []string) *http.Client {
 	g := &guard{
-		resolver: resolver,
+		resolver:  resolver,
+		denyHosts: hosts,
 		dialer: net.Dialer{
 			Timeout:   10 * time.Second,
 			KeepAlive: 30 * time.Second,
@@ -77,12 +100,13 @@ func newClient(resolver ipResolver) *http.Client {
 	transport := &http.Transport{
 		Proxy:                 nil,
 		DialContext:           g.dialContext,
-		ForceAttemptHTTP2:     true,
+		ForceAttemptHTTP2:     len(hosts) == 0,
+		DisableKeepAlives:     len(hosts) != 0,
 		TLSHandshakeTimeout:   10 * time.Second,
 		ResponseHeaderTimeout: 15 * time.Second,
 		ExpectContinueTimeout: time.Second,
 		IdleConnTimeout:       90 * time.Second,
-		TLSClientConfig:       &tls.Config{MinVersion: tls.VersionTLS12},
+		TLSClientConfig:       &tls.Config{MinVersion: tls.VersionTLS12, RootCAs: roots},
 	}
 	client := &http.Client{
 		Transport: &guardedTransport{guard: g, base: transport},
@@ -189,7 +213,7 @@ func (g *guard) validateURL(ctx context.Context, u *url.URL) error {
 		return fmt.Errorf("%w: URL credentials are not allowed", ErrPolicy)
 	}
 	if _, err := g.resolvePublicIPs(ctx, u.Hostname()); err != nil {
-		return fmt.Errorf("%w: %v", ErrPolicy, err)
+		return fmt.Errorf("%w: %w", ErrPolicy, err)
 	}
 	return nil
 }
@@ -200,7 +224,43 @@ func (g *guard) validateURL(ctx context.Context, u *url.URL) error {
 // network failure, rather than matching error text.
 var ErrPolicy = errors.New("safefetch policy rejection")
 
+// ErrDNS marks a failed lookup: fail closed, but callers may try again later.
+var ErrDNS = errors.New("safefetch DNS lookup failure")
+
+func canonicalHost(host string) string { return strings.ToLower(strings.TrimSuffix(host, ".")) }
+
 func (g *guard) resolvePublicIPs(ctx context.Context, host string) ([]netip.Addr, error) {
+	for _, blocked := range g.denyHosts {
+		if canonicalHost(host) == blocked {
+			return nil, fmt.Errorf("%w: excluded deployment hostname", ErrPolicy)
+		}
+	}
+	ips, err := g.publicIPs(ctx, host)
+	if err != nil {
+		return nil, err
+	}
+	for _, blocked := range g.denyHosts {
+		addresses := []netip.Addr{}
+		if ip, err := netip.ParseAddr(blocked); err == nil {
+			addresses = append(addresses, ip)
+		} else {
+			addresses, err = g.resolver.LookupNetIP(ctx, "ip", blocked)
+			if err != nil || len(addresses) == 0 {
+				return nil, fmt.Errorf("%w: excluded deployment address lookup failed", ErrDNS)
+			}
+		}
+		for _, candidate := range ips {
+			for _, excluded := range addresses {
+				if candidate.Unmap() == excluded.Unmap() {
+					return nil, fmt.Errorf("%w: excluded deployment address", ErrPolicy)
+				}
+			}
+		}
+	}
+	return ips, nil
+}
+
+func (g *guard) publicIPs(ctx context.Context, host string) ([]netip.Addr, error) {
 	if ip, err := netip.ParseAddr(host); err == nil {
 		ip = ip.Unmap()
 		if err := validateIP(ip); err != nil {
@@ -213,7 +273,7 @@ func (g *guard) resolvePublicIPs(ctx context.Context, host string) ([]netip.Addr
 	}
 	ips, err := g.resolver.LookupNetIP(ctx, "ip", host)
 	if err != nil {
-		return nil, fmt.Errorf("resolve host %q: %w", host, err)
+		return nil, fmt.Errorf("%w: resolve host %q: %v", ErrDNS, host, err)
 	}
 	if len(ips) == 0 {
 		return nil, fmt.Errorf("host %q resolved to no addresses", host)

@@ -498,7 +498,7 @@ func (p ParityConfig) OpenServiceSigner() (nostr.SecretKey, error) {
 	return sk, nil
 }
 
-func (p ParityConfig) OpenBlossomKeeperSigner() (nostr.SecretKey, error) {
+func (p ParityConfig) OpenBlossomKeeperSigner(bridgePubkey ...string) (nostr.SecretKey, error) {
 	const name = "GRASP_BLOSSOM_KEEPER_SIGNER_FILE"
 	info, err := os.Lstat(p.GRASPBlossomKeeperSignerFile)
 	if err != nil || !info.Mode().IsRegular() || info.Mode().Perm()&0o077 != 0 {
@@ -510,6 +510,16 @@ func (p ParityConfig) OpenBlossomKeeperSigner() (nostr.SecretKey, error) {
 	}
 	if sk.Public() != p.keeperPub {
 		return nostr.SecretKey{}, fmt.Errorf("keeper signer changed after boot validation")
+	}
+	for _, pub := range bridgePubkey {
+		if strings.EqualFold(pub, sk.Public().Hex()) {
+			return nostr.SecretKey{}, fmt.Errorf("keeper signer must differ from connected bridge signer")
+		}
+	}
+	for _, pub := range []nostr.PubKey{p.ciCoordinatorPub, p.ciActPub, p.servicePub} {
+		if sk.Public() == pub {
+			return nostr.SecretKey{}, fmt.Errorf("keeper signer must differ from service and CI signers")
+		}
 	}
 	return sk, nil
 }

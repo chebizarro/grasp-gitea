@@ -3,6 +3,7 @@ package blossomkeeper
 import (
 	"context"
 	"crypto/sha256"
+	"crypto/x509"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
@@ -25,20 +26,33 @@ const maxBlobBytes = 256 << 20
 // Client owns only the keeper key's claims. Sources never receive that key's
 // credentials; verified local uploads replace server-side fetch of event URLs.
 type Client struct {
-	base string
-	host string
-	key  nostr.SecretKey
-	http *http.Client
+	base   string
+	host   string
+	key    nostr.SecretKey
+	http   *http.Client
+	source *http.Client
 }
 
-func NewClient(origin string, key nostr.SecretKey) (*Client, error) {
+func NewClient(origin string, key nostr.SecretKey, forbidden ...string) (*Client, error) {
+	return newClient(origin, key, nil, forbidden...)
+}
+
+func newClient(origin string, key nostr.SecretKey, roots *x509.CertPool, forbidden ...string) (*Client, error) {
 	u, err := url.Parse(origin)
 	if err != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil || u.ForceQuery || u.RawQuery != "" || u.Fragment != "" || (u.EscapedPath() != "" && u.EscapedPath() != "/") || key == (nostr.SecretKey{}) {
 		return nil, errors.New("keeper requires an HTTPS origin and dedicated signer")
 	}
-	h := safefetch.NewClient()
-	h.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
-	return &Client{strings.TrimSuffix(origin, "/"), strings.ToLower(u.Hostname()), key, h}, nil
+	h, err := safefetch.NewClientExcluding(roots)
+	if err != nil {
+		return nil, err
+	}
+	source, err := safefetch.NewClientExcluding(roots, forbidden...)
+	if err != nil {
+		return nil, err
+	}
+	denyRedirect := func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	h.CheckRedirect, source.CheckRedirect = denyRedirect, denyRedirect
+	return &Client{strings.TrimSuffix(origin, "/"), strings.ToLower(u.Hostname()), key, h, source}, nil
 }
 
 func (c *Client) request(ctx context.Context, method, path, action, digest string, body *verifiedBody) (*http.Response, error) {
@@ -114,21 +128,31 @@ type verifiedBody struct {
 
 func (b *verifiedBody) close() { b.file.Close() }
 
-func (c *Client) fetch(ctx context.Context, source, digest string, limit int64) (*verifiedBody, error) {
+func (c *Client) fetch(ctx context.Context, source, digest string, limit int64, fromKeeper bool) (*verifiedBody, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, source, nil)
 	if err != nil {
-		return nil, errors.New("invalid blob source")
+		return nil, fmt.Errorf("%w: invalid blob source", errPermanent)
 	}
-	resp, err := c.http.Do(req)
+	transport := c.source
+	if fromKeeper {
+		transport = c.http
+	}
+	resp, err := transport.Do(req)
 	if err != nil {
+		if errors.Is(err, safefetch.ErrPolicy) && !errors.Is(err, safefetch.ErrDNS) {
+			return nil, fmt.Errorf("%w: outbound source policy", errPermanent)
+		}
 		return nil, errors.New("blob source transport failed")
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != 200 {
+		if resp.StatusCode < 500 && resp.StatusCode != 408 && resp.StatusCode != 429 {
+			return nil, fmt.Errorf("%w: blob source status %d", errPermanent, resp.StatusCode)
+		}
 		return nil, fmt.Errorf("blob source status %d", resp.StatusCode)
 	}
 	if resp.ContentLength > limit {
-		return nil, errors.New("blob exceeds byte limit")
+		return nil, fmt.Errorf("%w: blob exceeds byte limit", errPermanent)
 	}
 	f, err := os.CreateTemp("", "grasp-keeper-*")
 	if err != nil {
@@ -149,9 +173,9 @@ func (c *Client) fetch(ctx context.Context, source, digest string, limit int64) 
 		case err != nil:
 			return nil, errors.New("blob stream failed")
 		case n > limit:
-			return nil, errors.New("blob exceeds byte limit")
+			return nil, fmt.Errorf("%w: blob exceeds byte limit", errPermanent)
 		default:
-			return nil, errors.New("blob digest mismatch")
+			return nil, fmt.Errorf("%w: blob digest mismatch", errPermanent)
 		}
 	}
 	body.size = n
@@ -195,7 +219,17 @@ func (c *Client) release(ctx context.Context, digest string) error {
 	}
 	defer resp.Body.Close()
 	switch resp.StatusCode {
-	case 200, 202, 204, 404:
+	case 200, 204:
+		return nil
+	case 202, 404:
+		resp.Body.Close()
+		listed, err := c.list(ctx)
+		if err != nil {
+			return err
+		}
+		if listed[digest] {
+			return errors.New("keeper release not confirmed by listing")
+		}
 		return nil
 	}
 	return fmt.Errorf("keeper DELETE status %d", resp.StatusCode)
