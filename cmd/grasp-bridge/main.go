@@ -396,6 +396,8 @@ func main() {
 	giteaClient := gitea.NewClient(cfg.GiteaURL, cfg.GiteaAdminToken).WithAdminUser(cfg.GiteaAdminUser)
 	hookInstaller := hooks.NewInstaller(cfg.GiteaRepositoriesDir, cfg.HookBinaryPath, cfg.HookRelayURL)
 	hookInstaller.SetPolicyStore(policies)
+	bindArchiveAccess(cfg, policies, st)
+	hookInstaller.SetArchiveAccess(cfg.GRASP05Enabled)
 	nip05Resolver := nip05resolve.NewResolver(5 * time.Minute)
 	tenantSvc := tenant.New(sharedStore, giteaClient, cfg.TenantReconciliationEnabled, logger).WithDomainAffiliationMaxAge(cfg.DomainAffiliationMaxAge)
 	provisionerSvc := provisioner.New(cfg, st, sharedStore, tenantSvc, giteaClient, hookInstaller, nip05Resolver, logger)
@@ -411,6 +413,11 @@ func main() {
 	// This re-installs hooks for mappings saved with hook_installed=false.
 	if err := provisionerSvc.ReconcileHooks(context.Background()); err != nil {
 		logger.Warn("hook reconciliation had errors", "error", err)
+	}
+
+	if err := refreshArchiveHooks(context.Background(), cfg.GRASP05Enabled, st, hookInstaller); err != nil {
+		logger.Error("failed to install archive access guard", "error", err)
+		os.Exit(1)
 	}
 
 	// Migrate every served repository to the required GRASP-01 upload-pack
@@ -481,8 +488,12 @@ func main() {
 			os.Exit(1)
 		}
 		hydrator = proactivesync.NewHydrator(proactiveSyncSvc, admission, st, cfg.ProactiveSyncInterval)
-		hydrator.SetAnnouncementProvisioner(provisionerSvc.HandleParityAnnouncement)
+		hydrator.SetAnnouncementProvisioner(hydrationProvisioner(cfg.GRASP05Enabled, provisionerSvc, admission))
 		hydrator.SetReady(profiles.git.Store)
+		if cfg.GRASP05Enabled {
+			go notifyArchivePolicyChanges(ctx, policies, admission, st, logger)
+			profiles.archive.Store(true)
+		}
 	}
 	go func() {
 		defer close(proactiveSyncDone)

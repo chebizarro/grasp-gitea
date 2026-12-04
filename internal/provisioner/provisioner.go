@@ -158,16 +158,25 @@ func (s *Service) linkedOwner(ctx context.Context, npub, pubkey string) (string,
 }
 
 func (s *Service) HandleAnnouncementEvent(ctx context.Context, ev *nostr.Event, relayURL string) error {
-	return s.handleAnnouncement(ctx, ev, relayURL, false)
+	return s.handleAnnouncement(ctx, ev, relayURL, false, false)
 }
 
 // HandleParityAnnouncement provisions from signed input and local identity
 // data only. It is safe to call on a Git hydration retry deadline.
 func (s *Service) HandleParityAnnouncement(ctx context.Context, ev *nostr.Event, relayURL string) error {
-	return s.handleAnnouncement(ctx, ev, relayURL, true)
+	return s.handleAnnouncement(ctx, ev, relayURL, true, false)
 }
 
-func (s *Service) handleAnnouncement(ctx context.Context, ev *nostr.Event, relayURL string, localOnly bool) error {
+// HandleAdmittedParityAnnouncement is only for the hydration worker after
+// admission has revalidated the current held announcement.
+func (s *Service) HandleAdmittedParityAnnouncement(ctx context.Context, ev *nostr.Event, relayURL, disposition string) error {
+	if s.cfg.GRASP05Enabled && (disposition == "archive" || disposition == "maintainer") {
+		return s.handleAnnouncement(ctx, ev, relayURL, true, true)
+	}
+	return s.HandleParityAnnouncement(ctx, ev, relayURL)
+}
+
+func (s *Service) handleAnnouncement(ctx context.Context, ev *nostr.Event, relayURL string, localOnly, admittedNonListed bool) error {
 	metrics.IncAnnouncementReceived()
 	if ev == nil {
 		metrics.IncAnnouncementRejected()
@@ -203,18 +212,24 @@ func (s *Service) handleAnnouncement(ctx context.Context, ev *nostr.Event, relay
 		return fmt.Errorf("missing d tag for announcement %s", ev.ID)
 	}
 
-	cloneURL, ok := findCloneForService(ev.Tags, s.cfg.GraspPublicURL, s.cfg.ClonePrefix, npub, repoID)
-	if !ok {
-		metrics.IncAnnouncementRejected()
-		return fmt.Errorf("announcement %s does not list this service in clone tags", ev.ID)
-	}
-	if !cloneMatchesRepoID(cloneURL, repoID) {
-		metrics.IncAnnouncementRejected()
-		return fmt.Errorf("announcement %s clone URL does not match repo id %s", ev.ID, repoID)
-	}
-	if !hasRelayForService(ev.Tags, s.serviceRelayURL()) {
-		metrics.IncAnnouncementRejected()
-		return fmt.Errorf("announcement %s does not list this service in relays tags", ev.ID)
+	var cloneURL string
+	if admittedNonListed {
+		cloneURL = getTagValue(ev.Tags, "clone")
+	} else {
+		var ok bool
+		cloneURL, ok = findCloneForService(ev.Tags, s.cfg.GraspPublicURL, s.cfg.ClonePrefix, npub, repoID)
+		if !ok {
+			metrics.IncAnnouncementRejected()
+			return fmt.Errorf("announcement %s does not list this service in clone tags", ev.ID)
+		}
+		if !cloneMatchesRepoID(cloneURL, repoID) {
+			metrics.IncAnnouncementRejected()
+			return fmt.Errorf("announcement %s clone URL does not match repo id %s", ev.ID, repoID)
+		}
+		if !hasRelayForService(ev.Tags, s.serviceRelayURL()) {
+			metrics.IncAnnouncementRejected()
+			return fmt.Errorf("announcement %s does not list this service in relays tags", ev.ID)
+		}
 	}
 
 	if err := s.provisionFromAnnouncement(ctx, npub, ev.PubKey.Hex(), repoID, cloneURL, ev.ID.Hex(), relayURL, tenantPlacementIntent(ev.Tags), localOnly); err != nil {
@@ -310,6 +325,14 @@ func (s *Service) provisionFromAnnouncement(ctx context.Context, npub string, pu
 	collaboratorUser := ""
 	var repo gitea.Repository
 	repoCreated := false
+	createRepo := s.gitea.CreateRepo
+	archivePlacement := s.cfg.GRASP05Enabled && localOnly
+	coordinate := "30617:" + pubkey + ":" + repoID
+	if archivePlacement {
+		createRepo = func(ctx context.Context, owner, name string) (gitea.Repository, error) {
+			return s.createParityRepository(ctx, owner, name, coordinate)
+		}
+	}
 	if exactLinked {
 		if existing.Migrating {
 			return fmt.Errorf("repository migration in progress; provisioning is temporarily disabled")
@@ -343,7 +366,7 @@ func (s *Service) provisionFromAnnouncement(ctx context.Context, npub string, pu
 			orgName, repoName, tenantHost = tenant.OrgName, tenantRepoName(repoID, pubkey), tenant.Host
 			orgLinked, tenantPlaced, collaboratorUser = true, true, user
 			var createErr error
-			repo, createErr = s.gitea.CreateRepo(lockedCtx, orgName, repoName)
+			repo, createErr = createRepo(lockedCtx, orgName, repoName)
 			if createErr != nil {
 				return fmt.Errorf("create tenant repo %s/%s: %w", orgName, repoName, createErr)
 			}
@@ -413,7 +436,7 @@ func (s *Service) provisionFromAnnouncement(ctx context.Context, npub string, pu
 			return fmt.Errorf("linked repo %s/%s has Gitea id %d, expected %d", orgName, repoName, repo.ID, existing.GiteaRepoID)
 		}
 	} else if !repoCreated {
-		repo, err = s.gitea.CreateRepo(ctx, orgName, repoName)
+		repo, err = createRepo(ctx, orgName, repoName)
 		if err != nil {
 			return fmt.Errorf("create unlinked repo %s/%s: %w", orgName, repoName, err)
 		}
@@ -456,6 +479,12 @@ func (s *Service) provisionFromAnnouncement(ctx context.Context, npub string, pu
 
 	if err := s.store.SetHookInstalled(ctx, npub, repoID, true); err != nil {
 		return fmt.Errorf("mark hook installed: %w", err)
+	}
+
+	if archivePlacement {
+		if err := s.releaseParityRepository(orgName, repoName, coordinate); err != nil {
+			return err
+		}
 	}
 
 	s.logger.Info("provisioned repository", "npub", npub, "org_name", orgName, "repo_id", repoID, "relay", sourceRelay, "event", sourceEvent)

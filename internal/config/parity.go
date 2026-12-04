@@ -309,7 +309,7 @@ func parityMatch(raw string) (string, bool) {
 }
 
 func parityHostname(raw string) (string, bool) {
-	host := strings.TrimSuffix(strings.ToLower(raw), ".")
+	host := ArchiveServiceHostname(raw)
 	if len(host) > 253 || net.ParseIP(host) != nil {
 		return "", false
 	}

@@ -54,12 +54,12 @@ func fingerprint(filter nostr.Filter) string {
 	return hex.EncodeToString(sum[:])
 }
 
-func planSubscriptions(index map[string]acceptedTarget, excluded map[string]bool) map[string]filtersByKey {
+func planSubscriptions(index map[string]acceptedTarget, excluded map[string]bool, blocked ...func(string) bool) map[string]filtersByKey {
 	out := make(map[string]filtersByKey)
 	announcements := make(map[string][]nostr.Event)
 	threads := make(map[string][]string)
 	for id, item := range index {
-		if item.coordinate == "" {
+		if item.coordinate == "" || (len(blocked) != 0 && blocked[0](item.coordinate)) {
 			continue
 		}
 		if item.event.Kind == relay.KindRepositoryAnnouncement {
@@ -225,6 +225,10 @@ func (p *subscriptionPlanner) run(ctx context.Context, self []string) error {
 		}
 	}
 	index := make(map[string]acceptedTarget)
+	var archivePolicyChange <-chan struct{}
+	if p.policyChanges != nil && p.admission.ArchiveAccessEnabled() {
+		archivePolicyChange = p.policyChanges()
+	}
 	var mu sync.Mutex
 	kinds := append(slices.Clone(anchorKinds), relay.KindRepositoryAnnouncement)
 	mailboxIndex := make(map[string]acceptedTarget)
@@ -297,13 +301,28 @@ func (p *subscriptionPlanner) run(ctx context.Context, self []string) error {
 			policyChange = p.policyChanges()
 		}
 		mu.Lock()
+		select {
+		case <-archivePolicyChange:
+			archivePolicyChange = p.policyChanges()
+			clear(index)
+			clear(mailboxIndex)
+			err := p.admission.WalkVisibleCoordinates(ctx, nostr.Filter{Kinds: kinds}, track)
+			if err != nil {
+				mu.Unlock()
+				return err
+			}
+		default:
+		}
+		if archivePolicyChange != nil {
+			policyChange = archivePolicyChange
+		}
 		baseSnapshot := maps.Clone(index)
 		var mailboxSnapshot map[string]acceptedTarget
 		if p.mailbox != nil {
 			mailboxSnapshot = maps.Clone(mailboxIndex)
 		}
 		mu.Unlock()
-		desired := planSubscriptions(baseSnapshot, excluded)
+		desired := planSubscriptions(baseSnapshot, excluded, p.admission.RepositoryBlacklisted)
 		var mailboxTargets map[string]filtersByKey
 		var mailboxExpiry time.Time
 		var mailboxTopologyReady bool

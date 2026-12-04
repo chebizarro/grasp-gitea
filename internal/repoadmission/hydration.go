@@ -170,6 +170,13 @@ func (s *Service) PendingGitOffer(ctx context.Context, coordinate nostrauthz.Rep
 			return nostr.Event{}, nostr.Event{}, false, err
 		}
 		if !held.SoftExpired && held.Expires.After(s.now()) {
+			decision, err := s.policy(ctx, Input{Event: ann, Origin: Origin(held.Origin), SourceRelay: held.Source})
+			if errors.Is(err, ErrRejected) || decision.Disposition == "archive" {
+				continue
+			}
+			if err != nil {
+				return nostr.Event{}, nostr.Event{}, false, err
+			}
 			return ann, d.Event, true, nil
 		}
 	}

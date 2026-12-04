@@ -29,15 +29,19 @@ var uploadPackCapabilities = [][2]string{
 var safeShellValue = regexp.MustCompile(`^[a-zA-Z0-9:/_.\-]+$`)
 
 const migrationMarker = "grasp-migrating"
+const archiveHookExport = "export GRASP_HOOK_ARCHIVE_ACCESS=1\n"
 
 type Installer struct {
 	repositoriesPath string
 	hookBinaryPath   string
 	hookRelayURL     string
 	policy           *policy.Store
+	archiveAccess    bool
 }
 
 func (i *Installer) SetPolicyStore(store *policy.Store) { i.policy = store }
+
+func (i *Installer) SetArchiveAccess(enabled bool) { i.archiveAccess = enabled }
 
 func (i *Installer) relayURL() string {
 	if snapshot := i.policy.Current(); snapshot != nil && snapshot.HookRelayURL != "" {
@@ -85,6 +89,24 @@ func (i *Installer) InstallAt(orgName, repoName, npub, repoID string) error {
 	return nil
 }
 
+// RefreshArchiveAccess updates managed receive hooks after a boot-mode change.
+// When disabled, leave pre-W5 hooks untouched unless they carry our archive guard.
+func (i *Installer) RefreshArchiveAccess(orgName, repoName, npub, repoID string) error {
+	if !i.archiveAccess {
+		body, err := os.ReadFile(filepath.Join(i.repositoriesPath, orgName, repoName+".git", "hooks", "pre-receive"))
+		if os.IsNotExist(err) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if !strings.Contains(string(body), archiveHookExport) {
+			return nil
+		}
+	}
+	return i.InstallAt(orgName, repoName, npub, repoID)
+}
+
 func (i *Installer) renderHook(npub, repoID string, migrationAware bool) (string, error) {
 	hookRelayURL := i.relayURL()
 	for name, val := range map[string]string{"hookRelayURL": hookRelayURL, "npub": npub, "repoID": repoID, "hookBinaryPath": i.hookBinaryPath} {
@@ -95,6 +117,11 @@ func (i *Installer) renderHook(npub, repoID string, migrationAware bool) (string
 	guard := ""
 	if migrationAware {
 		guard = fmt.Sprintf("if [ -e \"$(git rev-parse --git-dir)/%s\" ]; then\n  echo 'repository migration in progress; pushes are temporarily disabled' >&2\n  exit 1\nfi\n", migrationMarker)
+	}
+	if i.archiveAccess {
+		guard += archiveHookExport
+	} else {
+		guard += "unset GRASP_HOOK_ARCHIVE_ACCESS\n"
 	}
 	return fmt.Sprintf("#!/bin/sh\n%sexport GRASP_HOOK_RELAY_URL='%s'\nexport GRASP_REPO_NPUB='%s'\nexport GRASP_REPO_ID='%s'\nexec '%s' \"$@\"\n", guard, hookRelayURL, npub, repoID, i.hookBinaryPath), nil
 }

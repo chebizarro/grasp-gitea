@@ -218,7 +218,8 @@ func startEmbeddedRelay(ctx context.Context, cfg config.Config, policies *policy
 		logger.Warn("embedded relay cannot derive configured bridge pubkey", "error", bridgeKeyErr)
 	}
 	resolve := makeStateEventResolver(repoStore, announcements(query), trustedBridgePubkey, cfg.GRASP02Enabled || cfg.GRASPCIEnabled)
-	rules := repoadmission.Rules{Config: cfg.ParityConfig, RepositoriesDir: cfg.GiteaRepositoriesDir, Ledger: repoStore,
+	archiveLists := bindArchiveAccess(cfg, policies, repoStore)
+	rules := repoadmission.Rules{Config: cfg.ParityConfig, RepositoriesDir: cfg.GiteaRepositoriesDir, Ledger: repoStore, ArchiveLists: archiveLists,
 		Listed: provision.IsListedAnnouncement, ResolveState: resolve, Query: query,
 		WalkVisible: func(ctx context.Context, f nostr.Filter, visit func(nostr.Event) bool) error {
 			return admission.WalkVisible(ctx, f, visit)

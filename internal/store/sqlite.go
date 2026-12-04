@@ -212,7 +212,9 @@ type ReflectedEvent struct {
 const DefaultEchoGuardWindow = 5 * time.Minute
 
 type SQLiteStore struct {
-	db *sql.DB
+	db              *sql.DB
+	archiveBlocked  func(string) bool
+	archiveReadOnly bool
 	// userLocks implements WithUserLock for the single-node backend: an
 	// in-process striped mutex. Cross-node exclusion is the Postgres
 	// backend's job (advisory locks).

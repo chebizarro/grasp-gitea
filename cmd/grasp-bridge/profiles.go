@@ -11,6 +11,7 @@ type profileRegistry struct {
 	relay   atomic.Uint32
 	git     atomic.Bool
 	mailbox atomic.Bool
+	archive atomic.Bool
 }
 
 func (p *profileRegistry) relayReady(live, retained bool) {
@@ -37,6 +38,9 @@ func supportedProfiles(enabled bool, registry []*profileRegistry) []string {
 		r := registry[0]
 		if r.relay.Load() == 3 && r.git.Load() {
 			profiles = append(profiles, "GRASP-02")
+			if r.archive.Load() {
+				profiles = append(profiles, "GRASP-05")
+			}
 		}
 	}
 	return profiles

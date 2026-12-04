@@ -234,8 +234,11 @@ func (s *SQLiteStore) FinishAdmission(ctx context.Context, a AdmissionRecord, ba
 			return err
 		}
 	}
-	if a.Kind == 30617 {
-		if _, err = tx.ExecContext(ctx, `UPDATE repo_lifecycle SET visibility='active', active_announcement_id=? WHERE coordinate=? AND visibility='pending'`, a.ID, a.Coordinate); err != nil {
+	if a.Kind == 30617 && a.Coordinate != "" {
+		if _, err = tx.ExecContext(ctx, `INSERT INTO repo_lifecycle(coordinate,visibility,active_announcement_id,disposition)
+	SELECT ?, 'active', ?, ? WHERE ? IN ('archive','maintainer') OR EXISTS (SELECT 1 FROM repo_lifecycle WHERE coordinate=?)
+	ON CONFLICT(coordinate) DO UPDATE SET visibility='active', active_announcement_id=excluded.active_announcement_id, disposition=excluded.disposition
+	WHERE repo_lifecycle.visibility IN ('pending','active')`, a.Coordinate, a.ID, a.Disposition, a.Disposition, a.Coordinate); err != nil {
 			return err
 		}
 	}
@@ -269,27 +272,18 @@ func (s *SQLiteStore) AdmissionVisibility(ctx context.Context, id string) (strin
 	if errors.Is(err, sql.ErrNoRows) {
 		return "", false, nil
 	}
-	return coord, visible, err
+	return coord, visible && !s.RepositoryBlacklisted(coord), err
 }
 
 func (s *SQLiteStore) RepositoryVisibility(ctx context.Context, coord string) (int64, bool, error) {
-	var gen int64
-	var visible bool
-	err := s.db.QueryRowContext(ctx, `SELECT generation,visibility='active' FROM repo_lifecycle WHERE coordinate=?`, coord).Scan(&gen, &visible)
-	if errors.Is(err, sql.ErrNoRows) {
-		return 0, true, nil
-	}
+	gen, visible, _, err := s.RepositoryAccess(ctx, coord)
 	return gen, visible, err
 }
 
 // PhysicalRepositoryVisible applies the coordinate lifecycle gate to a Gitea
 // route. Unmanaged repositories have no lifecycle row and retain proxy access.
 func (s *SQLiteStore) PhysicalRepositoryVisible(ctx context.Context, owner, repo string, giteaID int64) (bool, error) {
-	var visible bool
-	err := s.db.QueryRowContext(ctx, `SELECT NOT EXISTS(SELECT 1 FROM mappings m
-	JOIN repo_lifecycle l ON l.coordinate='30617:'||m.pubkey||':'||m.repo_id
-	WHERE l.visibility<>'active' AND ((? > 0 AND m.gitea_repo_id=?) OR
-	(m.owner=? COLLATE NOCASE AND COALESCE(NULLIF(m.repo_name,''),m.repo_id)=? COLLATE NOCASE)))`, giteaID, giteaID, owner, repo).Scan(&visible)
+	visible, _, err := s.PhysicalRepositoryAccess(ctx, owner, repo, giteaID)
 	return visible, err
 }
 

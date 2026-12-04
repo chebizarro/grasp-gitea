@@ -47,6 +47,15 @@ func (s *Service) BootstrapConsumer(ctx context.Context, name string, f nostr.Fi
 	if err != nil {
 		return err
 	}
+	if err := s.WalkVisibleCoordinates(ctx, f, visit); err != nil {
+		return err
+	}
+	return s.ledger.AckAdmissionFeed(ctx, name, seq)
+}
+
+// WalkVisibleCoordinates rechecks the current visibility of each indexed event
+// without advancing a consumer's durable offset.
+func (s *Service) WalkVisibleCoordinates(ctx context.Context, f nostr.Filter, visit func(nostr.Event, string)) error {
 	var lookupErr error
 	if err := s.WalkVisible(ctx, f, func(ev nostr.Event) bool {
 		var coord string
@@ -59,10 +68,7 @@ func (s *Service) BootstrapConsumer(ctx context.Context, name string, f nostr.Fi
 	}); err != nil {
 		return err
 	}
-	if lookupErr != nil {
-		return lookupErr
-	}
-	return s.ledger.AckAdmissionFeed(ctx, name, seq)
+	return lookupErr
 }
 
 // SyncPrerequisiteChanges returns a notification closed when admission or

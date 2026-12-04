@@ -63,6 +63,13 @@ func main() {
 		reject("invalid decoded pubkey")
 	}
 
+	archiveAccess := os.Getenv("GRASP_HOOK_ARCHIVE_ACCESS") == "1"
+	if archiveAccess {
+		if err := checkRepositoryPushAccess(ctx, pubkey, repoID); err != nil {
+			reject(err.Error())
+		}
+	}
+
 	updates, err := collectPushUpdates(os.Stdin)
 	if err != nil {
 		reject(err.Error())
@@ -93,6 +100,11 @@ func main() {
 			reject("push verification timed out")
 		}
 		reject(err.Error())
+	}
+	if archiveAccess {
+		if err := checkRepositoryPushAccess(ctx, pubkey, repoID); err != nil {
+			reject(err.Error())
+		}
 	}
 }
 

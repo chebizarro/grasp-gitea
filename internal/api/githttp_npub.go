@@ -79,13 +79,20 @@ func (s *Server) allowPhysicalRepository(w http.ResponseWriter, r *http.Request)
 	if (owner == "" || repo == "") && id <= 0 {
 		return true
 	}
-	visible, err := s.store.PhysicalRepositoryVisible(r.Context(), owner, repo, id)
-	if err == nil && visible && strings.HasSuffix(strings.ToLower(repo), ".git") {
-		visible, err = s.store.PhysicalRepositoryVisible(r.Context(), owner, repo[:len(repo)-4], id)
+	if !s.allowPhysicalPlacement(w, owner, repo) {
+		return false
 	}
-	if err == nil && visible && strings.HasSuffix(strings.ToLower(repo), ".wiki.git") {
-		// Gitea serves the wiki Git database under the parent repository.
-		visible, err = s.store.PhysicalRepositoryVisible(r.Context(), owner, repo[:len(repo)-len(".wiki.git")], id)
+	visible, writable, err := s.store.PhysicalRepositoryAccess(r.Context(), owner, repo, id)
+	for _, suffix := range []string{".git", ".wiki.git"} {
+		if err == nil && visible && strings.HasSuffix(strings.ToLower(repo), suffix) {
+			alias := repo[:len(repo)-len(suffix)]
+			if !s.allowPhysicalPlacement(w, owner, alias) {
+				return false
+			}
+			var aliasWritable bool
+			visible, aliasWritable, err = s.store.PhysicalRepositoryAccess(r.Context(), owner, alias, id)
+			writable = writable && aliasWritable
+		}
 	}
 	if err != nil {
 		http.Error(w, "repository visibility unavailable", http.StatusServiceUnavailable)
@@ -93,6 +100,10 @@ func (s *Server) allowPhysicalRepository(w http.ResponseWriter, r *http.Request)
 	}
 	if !visible {
 		http.NotFound(w, r)
+		return false
+	}
+	if !writable && archiveNativeWrite(r) {
+		http.Error(w, "repository is read-only", http.StatusForbidden)
 		return false
 	}
 	return true
@@ -155,7 +166,7 @@ func (s *Server) gitHTTPNpubProxy(w http.ResponseWriter, r *http.Request, npub, 
 	mapping, err := s.store.GetMapping(r.Context(), npub, repoID)
 	if err == nil {
 		coordinate := nostrauthz.RepositoryCoordinate{OwnerPubkey: mapping.Pubkey, RepoID: mapping.RepoID}
-		_, visible, visibilityErr := s.store.RepositoryVisibility(r.Context(), coordinate.String())
+		_, visible, writable, visibilityErr := s.store.RepositoryAccess(r.Context(), coordinate.String())
 		if visibilityErr != nil {
 			http.Error(w, "repository visibility unavailable", http.StatusServiceUnavailable)
 			return
@@ -165,6 +176,10 @@ func (s *Server) gitHTTPNpubProxy(w http.ResponseWriter, r *http.Request, npub, 
 				return
 			}
 			http.NotFound(w, r)
+			return
+		}
+		if !writable && mappedRequestWrites(r, gitSubpath) {
+			http.Error(w, "repository is read-only", http.StatusForbidden)
 			return
 		}
 	}
