@@ -83,6 +83,9 @@ func TestGRASP05EmbeddedStartupWiresGiteaArchiveTransition(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer db.Close()
+	if err := db.BindRepositoryTrustProfile(ctx, false); err != nil {
+		t.Fatal(err)
+	}
 	ev := nostr.Event{Kind: nostr.KindRepositoryAnnouncement, CreatedAt: nostr.Now(), Tags: nostr.Tags{{"d", "repo"}, {"clone", "https://remote.invalid/repo.git"}}}
 	if err := ev.Sign([32]byte{31: 8}); err != nil {
 		t.Fatal(err)

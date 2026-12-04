@@ -6,9 +6,11 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"encoding/pem"
 	"errors"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/http/cgi"
 	"net/http/httptest"
@@ -16,6 +18,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -29,6 +32,7 @@ import (
 	"github.com/sharegap/grasp-gitea/internal/gitea"
 	"github.com/sharegap/grasp-gitea/internal/giteaproxy"
 	"github.com/sharegap/grasp-gitea/internal/graspprivate"
+	"github.com/sharegap/grasp-gitea/internal/hooks"
 	"github.com/sharegap/grasp-gitea/internal/policy"
 	"github.com/sharegap/grasp-gitea/internal/proactivesync"
 	"github.com/sharegap/grasp-gitea/internal/provisioner"
@@ -47,6 +51,8 @@ type privatePeerFixture struct {
 	serviceKey  nostr.SecretKey
 	root        string
 	backendHits atomic.Int64
+	webhookHits atomic.Int64
+	hookOrigin  string
 }
 
 func newPrivatePeerFixture(t *testing.T, ctx context.Context, owner nostr.PubKey, seed string, git func(...string) string) *privatePeerFixture {
@@ -66,16 +72,45 @@ func newPrivatePeerFixture(t *testing.T, ctx context.Context, owner nostr.PubKey
 	}))
 	t.Cleanup(p.server.Close)
 	p.endpoint, _ = relay.NormalizeEndpoint("wss" + strings.TrimPrefix(p.server.URL, "https"))
-	gitHTTP := &cgi.Handler{Path: filepath.Join(git("--exec-path"), "git-http-backend"), Dir: p.root, Env: []string{"GIT_PROJECT_ROOT=" + p.root, "GIT_HTTP_EXPORT_ALL=1"}, InheritEnv: []string{"PATH"}}
+	adminTokenFile := filepath.Join(p.root, "hook-token")
+	if err := os.WriteFile(adminTokenFile, []byte("fixture-hook-token"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	loopback := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		handlers.Load().(http.Handler).ServeHTTP(w, r)
+	}))
+	t.Cleanup(loopback.Close)
+	p.hookOrigin = loopback.URL
+	var private atomic.Bool
+	gitHTTP := &cgi.Handler{Path: filepath.Join(git("--exec-path"), "git-http-backend"), Dir: p.root, Env: []string{"GIT_PROJECT_ROOT=" + p.root, "GIT_HTTP_EXPORT_ALL=1", "GRASP_HOOK_ADMIN_TOKEN_FILE=" + adminTokenFile}, InheritEnv: []string{"PATH"}}
 	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		p.backendHits.Add(1)
+		repo := map[string]any{"id": 11, "name": "repo", "owner": map[string]string{"username": "org"}, "private": private.Load()}
+		if r.URL.Path == "/api/v1/repos/search" {
+			data := []any{}
+			if !private.Load() {
+				data = append(data, repo)
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "data": data})
+			return
+		}
 		if r.URL.Path == "/api/v1/repos/org/repo" {
-			_ = json.NewEncoder(w).Encode(map[string]any{"id": 11, "name": "repo", "private": false})
+			if r.Method == http.MethodPatch {
+				var patch map[string]bool
+				if json.NewDecoder(r.Body).Decode(&patch) != nil || !patch["private"] {
+					w.WriteHeader(400)
+					return
+				}
+				private.Store(true)
+				w.WriteHeader(204)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(repo)
 			return
 		}
 		if strings.HasPrefix(r.URL.Path, "/org/repo.git/") {
-			if strings.HasPrefix(r.Header.Get("Authorization"), "Nostr ") {
-				w.WriteHeader(500)
+			if user, pass, ok := r.BasicAuth(); !ok || user != "fixture-backend" || pass != "fixture-password" || !private.Load() {
+				w.WriteHeader(401)
 				return
 			}
 			gitHTTP.ServeHTTP(w, r)
@@ -88,6 +123,12 @@ func newPrivatePeerFixture(t *testing.T, ctx context.Context, owner nostr.PubKey
 	if err := os.WriteFile(keyPath, []byte(nip19.EncodeNsec(p.serviceKey)), 0600); err != nil {
 		t.Fatal(err)
 	}
+	port, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	portNumber := port.Addr().(*net.TCPAddr).Port
+	_ = port.Close()
 	for name, value := range map[string]string{
 		"GRASP02_ENABLED": "true", "GRASP06_ENABLED": "false", "GRASP08_ENABLED": "true", "GRASP_PRIVATE_MEMBERS": owner.Hex(),
 		"GRASP_SERVICE_SIGNER_FILE": keyPath, "EMBEDDED_RELAY": "true", "EMBEDDED_RELAY_DB": filepath.Join(p.root, "lmdb"),
@@ -95,11 +136,11 @@ func newPrivatePeerFixture(t *testing.T, ctx context.Context, owner nostr.PubKey
 		"GRASP_PUBLIC_URL": p.server.URL, "GRASP_RELAY_URL": p.endpoint, "GRASP_PRIVATE_PUBLIC_ORIGIN": p.server.URL,
 		"CLONE_PREFIX": p.server.URL, "GITEA_URL": backend.URL, "GITEA_ADMIN_TOKEN": "fixture-gitea-token",
 		"LISTEN": "127.0.0.1:18090", "GITEA_FULL_PROXY_ENABLED": "true", "ADMIN_API_TOKEN": "fixture-hook-token",
-		"GRASP_EDGE_SHARED_SECRET": strings.Repeat("x", 48),
+		"GRASP_EDGE_SHARED_SECRET": strings.Repeat("x", 48), "GITEA_ADMIN_USER": "fixture-admin",
+		"GIT_BACKEND_USER": "fixture-backend", "GIT_BACKEND_PASSWORD": "fixture-password", "EMBEDDED_RELAY_PORT": strconv.Itoa(portNumber),
 	} {
 		t.Setenv(name, value)
 	}
-	var err error
 	p.cfg, err = config.Load()
 	if err != nil {
 		t.Fatal(err)
@@ -112,6 +153,9 @@ func newPrivatePeerFixture(t *testing.T, ctx context.Context, owner nostr.PubKey
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { p.db.Close() })
+	if err := p.db.BindRepositoryTrustProfile(ctx, true); err != nil {
+		t.Fatal(err)
+	}
 	if err := p.db.UpsertMapping(ctx, store.Mapping{Npub: nip19.EncodeNpub(owner), Pubkey: owner.Hex(), RepoID: "repo", Owner: "org", RepoName: "repo", GiteaRepoID: 11, HookInstalled: true}); err != nil {
 		t.Fatal(err)
 	}
@@ -119,6 +163,13 @@ func newPrivatePeerFixture(t *testing.T, ctx context.Context, owner nostr.PubKey
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 	native := gitea.NewClient(backend.URL, p.cfg.GiteaAdminToken)
 	provision := provisioner.New(p.cfg, p.db, p.db, nil, native, nil, nil, logger)
+	if err := provision.ReconcilePrivateRepositories(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if !private.Load() {
+		t.Fatal("existing Gitea repository was not sealed")
+	}
+	p.backendHits.Store(0)
 	profiles := &profileRegistry{}
 	local, rootHandler, stop, admission, err := startEmbeddedRelay(ctx, p.cfg, policies, logger, provision, profiles)
 	if err != nil {
@@ -136,13 +187,14 @@ func newPrivatePeerFixture(t *testing.T, ctx context.Context, owner nostr.PubKey
 	})
 	p.gate, p.admission = profiles.private, admission
 	server := api.New(p.cfg, provision, nil, p.db, logger)
-	proxy, err := giteaproxy.New(giteaproxy.Config{GiteaURL: backend.URL, FullProxy: true}, nil, native, p.db, logger)
+	proxy, err := giteaproxy.New(giteaproxy.Config{GiteaURL: backend.URL, FullProxy: true, GitBackendUser: p.cfg.GitBackendUser, GitBackendPassword: p.cfg.GitBackendPassword}, nil, native, p.db, logger)
 	if err != nil {
 		t.Fatal(err)
 	}
 	server.SetGiteaProxy(proxy)
 	server.SetRootRelayHandler(rootHandler)
 	server.SetPrivateBoundary(p.gate.Members, p.cfg.GRASPPrivatePublicOrigin, p.endpoint, p.cfg.EdgeSharedSecret, p.cfg.AdminAPIToken, p.serviceKey.Public(), graspprivate.HookReads(admission))
+	server.SetWebhookHandler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { p.webhookHits.Add(1); w.WriteHeader(204) }))
 	handlers.Store(server.Handler())
 	return p
 }
@@ -164,7 +216,7 @@ func TestGRASP08BootProcess(t *testing.T) {
 }
 
 func TestGRASP08PrivateBoundary(t *testing.T) {
-	ctx, cancel := context.WithTimeout(t.Context(), 22*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), 45*time.Second)
 	defer cancel()
 	git := func(args ...string) string {
 		t.Helper()
@@ -205,6 +257,9 @@ func TestGRASP08PrivateBoundary(t *testing.T) {
 		}
 		r.Header.Set("Authorization", credential)
 		r.Header.Set("X-Grasp-Operator", edge)
+		if edge != peer.cfg.EdgeSharedSecret {
+			r.Header.Set("X-Grasp-Public", "1")
+		}
 		r.Header.Set("Accept", accept)
 		resp, err := peer.server.Client().Do(r)
 		if err != nil {
@@ -240,6 +295,14 @@ func TestGRASP08PrivateBoundary(t *testing.T) {
 		if code != 404 {
 			t.Fatalf("public alternate %s reached a handler: %d", path, code)
 		}
+	}
+	for _, path := range []string{"/webhook/gitea", "/admin/policy", "/api/v1/repos/org/repo", "/repository-state/accepted", "/internal/mirror-sync", "/api/v1/orgs/org/repos"} {
+		if code, _, _ := request(a, "POST", path, "Bearer "+a.cfg.AdminAPIToken, "", ""); code != 404 {
+			t.Fatalf("public POST %s returned %d", path, code)
+		}
+	}
+	if a.webhookHits.Load() != 0 {
+		t.Fatal("public POST reached webhook")
 	}
 	if a.backendHits.Load() != 0 {
 		t.Fatalf("unauthenticated access reached Gitea %d times", a.backendHits.Load())
@@ -309,7 +372,11 @@ func TestGRASP08PrivateBoundary(t *testing.T) {
 		p, peer *privatePeerFixture
 		client  *relay.Client
 	}{{a, b, clientB}, {b, a, clientA}} {
-		workers.Go(func() { _ = pair.p.gate.Members.RunReferences(watchCtx, pair.p.admission, pair.p.endpoint) })
+		// A exercises synchronous visibility updates without a feed watcher.
+		if pair.p == b {
+			workers.Go(func() { _ = pair.p.gate.Members.RunReferences(watchCtx, pair.p.admission, pair.p.endpoint) })
+		}
+		t.Cleanup(func() { pair.p.gate.Members.SetReferences(nil) })
 		workers.Go(func() { pair.p.gate.Members.RunProbes(watchCtx, pair.client.Probe) })
 		for {
 			_, members, changed := pair.p.gate.Members.Snapshot()
@@ -434,6 +501,47 @@ func TestGRASP08PrivateBoundary(t *testing.T) {
 		t.Fatalf("metadata egress: %d public requests", publicCalls.Load())
 	}
 
+	// Exercise the real installed hook through Git smart HTTP. The backend
+	// process here is git-http-backend, not a deployed Gitea instance.
+	hookPath := filepath.Join(t.TempDir(), "grasp-pre-receive")
+	build := exec.CommandContext(ctx, "go", "build", "-o", hookPath, "./cmd/grasp-pre-receive")
+	build.Dir = "../.."
+	if out, err := build.CombinedOutput(); err != nil {
+		t.Fatalf("build hook: %v %s", err, out)
+	}
+	installer := hooks.NewInstaller(a.root, hookPath, a.hookOrigin)
+	installer.SetPrivateMode(true)
+	if err := installer.InstallAt("org", "repo", nip19.EncodeNpub(owner.Public()), "repo"); err != nil {
+		t.Fatal(err)
+	}
+	git("--git-dir", filepath.Join(a.root, "org", "repo.git"), "config", "http.receivepack", "true")
+	approved := makeEvent(owner, 30618, now-2, nostr.Tag{"d", "repo"}, nostr.Tag{"refs/heads/main", newOID}, nostr.Tag{"refs/heads/approved", oldOID})
+	publish(alice, approved)
+	ca := filepath.Join(t.TempDir(), "ca.pem")
+	if err := os.WriteFile(ca, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: a.server.Certificate().Raw}), 0600); err != nil {
+		t.Fatal(err)
+	}
+	push := func(ref string) ([]byte, error) {
+		t.Helper()
+		return exec.CommandContext(ctx, "git", "-C", seed, "-c", "http.sslCAInfo="+ca, "-c", "http.extraHeader=Authorization: "+proof(owner, originA+repoPath, nostr.Now()), "push", originA+repoPath, oldOID+":refs/heads/"+ref).CombinedOutput()
+	}
+	if out, err := push("approved"); err != nil {
+		t.Fatalf("signed push through the installed hook: %v %s", err, out)
+	}
+	if out, err := push("denied"); err == nil || !strings.Contains(string(out), "pre-receive hook declined") {
+		t.Fatalf("unsigned ref push was not denied by the hook: %v %s", err, out)
+	}
+	if got := git("--git-dir", filepath.Join(a.root, "org", "repo.git"), "rev-parse", "refs/heads/approved"); got != oldOID {
+		t.Fatalf("signed push landed at %s", got)
+	}
+	for _, fixture := range []*privatePeerFixture{a, b} {
+		conn, err := net.DialTimeout("tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(fixture.cfg.EmbeddedRelayPort)), time.Second)
+		if err == nil {
+			conn.Close()
+			t.Fatal("standalone embedded relay port is reachable")
+		}
+	}
+
 	// Revocation is driven by an accepted replacement, not by deleting Git data.
 	session, err := b.gate.Members.ConnectApproved(ctx, bToA, a.endpoint)
 	if err != nil {
@@ -461,6 +569,9 @@ func TestGRASP08PrivateBoundary(t *testing.T) {
 	}
 	replacement := makeEvent(owner, 30617, now-1, nostr.Tag{"d", "repo"}, nostr.Tag{"relays", a.endpoint}, nostr.Tag{"clone", originA + repoPath})
 	publish(alice, replacement)
+	if a.gate.Members.Contains(b.serviceKey.Public()) {
+		t.Fatal("acknowledged visibility transition left stale peer membership")
+	}
 	select {
 	case <-session.Done():
 		if errors.Is(session.Err(), context.DeadlineExceeded) || ctx.Err() != nil {

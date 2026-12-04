@@ -14,11 +14,14 @@ import (
 	"github.com/sharegap/grasp-gitea/internal/config"
 	"github.com/sharegap/grasp-gitea/internal/graspprivate"
 	"github.com/sharegap/grasp-gitea/internal/hooks"
+	"github.com/sharegap/grasp-gitea/internal/nostrauthz"
+	"github.com/sharegap/grasp-gitea/internal/policy"
 	"github.com/sharegap/grasp-gitea/internal/publisher"
 	"github.com/sharegap/grasp-gitea/internal/relay"
 	"github.com/sharegap/grasp-gitea/internal/repoadmission"
 	"github.com/sharegap/grasp-gitea/internal/safefetch"
 	"github.com/sharegap/grasp-gitea/internal/store"
+	"strings"
 )
 
 const privateLocalRelay = "ws://in-process/"
@@ -72,8 +75,14 @@ func validatePrivateBoot(cfg *config.Config) error {
 	if err != nil || !validLocalPort(port) || !net.ParseIP(host).IsLoopback() || backendErr != nil || backend.Scheme != "http" || !net.ParseIP(backend.Hostname()).IsLoopback() || !validLocalPort(backend.Port()) || backend.User != nil || backend.RawQuery != "" || backend.Fragment != "" || (backend.Path != "" && backend.Path != "/") {
 		return errors.New("GRASP-08 requires loopback-only LISTEN and GITEA_URL with explicit ports")
 	}
-	if len(cfg.EdgeSharedSecret) < 43 || cfg.AdminAPIToken == "" || !cfg.FullProxyEnabled {
-		return errors.New("GRASP-08 requires full proxy, operator edge secret and hook administrator token")
+	if err := policy.RequireGuardedRepositoryIngress(*cfg, cfg.FullProxyEnabled); err != nil {
+		return err
+	}
+	if len(cfg.EdgeSharedSecret) < 43 || cfg.AdminAPIToken == "" {
+		return errors.New("GRASP-08 requires an operator edge secret and hook administrator token")
+	}
+	if cfg.GiteaAdminUser == "" || cfg.GitBackendUser == "" || cfg.GitBackendPassword == "" || strings.EqualFold(cfg.GitBackendUser, cfg.GiteaAdminUser) {
+		return errors.New("GRASP-08 requires a dedicated GIT_BACKEND_USER and GIT_BACKEND_PASSWORD distinct from the Gitea administrator")
 	}
 	if cfg.GRASPBlossomKeeperURL != "" || cfg.SignetBunkerURL != "" {
 		return errors.New("GRASP-08 cannot use external Blossom retention or a remote bridge signer")
@@ -138,6 +147,18 @@ func preparePrivateHooks(st *store.SQLiteStore, installer *hooks.Installer) erro
 		}
 	}
 	return nil
+}
+
+func privateStatusAuthority(admission *repoadmission.Service) func(context.Context, store.Mapping, nostr.PubKey) (bool, error) {
+	return func(ctx context.Context, mapping store.Mapping, actor nostr.PubKey) (bool, error) {
+		var pool []nostr.Event
+		err := admission.WalkVisible(ctx, nostr.Filter{Kinds: []nostr.Kind{30617}, Tags: nostr.TagMap{"d": {mapping.RepoID}}}, func(ev nostr.Event) bool { pool = append(pool, ev); return true })
+		if err != nil {
+			return false, err
+		}
+		coord := nostrauthz.RepositoryCoordinate{OwnerPubkey: mapping.Pubkey, RepoID: mapping.RepoID}
+		return nostrauthz.NewResolver(pool).IsAuthorized(actor.Hex(), coord.String())
+	}
 }
 
 func installPrivatePublisher(admission *repoadmission.Service, p *publisher.Service, local string) {

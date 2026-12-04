@@ -4,6 +4,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"fiatjaf.com/nostr"
@@ -11,6 +12,17 @@ import (
 	"github.com/sharegap/grasp-gitea/internal/config"
 	"github.com/sharegap/grasp-gitea/internal/graspprivate"
 )
+
+func TestPrivateLandingPageUsesConfiguredOriginWithoutExternalLinks(t *testing.T) {
+	s := &Server{private: &privateBoundary{origin: "https://private.example"}}
+	r := httptest.NewRequest("GET", "https://wrong.example/", nil)
+	w := httptest.NewRecorder()
+	s.serveRepoLandingPage(w, r, "npub1fixture", "repo", true)
+	body := w.Body.String()
+	if !strings.Contains(body, "https://private.example/npub1fixture/repo.git") || !strings.Contains(body, "Nostr credential") || strings.Contains(body, "wrong.example") || strings.Contains(body, "gitworkshop") || strings.Contains(body, "without credentials") {
+		t.Fatal(body)
+	}
+}
 
 type unexpectedGitRead struct{ t *testing.T }
 

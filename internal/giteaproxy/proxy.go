@@ -503,9 +503,10 @@ func (p *Proxy) serveNostrProof(w http.ResponseWriter, r *http.Request, class Cl
 // provisioned, so a deleted-and-recreated repository at the same path is
 // never served under the original NIP-34 coordinate.
 type MappedRepo struct {
-	Owner      string
-	Name       string
-	ExpectedID int64
+	Owner         string
+	Name          string
+	ExpectedID    int64
+	PrivateMember bool // set only after canonical GRASP-08 authorization
 }
 
 // ServeMappedGit proxies a canonical npub git path to its mapped Gitea
@@ -556,6 +557,17 @@ func (p *Proxy) ServeMappedGit(w http.ResponseWriter, r *http.Request, mapped Ma
 			"owner", owner, "repo", repoName, "expected_id", mapped.ExpectedID, "error", err)
 		p.audit(r, class, "denied_mapping", "", "")
 		http.Error(w, "git backend unavailable", http.StatusBadGateway)
+		return
+	}
+
+	if mapped.PrivateMember {
+		if class.Surface != SurfaceGit || !repo.Private || p.serviceUser == "" || p.servicePassword == "" {
+			http.Error(w, "private Git backend unavailable", http.StatusServiceUnavailable)
+			return
+		}
+		pl.cred = credential{}
+		pl.injectedHidden = true
+		p.proxy.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), planKey{}, &pl)))
 		return
 	}
 

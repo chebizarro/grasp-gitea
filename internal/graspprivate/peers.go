@@ -40,15 +40,19 @@ func (p PeerTransport) ConnectPrivatePeer(ctx context.Context, endpoint string, 
 
 func (m *Members) ConnectApproved(ctx context.Context, client *relay.Client, endpoint string) (*relay.Session, error) {
 	ctx, cancel := context.WithCancel(ctx)
+	m.visibilityMu.RLock()
 	m.mu.Lock()
-	key, ok := m.owners[endpoint]
-	if !ok {
+	m.expireLocked(time.Now())
+	observation := m.owners[endpoint]
+	if observation == nil {
 		m.mu.Unlock()
+		m.visibilityMu.RUnlock()
 		cancel()
 		return nil, errors.New("private peer is not a current approved destination")
 	}
-	release := m.attach(&memberSession{key: key, endpoint: endpoint, cancel: cancel})
+	release := m.attach(&memberSession{key: observation.key, endpoint: endpoint, cancel: cancel})
 	m.mu.Unlock()
+	m.visibilityMu.RUnlock()
 	session, err := client.Connect(ctx, endpoint)
 	if err != nil {
 		cancel()
@@ -63,9 +67,23 @@ func (m *Members) ConnectApproved(ctx context.Context, client *relay.Client, end
 // recomputes reference counts so replacement, parking, and restoration use
 // exactly the same visibility predicate as REQ.
 func (m *Members) RefreshReferences(ctx context.Context, admission *repoadmission.Service, self string) (time.Time, error) {
+	m.refreshMu.Lock()
+	defer m.refreshMu.Unlock()
+	// Bound the local scan while an announcement transition fences derived
+	// membership. An incomplete snapshot must never preserve old authority.
+	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
 	refs := make(map[string]int)
+	refExpiry := make(map[string]time.Time)
 	var expiry time.Time
 	err := admission.WalkVisibleCoordinates(ctx, nostr.Filter{Kinds: []nostr.Kind{nostr.KindRepositoryAnnouncement}}, func(ev nostr.Event, _ string) {
+		var at time.Time
+		if ts := nip40.GetExpiration(ev.Tags); ts > 0 {
+			at = time.Unix(int64(ts), 0)
+			if expiry.IsZero() || at.Before(expiry) {
+				expiry = at
+			}
+		}
 		for _, tag := range ev.Tags {
 			if len(tag) == 0 || tag[0] != "relays" {
 				continue
@@ -73,14 +91,12 @@ func (m *Members) RefreshReferences(ctx context.Context, admission *repoadmissio
 			for _, raw := range tag[1:] {
 				endpoint, err := relay.NormalizeEndpoint(raw)
 				if err == nil && endpoint != self && strings.HasPrefix(endpoint, "wss://") {
+					last := refExpiry[endpoint]
+					if refs[endpoint] == 0 || at.IsZero() || (!last.IsZero() && at.After(last)) {
+						refExpiry[endpoint] = at
+					}
 					refs[endpoint]++
 				}
-			}
-		}
-		if ts := nip40.GetExpiration(ev.Tags); ts > 0 {
-			at := time.Unix(int64(ts), 0)
-			if expiry.IsZero() || at.Before(expiry) {
-				expiry = at
 			}
 		}
 	})
@@ -88,11 +104,12 @@ func (m *Members) RefreshReferences(ctx context.Context, admission *repoadmissio
 		m.SetReferences(nil)
 		return expiry, err
 	}
-	m.SetReferences(refs)
+	m.setReferences(refs, refExpiry)
 	return expiry, nil
 }
 
 func (m *Members) RunReferences(ctx context.Context, admission *repoadmission.Service, self string) error {
+	defer m.SetReferences(nil)
 	for ctx.Err() == nil {
 		changed := admission.SyncPrerequisiteChanges()
 		expiry, err := m.RefreshReferences(ctx, admission, self)
@@ -119,7 +136,8 @@ func (m *Members) RunReferences(ctx context.Context, admission *repoadmission.Se
 
 // Probe independently of the subscription capacity: even a referenced peer
 // outside the live-route budget contributes its owner when confirmed. Retry
-// only failed discovery, with bounded backoff; never poll the accepted feed.
+// failed discovery with bounded backoff, and renew successful capability
+// observations before expiry. Neither mechanism queries event history.
 func (m *Members) RunProbes(ctx context.Context, probe func(context.Context, string) (relay.Capabilities, error)) {
 	type attempt struct {
 		after time.Time
@@ -138,9 +156,6 @@ func (m *Members) RunProbes(ctx context.Context, probe func(context.Context, str
 		var after time.Time
 		for peer := range m.refs {
 			a := tried[peer]
-			if a.delay < 0 {
-				continue
-			}
 			if next == "" || a.after.Before(after) {
 				next, after = peer, a.after
 			}
@@ -150,7 +165,7 @@ func (m *Members) RunProbes(ctx context.Context, probe func(context.Context, str
 			caps, err := probe(ctx, next)
 			if err == nil {
 				m.Observe(next, caps)
-				tried[next] = attempt{delay: -1}
+				tried[next] = attempt{after: time.Now().Add(peerObservationTTL / 2)}
 			} else {
 				delay := min(time.Hour, max(5*time.Second, tried[next].delay*2))
 				if relay.RateLimited(err) {

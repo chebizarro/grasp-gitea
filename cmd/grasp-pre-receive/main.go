@@ -78,9 +78,10 @@ func main() {
 		reject(err.Error())
 	}
 
+	privateMode := os.Getenv("GRASP_HOOK_PRIVATE_MODE") == "1"
 	var state *nip34.RepositoryState
 	if requiresStateCheck(updates) {
-		if strings.HasPrefix(relayURL, "http://") {
+		if privateMode {
 			state, err = privateHookState(ctx, relayURL, "/repository-state/accepted", pubkey, repoID)
 		} else {
 			_, state, _, err = nostrstate.FetchLatestRepositoryStateForRepo(ctx, relayURL, pubkey, repoID)
@@ -88,7 +89,7 @@ func main() {
 		if err != nil || evaluatePushUpdates(updates, state, nil) != nil {
 			var proposed *nip34.RepositoryState
 			var proposedErr error
-			if strings.HasPrefix(relayURL, "http://") {
+			if privateMode {
 				proposed, proposedErr = privateHookState(ctx, relayURL, "/repository-state/proposed", pubkey, repoID)
 			} else {
 				proposed, proposedErr = fetchProposedRepositoryState(ctx, pubkey, repoID)
@@ -104,7 +105,7 @@ func main() {
 		}
 	}
 
-	checker := newRelayNostrRefChecker(ctx, relayURL)
+	checker := newRelayNostrRefChecker(ctx, relayURL, privateMode)
 	if err := evaluatePushUpdates(updates, state, checker); err != nil {
 		if ctx.Err() != nil {
 			reject("push verification timed out")
@@ -189,14 +190,15 @@ type nostrRefChecker func(eventID string, tipSHA string) error
 // pre-receive rather than being noticed later by a webhook.
 // Valid IDs with no relay event are accepted. Relay unreachability fails
 // closed, matching the state-check path.
-func newRelayNostrRefChecker(parent context.Context, relayURL string) nostrRefChecker {
+func newRelayNostrRefChecker(parent context.Context, relayURL string, private ...bool) nostrRefChecker {
+	privateMode := len(private) > 0 && private[0]
 	return func(eventID string, tipSHA string) error {
 		ctx, cancel := context.WithTimeout(parent, 10*time.Second)
 		defer cancel()
 		var fetcher interface {
 			FetchEvent(context.Context, string) (*nostr.Event, error)
 		} = relayEventFetcher{relayURL: relayURL}
-		if strings.HasPrefix(relayURL, "http://") {
+		if privateMode {
 			fetcher = privateRefFetcher(relayURL)
 		}
 		_, err := refsnostr.FetchEventForTip(ctx, fetcher, eventID, tipSHA)

@@ -17,6 +17,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -28,6 +29,32 @@ import (
 	"github.com/sharegap/grasp-gitea/internal/relay"
 	"github.com/sharegap/grasp-gitea/internal/store"
 )
+
+func TestPrivateStatusAuthorityNeverDialsRecordedSource(t *testing.T) {
+	db, err := store.Open(filepath.Join(t.TempDir(), "status.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	var dials atomic.Int64
+	source := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { dials.Add(1); w.WriteHeader(500) }))
+	defer source.Close()
+	owner, actor := nostr.Generate(), nostr.Generate()
+	ann := nostr.Event{Kind: 30617, CreatedAt: nostr.Now(), Tags: nostr.Tags{{"d", "private-repo"}}}
+	if err := ann.Sign(owner); err != nil {
+		t.Fatal(err)
+	}
+	raw, _ := json.Marshal(ann)
+	mapping := store.Mapping{RepoID: "private-repo", Pubkey: owner.Public().Hex(), AnnouncementEventJSON: string(raw)}
+	r := &Reflector{store: db}
+	r.SetLocalStatusAuthority(func(_ context.Context, m store.Mapping, found nostr.PubKey) (bool, error) {
+		return m.RepoID == mapping.RepoID && found == actor.Public(), nil
+	})
+	ok, err := r.issueStatusAuthorized(t.Context(), mapping, &nostr.Event{PubKey: actor.Public()}, ann.ID.Hex(), strings.Replace(source.URL, "http", "ws", 1))
+	if err != nil || !ok || dials.Load() != 0 {
+		t.Fatalf("local recursive status lookup: allowed=%v err=%v network=%d", ok, err, dials.Load())
+	}
+}
 
 type reflectorFakeGitea struct {
 	mu       sync.Mutex

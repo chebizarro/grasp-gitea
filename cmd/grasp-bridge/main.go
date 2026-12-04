@@ -378,6 +378,16 @@ func main() {
 		os.Exit(1)
 	}
 	defer st.Close()
+	if err := st.BindRepositoryTrustProfile(context.Background(), cfg.GRASP08Enabled); err != nil {
+		logger.Error("repository trust profile refused", "error", err)
+		os.Exit(1)
+	}
+	if cfg.EmbeddedRelay {
+		if err := bindRelayTrust(cfg.EmbeddedRelayDB, cfg.GRASP08Enabled); err != nil {
+			logger.Error("relay trust profile refused", "error", err)
+			os.Exit(1)
+		}
+	}
 
 	// SQLite remains the store for repository/CI state. Auth, signer sessions,
 	// identity links, profile-sync identity reads, webhook actor lookup, and
@@ -391,6 +401,10 @@ func main() {
 			os.Exit(1)
 		}
 		defer postgresStore.Close()
+		if err := postgresStore.BindRepositoryTrustProfile(context.Background(), cfg.GRASP08Enabled); err != nil {
+			logger.Error("shared storage trust profile refused", "error", err)
+			os.Exit(1)
+		}
 		if err := guardPostgresTakeover(context.Background(), st, postgresStore, cfg.PostgresAllowEmptyTakeover); err != nil {
 			logger.Error("unsafe Postgres auth-store takeover", "sqlite_path", cfg.DBPath, "error", err)
 			os.Exit(1)
@@ -418,6 +432,7 @@ func main() {
 	}
 	bindArchiveAccess(cfg, policies, st)
 	hookInstaller.SetArchiveAccess(cfg.GRASP05Enabled)
+	hookInstaller.SetPrivateMode(cfg.GRASP08Enabled)
 	nip05Resolver := nip05resolve.NewResolver(5 * time.Minute)
 	tenantSvc := tenant.New(sharedStore, giteaClient, cfg.TenantReconciliationEnabled, logger).WithDomainAffiliationMaxAge(cfg.DomainAffiliationMaxAge)
 	provisionerSvc := provisioner.New(cfg, st, sharedStore, tenantSvc, giteaClient, hookInstaller, nip05Resolver, logger)
@@ -427,6 +442,16 @@ func main() {
 	// ordinary hook reconciliation observes its transient physical path.
 	if err := provisionerSvc.ReconcileMigrations(context.Background()); err != nil {
 		logger.Warn("repository migration reconciliation had errors", "error", err)
+	}
+
+	if cfg.GRASP08Enabled {
+		sealCtx, cancelSeal := context.WithTimeout(context.Background(), 5*time.Minute)
+		err := provisionerSvc.ReconcilePrivateRepositories(sealCtx)
+		cancelSeal()
+		if err != nil {
+			logger.Error("could not seal Gitea repositories", "error", err)
+			os.Exit(1)
+		}
 	}
 
 	// Reconcile any provisioning that was interrupted by a previous crash.
@@ -886,6 +911,9 @@ func main() {
 		reflectorSvc.SetParityGitGate(admission.WithCurrentReflection)
 	}
 	reflectorSvc.SetStatusSyncEnabled(cfg.NIP34StatusSyncEnabled)
+	if cfg.GRASP08Enabled {
+		reflectorSvc.SetLocalStatusAuthority(privateStatusAuthority(admission))
+	}
 	if publisherSvc != nil && publisherSvc.Enabled() {
 		reflectorSvc.SetPatchRejectionPublisher(publisherSvc)
 	}

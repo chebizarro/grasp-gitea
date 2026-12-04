@@ -79,15 +79,16 @@ type Service struct {
 	now               func() time.Time
 	// LMDB has one designated writer. Wire replacements may span more than
 	// one admitted repository coordinate, so the journal also serializes them.
-	writer       sync.Mutex
-	wireLocks    [256]sync.Mutex
-	blocked      bool
-	feedMu       sync.Mutex
-	changed      chan struct{}
-	checkpoint   func(string) error
-	broadcast    func(nostr.Event)
-	liveSecretMu sync.RWMutex
-	liveSecret   func(context.Context, nostr.Event, string) error
+	writer                       sync.Mutex
+	wireLocks                    [256]sync.Mutex
+	blocked                      bool
+	feedMu                       sync.Mutex
+	changed                      chan struct{}
+	announcementVisibilityChange func(func() error) error
+	checkpoint                   func(string) error
+	broadcast                    func(nostr.Event)
+	liveSecretMu                 sync.RWMutex
+	liveSecret                   func(context.Context, nostr.Event, string) error
 }
 
 type Option func(*Service)
@@ -95,6 +96,19 @@ type Option func(*Service)
 func WithHydration(enabled bool) Option { return func(s *Service) { s.hydration = enabled } }
 
 func WithHydrationStaging(root string) Option { return func(s *Service) { s.staging = root } }
+
+// WithAnnouncementVisibilityFence lets a private boundary publish membership
+// under the same fence as the durable announcement visibility transaction.
+func WithAnnouncementVisibilityFence(fn func(func() error) error) Option {
+	return func(s *Service) { s.announcementVisibilityChange = fn }
+}
+
+func (s *Service) announcementTransition(kind int, fn func() error) error {
+	if kind == int(nostr.KindRepositoryAnnouncement) && s.announcementVisibilityChange != nil {
+		return s.announcementVisibilityChange(fn)
+	}
+	return fn()
+}
 
 func WithClock(now func() time.Time) Option { return func(s *Service) { s.now = now } }
 
@@ -575,7 +589,7 @@ func (s *Service) commit(ctx context.Context, d Decision) (bool, error) {
 		held := &store.PurgatoryEvent{Pubkey: ev.PubKey.Hex(), DTag: ev.Tags.GetD(), RepoPath: d.RepoPath, RequiredSHAs: d.Requirements, AcceptedAt: d.input.ReceivedAt}
 		if s.hydration {
 			due := HydrationDue(d.input.Origin, d.input.ReceivedAt)
-			if err := s.ledger.WriteAdmission(ctx, a, held, suppress, due); err != nil {
+			if err := s.announcementTransition(a.Kind, func() error { return s.ledger.WriteAdmission(ctx, a, held, suppress, due) }); err != nil {
 				return false, err
 			}
 			if a.SuspendsListing && s.archiveTransition != nil {
@@ -602,7 +616,7 @@ func (s *Service) commit(ctx context.Context, d Decision) (bool, error) {
 	if err := s.at("before-intent"); err != nil {
 		return false, err
 	}
-	if err := s.ledger.WriteAdmission(ctx, a, nil, suppress); err != nil {
+	if err := s.announcementTransition(a.Kind, func() error { return s.ledger.WriteAdmission(ctx, a, nil, suppress) }); err != nil {
 		return false, err
 	}
 	s.signalFeed() // suppression is already authoritative
@@ -662,7 +676,7 @@ func (s *Service) recoverOne(ctx context.Context, a store.AdmissionRecord) (bool
 					present = append(present, rawID)
 				}
 			}
-			if err := s.ledger.AbortAdmission(ctx, a.ID, present); err != nil {
+			if err := s.announcementTransition(a.Kind, func() error { return s.ledger.AbortAdmission(ctx, a.ID, present) }); err != nil {
 				return false, err
 			}
 			s.blocked = false
@@ -719,7 +733,7 @@ func (s *Service) recoverOne(ctx context.Context, a store.AdmissionRecord) (bool
 			return false, fmt.Errorf("%w: %v", errArchiveTransitionPending, err)
 		}
 	}
-	if err := s.ledger.FinishAdmission(ctx, a, a.Origin == string(historical)); err != nil {
+	if err := s.announcementTransition(a.Kind, func() error { return s.ledger.FinishAdmission(ctx, a, a.Origin == string(historical)) }); err != nil {
 		return false, err
 	}
 	s.blocked = false

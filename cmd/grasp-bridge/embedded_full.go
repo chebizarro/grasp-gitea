@@ -207,6 +207,9 @@ func startEmbeddedRelay(ctx context.Context, cfg config.Config, policies *policy
 		private = gate
 		profiles[0].private = gate
 	}
+	if err := bindRelayTrust(cfg.EmbeddedRelayDB, cfg.GRASP08Enabled); err != nil {
+		return "", nil, nil, nil, err
+	}
 	db := &lmdb.LMDBBackend{Path: cfg.EmbeddedRelayDB}
 	if err := db.Init(); err != nil {
 		return "", nil, nil, nil, fmt.Errorf("init embedded relay db: %w", err)
@@ -218,6 +221,11 @@ func startEmbeddedRelay(ctx context.Context, cfg config.Config, policies *policy
 		return "", nil, nil, nil, fmt.Errorf("open embedded relay mapping store: %w", err)
 	}
 
+	if err := repoStore.BindRepositoryTrustProfile(ctx, cfg.GRASP08Enabled); err != nil {
+		db.Close()
+		repoStore.Close()
+		return "", nil, nil, nil, err
+	}
 	var admission *repoadmission.Service
 	query := func(ctx context.Context, f nostr.Filter, limit int) iter.Seq[nostr.Event] {
 		return admission.Query(ctx, f, limit)
@@ -262,8 +270,17 @@ func startEmbeddedRelay(ctx context.Context, cfg config.Config, policies *policy
 			return len(allow) == 0 || hexAllowed || npubAllowed
 		},
 	}
+	var visibilityFence func(func() error) error
 	if private != nil {
 		rules.PrivateMember = private.Members.Contains
+		visibilityFence = func(commit func() error) error {
+			return private.Members.FenceVisibility(commit, func() {
+				// RefreshReferences drops derived authority on read errors.
+				if _, err := private.Members.RefreshReferences(private.Lifetime, admission, private.Endpoint); err != nil && private.Lifetime.Err() == nil {
+					logger.Warn("private announcement membership refresh failed")
+				}
+			})
+		}
 	}
 	admission = repoadmission.New(repoStore, db, rules.Evaluate, func(c nostrauthz.RepositoryCoordinate, fn func() error) error {
 		owner, err := nostr.PubKeyFromHex(c.OwnerPubkey)
@@ -273,6 +290,7 @@ func startEmbeddedRelay(ctx context.Context, cfg config.Config, policies *policy
 		return provision.WithRepositoryPlacement(owner, c.RepoID, fn)
 	}, repoadmission.WithHydration(cfg.GRASP02Enabled), repoadmission.WithHydrationStaging(filepath.Join(filepath.Dir(cfg.DBPath), "git-hydration")),
 		repoadmission.WithMailboxRepositoryPolicy(rules.MailboxRepositoryEligible),
+		repoadmission.WithAnnouncementVisibilityFence(visibilityFence),
 		repoadmission.WithArchiveTransition(provision.ApplyArchiveTransition), repoadmission.WithArchiveReserve(provision.ChargeArchive))
 	legacy := rules
 	legacy.Query = func(_ context.Context, f nostr.Filter, limit int) iter.Seq[nostr.Event] {
@@ -285,10 +303,12 @@ func startEmbeddedRelay(ctx context.Context, cfg config.Config, policies *policy
 		repoStore.Close()
 		return "", nil, nil, nil, fmt.Errorf("recover admission: %w", err)
 	}
-	if err := admission.ImportStored(ctx, legacy.Evaluate); err != nil {
-		db.Close()
-		repoStore.Close()
-		return "", nil, nil, nil, fmt.Errorf("index retained relay events: %w", err)
+	if private == nil {
+		if err := admission.ImportStored(ctx, legacy.Evaluate); err != nil {
+			db.Close()
+			repoStore.Close()
+			return "", nil, nil, nil, fmt.Errorf("index retained relay events: %w", err)
+		}
 	}
 	localURL := fmt.Sprintf("ws://localhost:%d", cfg.EmbeddedRelayPort)
 	if private != nil {

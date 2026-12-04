@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"strings"
 	"time"
 
 	"fiatjaf.com/nostr"
@@ -40,7 +41,7 @@ func writeFrame(ctx context.Context, ws *websocket.Conn, args ...any) error {
 	if err != nil {
 		return err
 	}
-	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, writeDeadline)
 	defer cancel()
 	return ws.Write(ctx, websocket.MessageText, msg)
 }
@@ -158,21 +159,66 @@ func (g Gate) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	defer upstream.CloseNow()
 	upstream.SetReadLimit(wsFrameLimit)
-	stopped := make(chan struct{})
+	work := newRequestBudget()
+	output := newOutputQueue()
+	readDone, writeDone := make(chan struct{}), make(chan struct{})
 	go func() {
-		defer close(stopped)
+		defer close(readDone)
 		defer cancel()
+		// This reader never waits for the external socket. Overflow shuts
+		// the pipe down rather than blocking khatru's broadcast loop.
 		for {
-			typ, message, err := upstream.Read(ctx)
-			if err != nil || ws.Write(ctx, typ, message) != nil {
+			typ, data, err := upstream.Read(ctx)
+			if err != nil {
+				return
+			}
+			drop, closeID, next := work.complete(data)
+			if next != nil && !output.add(message{typ: websocket.MessageText, data: next, toRelay: true}) {
+				return
+			}
+			if closeID != "" {
+				closeFrame, _ := json.Marshal([]string{"CLOSE", closeID})
+				if !output.add(message{typ: websocket.MessageText, data: closeFrame, closeID: closeID, toRelay: true}) {
+					return
+				}
+			}
+			if !drop && !output.add(message{typ: typ, data: data}) {
 				return
 			}
 		}
 	}()
-	defer func() { cancel(); <-stopped }()
+	go func() {
+		defer close(writeDone)
+		defer cancel()
+		_ = output.consume(ctx, func(writeCtx context.Context, msg message) error {
+			if !g.Members.Contains(key) {
+				return context.Canceled
+			}
+			if msg.toRelay {
+				if err := upstream.Write(writeCtx, msg.typ, msg.data); err != nil {
+					return err
+				}
+				if msg.closeID != "" {
+					next, err := work.closeForwarded(msg.closeID)
+					if err != nil {
+						return err
+					}
+					if next != nil {
+						return upstream.Write(writeCtx, websocket.MessageText, next)
+					}
+				}
+				return nil
+			}
+			return ws.Write(writeCtx, msg.typ, msg.data)
+		})
+	}()
+	defer func() { cancel(); upstream.CloseNow(); <-readDone; <-writeDone }()
 	for {
 		typ, message, err := ws.Read(ctx)
 		if err != nil {
+			return
+		}
+		if typ != websocket.MessageText || !g.Members.Contains(key) {
 			return
 		}
 		label, parts := wsFrame(message)
@@ -193,7 +239,28 @@ func (g Gate) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			}
 			continue
 		}
-		if upstream.Write(ctx, typ, message) != nil {
+		if strings.HasPrefix(label, "NEG-") {
+			var id string
+			if len(parts) > 1 {
+				_ = json.Unmarshal(parts[1], &id)
+			}
+			if writeFrame(ctx, ws, "NEG-ERR", id, "unsupported: negentropy is not enabled") != nil {
+				return
+			}
+			continue
+		}
+		env, err := nostr.ParseMessage(string(message))
+		if err != nil {
+			if writeFrame(ctx, ws, "NOTICE", "invalid: invalid relay frame") != nil {
+				return
+			}
+			continue
+		}
+		forward, err := work.reserve(env, len(message), message)
+		if err != nil {
+			return
+		}
+		if forward && upstream.Write(ctx, typ, message) != nil {
 			return
 		}
 	}

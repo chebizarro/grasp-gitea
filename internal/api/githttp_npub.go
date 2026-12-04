@@ -249,9 +249,10 @@ func (s *Server) gitHTTPNpubProxy(w http.ResponseWriter, r *http.Request, npub, 
 		return
 	}
 	s.giteaProxy.ServeMappedGit(w, r, giteaproxy.MappedRepo{
-		Owner:      mapping.Owner,
-		Name:       mapping.RepoName,
-		ExpectedID: mapping.GiteaRepoID,
+		Owner:         mapping.Owner,
+		Name:          mapping.RepoName,
+		ExpectedID:    mapping.GiteaRepoID,
+		PrivateMember: s.private != nil,
 	}, gitSubpath)
 }
 
@@ -345,6 +346,15 @@ func parseNpubGitHTTPPath(r *http.Request) (npub string, repoID string, gitSubpa
 // browser for known repositories, and a useful 404 for unknown ones.
 func (s *Server) serveRepoLandingPage(w http.ResponseWriter, r *http.Request, npub string, repoID string, known bool) {
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	if s.private != nil {
+		if !known {
+			http.NotFound(w, r)
+			return
+		}
+		cloneURL := s.private.origin + "/" + url.PathEscape(npub) + "/" + url.PathEscape(repoID) + ".git"
+		fmt.Fprintf(w, `<!doctype html><html><head><title>Private repository</title></head><body><h1>Private repository</h1><p>Use a GRASP-08 client or supply a repository-scoped Nostr credential with each Git request.</p><p>Clone URL: <code>%s</code></p></body></html>`, template.HTMLEscapeString(cloneURL))
+		return
+	}
 	cloneURL := "https://" + r.Host + "/" + url.PathEscape(npub) + "/" + url.PathEscape(repoID) + ".git"
 	naddr := url.PathEscape(npub) + "/" + url.PathEscape(repoID)
 	if !known {
