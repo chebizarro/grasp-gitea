@@ -320,6 +320,7 @@ func startEmbeddedRelay(ctx context.Context, cfg config.Config, policies *policy
 		}
 	}
 	if cfg.GRASP06Enabled {
+		profiles[0].submissions.BindAdmission(admission)
 		if err := profiles[0].submissions.Recover(ctx); err != nil {
 			db.Close()
 			repoStore.Close()

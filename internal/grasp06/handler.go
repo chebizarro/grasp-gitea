@@ -159,7 +159,7 @@ func (s *Service) readView(ctx context.Context, sc scope) (string, []string, err
 		if row.Phase != "active" {
 			continue
 		}
-		_, visible, e := s.ledger.AdmissionVisibility(ctx, row.ID)
+		visible, e := s.submissionVisible(ctx, row)
 		if e != nil {
 			return "", nil, e
 		}

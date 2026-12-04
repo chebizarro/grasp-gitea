@@ -29,7 +29,7 @@ func (s *Service) Mirror(ctx context.Context, item repoadmission.FeedItem, repos
 		if a.Phase != "active" {
 			return nil
 		}
-		_, visible, err := s.ledger.AdmissionVisibility(ctx, a.ID)
+		_, visible, err := admission.Visible(ctx, item.Event)
 		if err != nil || !visible {
 			return err
 		}

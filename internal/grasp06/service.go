@@ -35,6 +35,7 @@ type Service struct {
 	ledger           *store.SQLiteStore
 	logger           *slog.Logger
 	now              func() time.Time
+	visible          func(context.Context, nostr.Event) (string, bool, error)
 	slots            proactivesync.ReceiveSourceSlots
 	// Serialize scratch state and quota reservations. Never invoke admission
 	// or hosted placement while holding mu; both can call back into Prepare.
@@ -142,6 +143,28 @@ func (s *Service) setRef(ctx context.Context, path, ref, oid string) error {
 
 func (s *Service) Policy() *repoadmission.ContributorPolicy {
 	return &repoadmission.ContributorPolicy{Match: s.Match, Ready: s.Ready, Prepare: s.Prepare, Notify: s.Wake}
+}
+
+// BindAdmission installs the shared relay visibility predicate before serving.
+func (s *Service) BindAdmission(admission *repoadmission.Service) { s.visible = admission.Visible }
+
+func (s *Service) submissionVisible(ctx context.Context, row store.Submission) (bool, error) {
+	if s.visible == nil {
+		return false, errors.New("submission admission visibility unavailable")
+	}
+	a, err := s.ledger.Admission(ctx, row.ID)
+	if err != nil || a.Phase != "active" {
+		return false, err
+	}
+	var ev nostr.Event
+	if err := json.Unmarshal(a.Raw, &ev); err != nil {
+		return false, err
+	}
+	if ev.ID.Hex() != row.ID || ev.PubKey.Hex() != row.Submitter || commitOf(ev) != row.Commit {
+		return false, ErrBinding
+	}
+	coord, visible, err := s.visible(ctx, ev)
+	return visible && coord == row.Target, err
 }
 
 func (s *Service) Wake() {

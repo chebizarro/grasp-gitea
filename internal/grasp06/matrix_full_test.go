@@ -13,6 +13,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -83,6 +84,7 @@ func TestGRASP06SubmissionMatrix(t *testing.T) {
 		if err = admission.Recover(ctx); err != nil {
 			t.Fatal(err)
 		}
+		s.BindAdmission(admission)
 		if err = s.Recover(ctx); err != nil {
 			t.Fatal(err)
 		}
@@ -323,4 +325,14 @@ func TestGRASP06SubmissionMatrix(t *testing.T) {
 	}
 	run(true, path, "update-ref", refPrefix+eventFirst.ID.Hex(), tip)
 	expectRefs(clone(1, "hosted"), tip+"\t"+mirroredRef) // no standard-to-PRS mirroring
+
+	expiringURL := clone(1, "expiring")
+	expiring := sign(1, 1618, nostr.Tag{"a", coord("expiring").String()}, nostr.Tag{"clone", expiringURL}, nostr.Tag{"c", tip}, nostr.Tag{"expiration", strconv.FormatInt(now().Add(time.Minute).Unix(), 10)})
+	expiringRef := refPrefix + expiring.ID.Hex()
+	push(true, expiringURL, tip, expiringRef)
+	submit(expiring, true, false)
+	expectRefs(expiringURL, tip+"\t"+expiringRef)
+	clock.Add(time.Minute.Milliseconds())
+	visible(expiring, false)
+	expectRefs(expiringURL, "")
 }
