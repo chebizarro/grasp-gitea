@@ -48,6 +48,23 @@ Recorded so a corrected item does not later read as a dropped one.
 - **GRASP-06 staging lifetime.** The plan keeps the reference's 30 minutes. `grasp/06.md:15` says the server SHOULD delete unmatched refs within 20 minutes. Kept at the reference value because `grasp-audit` is written against it; revisit if the audit or spec tightens.
 - **Verified against the checkout:** `internal/store/loomjobs.go`, `sqlite.go` and `postgres.go` exist; `GRASP05_ARCHIVE_MODE` already exists (`internal/config/config.go:200`) and keeps its legacy meaning; repository blacklist precedence over every whitelist is confirmed (`ngit-grasp/docs/reference/configuration.md:1243-1246`); hydration timings match `ngit-grasp/docs/explanation/grasp-02-proactive-sync-purgatory-git-data.md:27-92`.
 
+### 2.4 Decisions made during implementation (W2 to W12)
+
+Recorded as each work item landed. Earlier amendments are inline in sections 3.2, 4.1, 4.2, 4.6 and 4.8.
+
+- **Server-role NIP-77 stays off** on the embedded relay; the pinned khatru does not validate NEG-MSG input. Client-role negentropy with REQ fallback is used for sync. Follow-up `phase1-b33.15`.
+- **CI ledger identity** (W10): a singleton record of the coordinator, act publisher and service public keys; startup with CI enabled refuses a mismatch. Rotation is a manual operator step.
+- **CI authority uses reciprocally confirmed maintainers**, not one-way listings; no pull-request-bound run, including a manual replay or a replay of a pull-request-only commit, receives secrets (W10, W12).
+- **Bunker-bound secret scopes fail closed**; NIP-46 sealing is not implemented. Follow-up `phase1-b33.16`.
+- **Archive read-only is enforced inside Gitea** with its per-repository archived flag, plus the proxy and hook checks; archive-only collaborators get read access only. Archive mode and lifecycle both require the full-proxy deployment. New keys `GRASP_ARCHIVE_MAX_REPOS` and `GRASP_ARCHIVE_MAX_BYTES` cap what archive-all can create (W5).
+- **SQLite write transactions take the writer slot up front** (`BEGIN IMMEDIATE`) after a stale-snapshot failure was reproduced; an exhausted busy wait is retryable contention, never a rejection (W5).
+- **Private mode** (W7): the bridge owns the client websocket and pipes authenticated sessions to khatru; Gitea repositories are provisioned private and reached with a dedicated backend identity; a storage trust-profile marker stops public data being reused privately. Unmarked existing storage is adopted as public on a public boot; private mode needs fresh storage.
+- **Lifecycle** (W8): the four deletion-request retention windows are fixed at the reference defaults, not operator-configurable; `repo_lifecycle.revival_cutoff` outlives the request, the held payload and the archive; a non-owner's deletion never parks the owner's repository; replay after a tombstone's permanent expiry is allowed, as in the reference. NIP-09 is advertised only while enforcement is on, which removes an inaccurate advertisement from the parity-off NIP-11 document.
+- **GRASP-06** (W6): unsigned pushes are candidates keyed by submitter, identifier, event id and commit (`grasp06_candidates`); contributor provenance (`grasp06_admissions`) keeps `/prs/` events from anchoring other events or seeding hydration. A pending canonical repository serves an empty clone, as the reference does.
+- **Nix** (W12): wire bytes are checked by the pinned Rust protocol parser through `internal/graspci/nixprovider/check-rust-wire.sh`. Interop with a real hardware-VM provider and a side-by-side run against a real `ngit-ci` coordinator have not been run.
+- **`grasp-audit` does not pass yet.** First real runs (W6, `docs/reviews/grasp06-isolated-audit.md`): 27 pass, 46 fail, 1 skip with GRASP-02 and GRASP-06 on; 11, 52, 11 with every switch off. The dominant cause is that held events are released asynchronously after a push while the audit checks once after 200 ms. Tracked as W14, `phase1-b33.17`, which the final gate depends on.
+- **Not verified anywhere yet:** a deployed nginx and Gitea stack for archive, private and lifecycle enforcement; direct Gitea SSH isolation (an operator obligation the bridge cannot check); GRASP-02 on staging; shared-ledger Postgres with a configured DSN; a stock `ngit` client end to end.
+
 ## 3. Current state
 
 ### 3.1 Flow and ownership
