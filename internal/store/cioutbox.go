@@ -5,6 +5,7 @@ package store
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"time"
 )
@@ -14,6 +15,26 @@ import (
 type RelayDelivery struct {
 	ParityCIPublish
 	Attempts int64
+}
+
+// QueueRelayPublications records stand-alone signed advertisements and
+// repository status updates. Replaying an identical publication is a no-op.
+func (s *ParityCILedger) QueueRelayPublications(ctx context.Context, publications []ParityCIPublish) error {
+	tx, err := s.claims.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	for _, p := range publications {
+		if p.EventID == "" || p.Destination == "" || len(p.Payload) == 0 {
+			return errors.New("incomplete CI publication")
+		}
+		_, err := tx.ExecContext(ctx, s.claims.query(`INSERT INTO ci_outbox (event_id,destination,payload,next_attempt_at) VALUES ($1,$2,$3,DB_NOW) ON CONFLICT DO NOTHING`), p.EventID, p.Destination, p.Payload)
+		if err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
 }
 
 // DueRelayDeliveries reads from the shared CI ledger, whose coordinator and
@@ -37,6 +58,17 @@ func (s *ParityCILedger) DueRelayDeliveries(ctx context.Context, limit int) ([]R
 		result = append(result, d)
 	}
 	return result, rows.Err()
+}
+
+// NextRelayDelivery returns the next durable wake time, independent of any
+// WebSocket connection lifetime.
+func (s *ParityCILedger) NextRelayDelivery(ctx context.Context) (time.Time, bool, error) {
+	var ms sql.NullInt64
+	err := s.claims.db.QueryRowContext(ctx, `SELECT MIN(next_attempt_at) FROM ci_outbox WHERE event_id IS NOT NULL AND acknowledged_at IS NULL`).Scan(&ms)
+	if err != nil || !ms.Valid {
+		return time.Time{}, false, err
+	}
+	return time.UnixMilli(ms.Int64), true, nil
 }
 
 // AckRelayDelivery is called only on a positive exact-event relay OK. An ACK

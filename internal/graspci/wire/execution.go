@@ -23,6 +23,29 @@ type JobBinding struct {
 	Coordinator, RunID, Job, AllocID, Conclusion string
 }
 
+// JobRoutes extracts only syntactically valid hand-off keys. It neither
+// validates the signature nor authorizes a job observation.
+func JobRoutes(ev nostr.Event) (coordinators []string, allocations []nostr.ID) {
+	if ev.Kind != JobResult && ev.Kind != JobProgress {
+		return nil, nil
+	}
+	for _, q := range ev.Tags {
+		if field(q, 0) != "q" {
+			continue
+		}
+		if coordinator, _, ok := workflowAddress(q); ok {
+			coordinators = append(coordinators, coordinator)
+		}
+		if field(q, 4) == "job-allocation" && lowerHex(field(q, 1), 32) {
+			id, err := nostr.IDFromHex(q[1])
+			if err == nil {
+				allocations = append(allocations, id)
+			}
+		}
+	}
+	return coordinators, allocations
+}
+
 func workflowAddress(q nostr.Tag) (string, string, bool) {
 	address := field(q, 1)
 	if !strings.HasPrefix(address, "39842:") || !relayURL(field(q, 2)) {
@@ -52,6 +75,10 @@ func ParseAllocationBinding(ev, ad *nostr.Event, now nostr.Timestamp) (Allocatio
 	a, err := ParseAdvertisement(ad, ev.CreatedAt)
 	if err != nil {
 		return b, err
+	}
+	digest, manifest, err := environment(f)
+	if err != nil || digest != a.EnvironmentDigest || manifest != a.EnvironmentURL {
+		return b, fmt.Errorf("allocation environment differs from the signed offering")
 	}
 	if err := validateExecutionCommon(f); err != nil {
 		return b, err
@@ -202,30 +229,44 @@ func validateExecutionCommon(f fields) error {
 		if len(f["r"]) != 0 {
 			return fmt.Errorf("unexpected PR ref")
 		}
-		for _, n := range []string{"E", "K", "P", "e", "k"} {
-			t, err := f.one(n, 2)
-			if err != nil {
-				return err
-			}
-			v := t[1]
-			if (enum(n, "E", "e") && !lowerHex(v, 32)) || (n == "K" && v != "1618") || (n == "k" && !enum(v, "1618", "1619")) || (n == "P" && !pubkey(v)) {
-				return fmt.Errorf("invalid PR context field %s", n)
-			}
-		}
-		parents := 0
-		for _, t := range f["p"] {
-			if field(t, 3) != "job-provider" {
-				if !pubkey(field(t, 1)) {
-					return fmt.Errorf("invalid PR parent pubkey")
-				}
-				parents++
-			}
-		}
-		if parents != 1 {
-			return fmt.Errorf("invalid PR parent pubkey cardinality")
-		}
+		return validatePR(f)
 	}
 	return nil
+}
+
+func validatePR(f fields) error {
+	for _, n := range []string{"E", "K", "P", "e", "k"} {
+		t, err := f.one(n, 2)
+		if err != nil {
+			return err
+		}
+		v := t[1]
+		if (enum(n, "E", "e") && !lowerHex(v, 32)) || (n == "K" && v != "1618") || (n == "k" && !enum(v, "1618", "1619")) || (n == "P" && !pubkey(v)) {
+			return fmt.Errorf("invalid PR context field %s", n)
+		}
+	}
+	parents := 0
+	for _, t := range f["p"] {
+		if field(t, 3) != "job-provider" {
+			if !pubkey(field(t, 1)) {
+				return fmt.Errorf("invalid PR parent pubkey")
+			}
+			parents++
+		}
+	}
+	if parents != 1 {
+		return fmt.Errorf("invalid PR parent pubkey cardinality")
+	}
+	return nil
+}
+
+func prParent(f fields) string {
+	for _, t := range f["p"] {
+		if field(t, 3) != "job-provider" {
+			return field(t, 1)
+		}
+	}
+	return ""
 }
 
 // ParseJobBinding checks run association and, for an allocated job, exact
@@ -271,6 +312,9 @@ func ParseJobBinding(ev, allocation *nostr.Event, now nostr.Timestamp) (JobBindi
 		return out, fmt.Errorf("invalid job workflow quote")
 	}
 	out.Coordinator, out.RunID = coordinator, run
+	if allocation != nil && allocationQuote == nil {
+		return out, fmt.Errorf("allocated job lacks its allocation quote")
+	}
 	if allocationQuote != nil {
 		if allocation == nil || field(allocationQuote, 1) != allocation.ID.Hex() || field(allocationQuote, 3) != coordinator || allocation.PubKey.Hex() != coordinator || allocation.CreatedAt > ev.CreatedAt || !relayURL(field(allocationQuote, 2)) {
 			return out, fmt.Errorf("job allocation quote mismatch")
@@ -303,6 +347,9 @@ func ParseJobBinding(ev, allocation *nostr.Event, now nostr.Timestamp) (JobBindi
 					return out, fmt.Errorf("job %s binding mismatch", name)
 				}
 			}
+		}
+		if field(f["o"][0], 1) == "pull_request" && prParent(f) != prParent(a) {
+			return out, fmt.Errorf("job PR parent pubkey mismatch")
 		}
 		allocationJob, err := a.one("job", 2)
 		if !foundProvider || !sameRun || err != nil || allocationJob[1] != out.Job {

@@ -36,6 +36,24 @@ type ParityCIRun struct {
 	Family, Backend, Binding, Plan                                               string
 }
 
+type ParityCIRunSnapshot struct {
+	ParityCIRun
+	State           string
+	Revision, Fence int64
+}
+
+func (s *ParityCILedger) Run(ctx context.Context, runID string) (ParityCIRunSnapshot, bool, error) {
+	c := s.claims
+	var r ParityCIRunSnapshot
+	r.RunID = runID
+	err := c.db.QueryRowContext(ctx, c.query(`SELECT claim_key,coordinate,trigger_id,"commit",workflow_path,workflow_sha256,family,backend,binding_doc,plan_doc,state,revision,fence
+	FROM ci_runs WHERE run_id=$1 AND coordinator_pubkey=$2`), runID, s.coordinator).Scan(&r.ClaimKey, &r.Coordinate, &r.TriggerID, &r.Commit, &r.WorkflowPath, &r.WorkflowSHA256, &r.Family, &r.Backend, &r.Binding, &r.Plan, &r.State, &r.Revision, &r.Fence)
+	if errors.Is(err, sql.ErrNoRows) {
+		return ParityCIRunSnapshot{}, false, nil
+	}
+	return r, err == nil, err
+}
+
 type ParityCILease struct {
 	RunID           string
 	Revision, Fence int64
@@ -102,6 +120,20 @@ func (s *ParityCILedger) lease(ctx context.Context, runID string, revision int64
 		return lease, false, nil
 	}
 	return lease, err == nil, err
+}
+
+// RefreshLease lets the original owner observe externally accepted controls
+// without changing its fence or acquiring permission to launch another effect.
+func (s *ParityCILedger) RefreshLease(ctx context.Context, lease ParityCILease) (current ParityCILease, state, binding string, ok bool, err error) {
+	c := s.claims
+	current = lease
+	err = c.db.QueryRowContext(ctx, c.query(`SELECT revision,state,binding_doc FROM ci_runs WHERE run_id=$1 AND coordinator_pubkey=$2 AND fence=$3 AND lease_owner=$4 AND lease_until>DB_NOW`), lease.RunID, s.coordinator, lease.Fence, c.owner).Scan(&current.Revision, &state, &binding)
+	if errors.Is(err, sql.ErrNoRows) {
+		err = nil
+		return
+	}
+	ok = err == nil
+	return
 }
 
 func (s *ParityCILedger) Renew(ctx context.Context, lease ParityCILease, duration time.Duration) (bool, error) {

@@ -6,6 +6,7 @@ package store
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 )
 
@@ -56,8 +57,34 @@ func (s *ParityCILedger) CancelRun(ctx context.Context, runID string, revision i
 	if err != nil || !added {
 		return false, err
 	}
-	changed, err := ciChanged(tx.ExecContext(ctx, c.query(`UPDATE ci_runs SET state='cancelling',revision=revision+1
-	 WHERE run_id=$1 AND coordinator_pubkey=$2 AND coordinate=$3 AND revision=$4 AND state IN ('queued','active','cancelling','interrupted')`), runID, s.coordinator, control.Coordinate, revision))
+	var binding string
+	err = tx.QueryRowContext(ctx, c.query(`SELECT binding_doc FROM ci_runs WHERE run_id=$1 AND coordinator_pubkey=$2 AND coordinate=$3 AND revision=$4 AND state IN ('queued','active','cancelling','interrupted')`), runID, s.coordinator, control.Coordinate, revision).Scan(&binding)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	var document map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(binding), &document); err != nil || document == nil {
+		return false, errors.New("invalid CI run binding document")
+	}
+	var old int
+	if raw := document["cancel_kind"]; raw != nil {
+		if json.Unmarshal(raw, &old) != nil || (old != 9846 && old != 9848) {
+			return false, errors.New("invalid CI cancellation mode")
+		}
+	}
+	if old == 9848 || old == control.Kind {
+		return false, nil
+	}
+	document["cancel_kind"], _ = json.Marshal(control.Kind)
+	encoded, err := json.Marshal(document)
+	if err != nil {
+		return false, err
+	}
+	changed, err := ciChanged(tx.ExecContext(ctx, c.query(`UPDATE ci_runs SET state='cancelling',revision=revision+1,binding_doc=$1
+	 WHERE run_id=$2 AND coordinator_pubkey=$3 AND coordinate=$4 AND revision=$5 AND state IN ('queued','active','cancelling','interrupted')`), string(encoded), runID, s.coordinator, control.Coordinate, revision))
 	if err != nil || !changed {
 		return false, err
 	}

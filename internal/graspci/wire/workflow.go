@@ -71,6 +71,11 @@ func ParseWorkflow(ev *nostr.Event, now nostr.Timestamp) (Workflow, error) {
 	if (out.Reason == "push" && ref == "") || (out.Reason == "pull_request" && ref != "") {
 		return out, fmt.Errorf("invalid trigger ref")
 	}
+	if out.Reason == "pull_request" {
+		if err := validatePR(f); err != nil {
+			return out, err
+		}
+	}
 	switch ev.Kind {
 	case WorkflowProgress:
 		d, e1 := f.one("d", 2)

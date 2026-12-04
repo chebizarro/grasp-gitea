@@ -5,19 +5,22 @@ package wire
 
 import (
 	"fmt"
+	"net/url"
+	"path"
 	"strings"
 
 	"fiatjaf.com/nostr"
 )
 
 type Advertisement struct {
-	Expires                         nostr.Timestamp
-	Families, Selectors             []string
-	Admission, Policy, Billing      string
-	Recipient                       string
-	Inboxes                         []string
-	Repository, Offering, Isolation string
-	Total, Available                uint64
+	Expires                           nostr.Timestamp
+	Families, Selectors               []string
+	Admission, Policy, Billing        string
+	Recipient                         string
+	Inboxes                           []string
+	Repository, Offering, Isolation   string
+	Total, Available                  uint64
+	EnvironmentDigest, EnvironmentURL string
 }
 
 func expiration(ev *nostr.Event, f fields, now nostr.Timestamp, max uint64) (nostr.Timestamp, error) {
@@ -204,6 +207,10 @@ func ParseAdvertisement(ev *nostr.Event, now nostr.Timestamp) (Advertisement, er
 				return a, fmt.Errorf("invalid offering identity")
 			}
 			a.Offering = d[1]
+			a.EnvironmentDigest, a.EnvironmentURL, err = environment(f)
+			if err != nil {
+				return a, err
+			}
 		} else {
 			if err := f.forbid("d", "W", "x"); err != nil {
 				return a, err
@@ -238,6 +245,22 @@ func ParseAdvertisement(ev *nostr.Event, now nostr.Timestamp) (Advertisement, er
 	}
 	a.Expires, err = expiration(ev, f, now, max)
 	return a, err
+}
+
+func environment(f fields) (string, string, error) {
+	if len(f["x"]) == 0 {
+		return "", "", nil
+	}
+	t, err := f.one("x", 3)
+	if err != nil || !lowerHex(field(t, 1), 32) || !cloneURL(field(t, 2)) {
+		return "", "", fmt.Errorf("invalid environment identity")
+	}
+	u, _ := url.Parse(t[2])
+	filename := path.Base(u.Path)
+	if filename != t[1] && (!strings.HasPrefix(filename, t[1]+".") || len(filename) <= len(t[1])+1) {
+		return "", "", fmt.Errorf("environment URL lacks its stated digest")
+	}
+	return t[1], t[2], nil
 }
 
 func secretName(v string) bool {
