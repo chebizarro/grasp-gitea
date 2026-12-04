@@ -45,7 +45,8 @@ type retainedID struct {
 func (s *Session) readPage(ctx context.Context, f nostr.Filter, process ProcessEvent) ([]retainedID, error) {
 	ctx, cancel := context.WithTimeout(ctx, operationTimeout)
 	defer cancel()
-	r, err := s.Subscribe(ctx, f)
+	// Callers have validated the base scope; page filters preserve it.
+	r, err := s.subscribe(ctx, f)
 	if err != nil {
 		return nil, err
 	}
@@ -91,6 +92,17 @@ func (s *Session) CatchUp(ctx context.Context, base nostr.Filter, caps Capabilit
 	if !Scoped(base) {
 		return errors.New("invalid catch-up scope")
 	}
+	return s.catchUp(ctx, base, caps, snapshot, process, save)
+}
+
+func (s *Session) CatchUpReferences(ctx context.Context, base nostr.Filter, caps Capabilities, snapshot Snapshot, process ProcessEvent, save func(context.Context, Frontier) error) error {
+	if !referenceScope(base) {
+		return errors.New("invalid mailbox reference scope")
+	}
+	return s.catchUp(ctx, base, caps, snapshot, process, save)
+}
+
+func (s *Session) catchUp(ctx context.Context, base nostr.Filter, caps Capabilities, snapshot Snapshot, process ProcessEvent, save func(context.Context, Frontier) error) error {
 	f := base.Clone()
 	f.Limit = 0
 	f.LimitZero = false

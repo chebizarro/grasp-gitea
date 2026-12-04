@@ -867,7 +867,7 @@ func main() {
 	if admission != nil {
 		if parityRelayClient != nil {
 			admissionDone.Go(func() {
-				if err := proactiveSyncSvc.RunSubscriptionsWithPolicy(ctx, parityRelayClient, admission, st, policies.Changes, profiles.relayReady, embeddedRelayURL, cfg.GraspRelayURL); err != nil && ctx.Err() == nil {
+				if err := runBridgeRelaySubscriptions(ctx, cfg, proactiveSyncSvc, parityRelayClient, admission, st, policies.Changes, profiles, embeddedRelayURL, cfg.GraspRelayURL); err != nil && ctx.Err() == nil {
 					logger.Error("parity relay planner failed", "error", err)
 					cancel()
 				}

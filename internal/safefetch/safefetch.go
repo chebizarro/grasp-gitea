@@ -226,6 +226,19 @@ func (g *guard) resolvePublicIPs(ctx context.Context, host string) ([]netip.Addr
 	return ips, nil
 }
 
+// ValidatePublicHost rejects obviously local targets without a DNS lookup.
+// PublicDialContext must still validate DNS answers at connection time.
+func ValidatePublicHost(host string) error {
+	if ip, err := netip.ParseAddr(host); err == nil {
+		return validateIP(ip)
+	}
+	host = strings.ToLower(strings.TrimSuffix(host, "."))
+	if !strings.Contains(host, ".") || strings.HasSuffix(host, ".localhost") || strings.HasSuffix(host, ".local") || strings.HasSuffix(host, ".onion") {
+		return fmt.Errorf("local or unsupported hostname")
+	}
+	return nil
+}
+
 func validateIP(addr netip.Addr) error {
 	addr = addr.Unmap()
 	if !addr.IsValid() || !addr.IsGlobalUnicast() {

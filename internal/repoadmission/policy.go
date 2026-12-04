@@ -28,6 +28,7 @@ type Rules struct {
 	ResolveState    func(context.Context, *nostr.Event) (store.Mapping, error)
 	Query           func(context.Context, nostr.Filter, int) iter.Seq[nostr.Event]
 	CoordinateOf    func(context.Context, nostr.Event) (string, bool, error)
+	WalkVisible     func(context.Context, nostr.Filter, func(nostr.Event) bool) error
 }
 
 func IsCollaboration(kind nostr.Kind) bool {
@@ -95,6 +96,13 @@ func (p Rules) path(m store.Mapping) string {
 func (p Rules) Evaluate(ctx context.Context, in Input) (d Decision, err error) {
 	ev := in.Event
 	parity := p.parity() && in.Origin != historical
+	mailbox := parity && p.Config.GRASP02Enabled && p.Config.GRASP03Enabled
+	if mailbox && IsMailboxIdentity(ev.Kind) {
+		_, _, service := p.Config.CIActorKeys()
+		if service != (nostr.PubKey{}) && ev.PubKey == service {
+			return d, nil
+		}
+	}
 	if parity && p.Config.GRASP08Enabled && !slices.Contains(p.Config.GRASPPrivateMembers, ev.PubKey.Hex()) {
 		return d, rejected("restricted: event author is not a member")
 	}
@@ -180,11 +188,11 @@ func (p Rules) Evaluate(ctx context.Context, in Input) (d Decision, err error) {
 	if !collaboration && ev.Kind == relay.KindUserGraspList {
 		return d, nil
 	}
-	if parity {
-		// A dedicated identity policy will arrive in W4; W1 must not enable it.
-		if ev.Kind == 0 || ev.Kind == 10002 {
+	if parity && IsMailboxIdentity(ev.Kind) {
+		if !mailbox {
 			return d, rejected("blocked: identity kind requires dedicated policy")
 		}
+		return d, p.admitMailboxIdentity(ctx, in)
 	}
 	direct := false
 	missingReference := false
@@ -234,6 +242,13 @@ func (p Rules) Evaluate(ctx context.Context, in Input) (d Decision, err error) {
 				}
 			}
 		}
+		if mailbox && collaboration && (name == "a" || name == "A" || name == "q") {
+			if parent, ok := p.mailboxAddressParent(ctx, value); ok && p.inMailboxThread(ctx, parent, make(map[nostr.ID]bool)) {
+				if err := p.parent(ctx, &d, parent, parity, direct); err != nil {
+					return d, err
+				}
+			}
+		}
 		if name == "e" || name == "E" || (parity && name == "q") {
 			if id, err := nostr.IDFromHex(value); err == nil {
 				found := false
@@ -241,7 +256,7 @@ func (p Rules) Evaluate(ctx context.Context, in Input) (d Decision, err error) {
 					if parent.ID == id {
 						found = true
 					}
-					if parent.ID == id && (!collaboration || isAnchor(parent.Kind)) {
+					if parent.ID == id && (!collaboration || isAnchor(parent.Kind) || mailbox && p.inMailboxThread(ctx, parent, make(map[nostr.ID]bool))) {
 						if err := p.parent(ctx, &d, parent, parity, direct); err != nil {
 							return d, err
 						}

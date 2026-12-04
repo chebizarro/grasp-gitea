@@ -220,6 +220,9 @@ func startEmbeddedRelay(ctx context.Context, cfg config.Config, policies *policy
 	resolve := makeStateEventResolver(repoStore, announcements(query), trustedBridgePubkey, cfg.GRASP02Enabled || cfg.GRASPCIEnabled)
 	rules := repoadmission.Rules{Config: cfg.ParityConfig, RepositoriesDir: cfg.GiteaRepositoriesDir, Ledger: repoStore,
 		Listed: provision.IsListedAnnouncement, ResolveState: resolve, Query: query,
+		WalkVisible: func(ctx context.Context, f nostr.Filter, visit func(nostr.Event) bool) error {
+			return admission.WalkVisible(ctx, f, visit)
+		},
 		CoordinateOf: func(ctx context.Context, ev nostr.Event) (string, bool, error) { return admission.Visible(ctx, ev) },
 		Allowed: func(c nostrauthz.RepositoryCoordinate) bool {
 			allow := cfg.PubkeyAllowlist
@@ -241,7 +244,7 @@ func startEmbeddedRelay(ctx context.Context, cfg config.Config, policies *policy
 			return err
 		}
 		return provision.WithRepositoryPlacement(owner, c.RepoID, fn)
-	}, repoadmission.WithHydration(cfg.GRASP02Enabled), repoadmission.WithHydrationStaging(filepath.Join(filepath.Dir(cfg.DBPath), "git-hydration")))
+	}, repoadmission.WithHydration(cfg.GRASP02Enabled), repoadmission.WithHydrationStaging(filepath.Join(filepath.Dir(cfg.DBPath), "git-hydration")), repoadmission.WithMailboxRepositoryPolicy(rules.MailboxRepositoryEligible))
 	legacy := rules
 	legacy.Query = func(_ context.Context, f nostr.Filter, limit int) iter.Seq[nostr.Event] {
 		return db.QueryEvents(f, limit)
@@ -453,7 +456,7 @@ func writeGRASPNIP11(w http.ResponseWriter, relayHandler *khatru.Relay, cfg conf
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
-	doc["supported_grasps"] = supportedProfiles(cfg.GRASP02Enabled, profiles)
+	doc["supported_grasps"] = appendMailboxProfile(cfg.GRASP03Enabled, supportedProfiles(cfg.GRASP02Enabled, profiles), profiles)
 	doc["repo_acceptance_criteria"] = "Repository announcements must list this service in clone and relays tags; collaboration events must reference a hosted repository or accepted issue, patch, or pull request."
 	allowlistEnabled := cfg.AllowlistEnabled()
 	if snapshot := policies.Current(); snapshot != nil {
