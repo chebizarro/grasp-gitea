@@ -355,16 +355,22 @@ func (s *SQLiteStore) walkAdmissionIndex(ctx context.Context, scope string, args
 }
 
 type AdmissionFeedItem struct {
-	Seq, Generation                           int64
-	Coordinate, EventID, Source, TransitionID string
-	Visible                                   bool
-	Raw                                       []byte
+	Seq, Generation                                        int64
+	Coordinate, EventID, Source, TransitionID, Disposition string
+	Visible                                                bool
+	Raw                                                    []byte
 }
 
 func (s *SQLiteStore) NextAdmissionFeed(ctx context.Context, consumer string) (item AdmissionFeedItem, err error) {
-	err = s.db.QueryRowContext(ctx, `SELECT f.accepted_seq,f.coordinate,f.event_id,f.visible,a.raw_event,a.generation,a.source_relay,f.transition_id FROM repo_feed f
+	// Old journal rows predate stamping the admission disposition on triggers.
+	// Resolve those at their original acceptance sequence, not today's scope.
+	err = s.db.QueryRowContext(ctx, `SELECT f.accepted_seq,f.coordinate,f.event_id,f.visible,a.raw_event,a.generation,a.source_relay,f.transition_id,
+	CASE WHEN a.kind<>30617 AND a.coordinate<>'' AND a.disposition='' AND (
+	SELECT prior.disposition FROM repo_admission prior WHERE prior.coordinate=a.coordinate AND prior.kind=30617 AND prior.accepted_seq<a.accepted_seq
+	ORDER BY prior.accepted_seq DESC LIMIT 1
+	)='archive' THEN 'archive' ELSE a.disposition END FROM repo_feed f
  JOIN repo_admission a ON a.event_id=f.event_id WHERE f.accepted_seq>COALESCE((SELECT accepted_seq FROM repo_feed_offsets WHERE consumer=?),0) AND f.transition_id NOT LIKE 'backfill:%' ORDER BY f.accepted_seq LIMIT 1`, consumer).
-		Scan(&item.Seq, &item.Coordinate, &item.EventID, &item.Visible, &item.Raw, &item.Generation, &item.Source, &item.TransitionID)
+		Scan(&item.Seq, &item.Coordinate, &item.EventID, &item.Visible, &item.Raw, &item.Generation, &item.Source, &item.TransitionID, &item.Disposition)
 	return
 }
 func (s *SQLiteStore) AckAdmissionFeed(ctx context.Context, consumer string, seq int64) error {

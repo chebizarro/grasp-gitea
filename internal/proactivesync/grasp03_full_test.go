@@ -38,7 +38,16 @@ func (p mailboxLocalPeers) Connect(ctx context.Context, endpoint string) (*relay
 	return p[endpoint].Connect(ctx, endpoint)
 }
 
-func TestGRASP03InboxTopology(t *testing.T) {
+func TestGRASP03InboxTopology(t *testing.T) { testGRASP03InboxTopology(t, "allowlist") }
+
+func TestGRASP03ArchiveInboxTopology(t *testing.T) {
+	for _, mode := range []string{"blacklist", "park"} {
+		t.Run(mode, func(t *testing.T) { testGRASP03InboxTopology(t, mode) })
+	}
+}
+
+func testGRASP03InboxTopology(t *testing.T, retirement string) {
+	archive := retirement != "allowlist"
 	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
 	defer cancel()
 	var clockMu sync.Mutex
@@ -65,8 +74,25 @@ func TestGRASP03InboxTopology(t *testing.T) {
 	}
 	defer lm.Close()
 	var ownerRemoved atomic.Bool
-	policyChanges := make(chan struct{}, 1)
-	rules := repoadmission.Rules{Ledger: db, Config: config.ParityConfig{GRASP02Enabled: true, GRASP03Enabled: true}, Listed: func(nostr.Event) bool { return true }, Allowed: func(nostrauthz.RepositoryCoordinate) bool { return !ownerRemoved.Load() }}
+	var policyChanges atomic.Pointer[chan struct{}]
+	initial := make(chan struct{})
+	policyChanges.Store(&initial)
+	policyChanged := func() { next := make(chan struct{}); close(*policyChanges.Swap(&next)) }
+	var blacklisted, archiveDisabled atomic.Bool
+	archiveLists := func() config.ArchiveLists {
+		var lists config.ArchiveLists
+		if !archiveDisabled.Load() {
+			lists.Whitelist = []string{"repo"}
+		}
+		if blacklisted.Load() {
+			lists.Blacklist = []string{"repo"}
+		}
+		return lists
+	}
+	if archive {
+		db.ConfigureArchiveAccess(repoadmission.ArchiveBlacklist(archiveLists), true)
+	}
+	rules := repoadmission.Rules{Ledger: db, Config: config.ParityConfig{GRASP02Enabled: true, GRASP03Enabled: true, GRASP05Enabled: archive}, ArchiveLists: archiveLists, Listed: func(ev nostr.Event) bool { return !archive || ev.Tags.Find("listed") != nil }, Allowed: func(nostrauthz.RepositoryCoordinate) bool { return !ownerRemoved.Load() }}
 	admission := repoadmission.New(db, lm, func(ctx context.Context, in repoadmission.Input) (repoadmission.Decision, error) {
 		return rules.Evaluate(ctx, in)
 	}, nil, repoadmission.WithClock(now), repoadmission.WithMailboxRepositoryPolicy(rules.MailboxRepositoryEligible))
@@ -98,7 +124,17 @@ func TestGRASP03InboxTopology(t *testing.T) {
 			t.Fatalf("reject kind %d: accepted=%v err=%v", ev.Kind, ok, err)
 		}
 	}
-	submit(signed(owner, relay.KindRepositoryAnnouncement, 100, nostr.Tag{"d", "repo"}, nostr.Tag{"maintainers", maintainer.Public().Hex()}))
+	initialAnnouncement := signed(owner, relay.KindRepositoryAnnouncement, 100, nostr.Tag{"d", "repo"}, nostr.Tag{"maintainers", maintainer.Public().Hex()}, nostr.Tag{"relays", "ws://relay.example/repository"})
+	if !archive {
+		initialAnnouncement = signed(owner, relay.KindRepositoryAnnouncement, 100, nostr.Tag{"d", "repo"}, nostr.Tag{"maintainers", maintainer.Public().Hex()})
+	}
+	submit(initialAnnouncement)
+	if archive {
+		row, err := db.Admission(ctx, initialAnnouncement.ID.Hex())
+		if err != nil || row.Disposition != "archive" {
+			t.Fatalf("wanted archive-only mailbox root: %+v %v", row, err)
+		}
+	}
 	root := signed(rootAuthor, relay.KindIssue, 101, nostr.Tag{"a", coord})
 	submit(root)
 	parent := signed(participant, relay.KindNIP22Comment, 102, nostr.Tag{"E", root.ID.Hex()})
@@ -121,7 +157,7 @@ func TestGRASP03InboxTopology(t *testing.T) {
 		"/index": {rootList, maintainerProfile, ownerProfile, indirectProfile}, "/bootstrap": {participantList},
 		"/root-old": {rootStored, unrelated}, "/participant": {partStored, unrelated},
 	}
-	paths := []string{"index", "bootstrap", "root-old", "root-outbox", "participant", "root-new"}
+	paths := []string{"index", "bootstrap", "root-old", "root-outbox", "participant", "root-new", "repository"}
 	wires := make(map[string]chan plannerWire)
 	for _, path := range paths {
 		wires["/"+path] = make(chan plannerWire, 256)
@@ -209,7 +245,7 @@ func TestGRASP03InboxTopology(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	p := &subscriptionPlanner{client: clients, admission: admission, store: db, logger: slog.Default(), clock: plannerClock{now, wait}, dialing: make(chan struct{}, 8), history: make(chan struct{}, 8), spacing: make(chan struct{}, 1), accepted: make(map[nostr.ID]bool), policyChanges: func() <-chan struct{} { return policyChanges }, mailbox: &MailboxOptions{UserIndex: []string{endpoint("index")}, Bootstrap: []string{endpoint("bootstrap")}}}
+	p := &subscriptionPlanner{client: clients, admission: admission, store: db, logger: slog.Default(), clock: plannerClock{now, wait}, dialing: make(chan struct{}, 8), history: make(chan struct{}, 8), spacing: make(chan struct{}, 1), accepted: make(map[nostr.ID]bool), policyChanges: func() <-chan struct{} { return *policyChanges.Load() }, mailbox: &MailboxOptions{UserIndex: []string{endpoint("index")}, Bootstrap: []string{endpoint("bootstrap")}}}
 	done := make(chan error, 1)
 	go func() { done <- p.run(ctx, nil) }()
 	defer func() {
@@ -264,19 +300,44 @@ func TestGRASP03InboxTopology(t *testing.T) {
 		t.Fatal(err)
 	}
 	await(liveReply)
-	submit(signed(owner, relay.KindRepositoryAnnouncement, 112, nostr.Tag{"d", "repo"}))
+	var repositoryPeer <-chan struct{}
+	if archive {
+		repositoryPeer = nextReq("repository", func(f nostr.Filter) bool { return slices.Contains(f.Tags["d"], "repo") }).gone
+	}
+	tags := []nostr.Tag{{"d", "repo"}}
+	if archive {
+		tags = append(tags, nostr.Tag{"relays", endpoint("repository")})
+	}
+	if retirement == "park" {
+		tags = append(tags, nostr.Tag{"listed", "1"})
+	}
+	submit(signed(owner, relay.KindRepositoryAnnouncement, 112, tags...))
 	remaining := nextReq("index", func(f nostr.Filter) bool {
 		return f.LimitZero && slices.Contains(f.Authors, rootAuthor.Public()) && !slices.Contains(f.Authors, maintainer.Public())
 	})
 	deny(signed(maintainer, repoadmission.KindMailboxProfile, 113))
-	ownerRemoved.Store(true)
-	policyChanges <- struct{}{}
+	switch retirement {
+	case "allowlist":
+		ownerRemoved.Store(true)
+		policyChanged()
+	case "blacklist":
+		blacklisted.Store(true)
+		policyChanged()
+	case "park":
+		archiveDisabled.Store(true)
+		deny(signed(owner, relay.KindRepositoryAnnouncement, 115, nostr.Tag{"d", "repo"}))
+	}
 	deny(signed(rootAuthor, repoadmission.KindMailboxProfile, 114))
-	for _, gone := range []<-chan struct{}{next.gone, remaining.gone} {
+	deny(signed(owner, repoadmission.KindMailboxProfile, 116))
+	gonePeers := []<-chan struct{}{next.gone, remaining.gone}
+	if repositoryPeer != nil {
+		gonePeers = append(gonePeers, repositoryPeer)
+	}
+	for _, gone := range gonePeers {
 		select {
 		case <-gone:
 		case <-ctx.Done():
-			t.Fatal("identity or inbox target survived removal of its only qualifying repository from the allowlist")
+			t.Fatal("identity, inbox, or repository target survived retirement of its only qualifying repository")
 		}
 	}
 	if _, visible, err := admission.Visible(ctx, unrelated); visible || err != nil {

@@ -161,10 +161,10 @@ func TestGRASP01AcceptedHiveCIClaimsAdmissionResolvedTenant(t *testing.T) {
 	go func() {
 		defer close(done)
 		admission.RunConsumer(feedCtx, "hive-ci", slog.Default(), func(ctx context.Context, item repoadmission.FeedItem) error {
-			err := handleAcceptedHiveCI(ctx, runner, item)
+			err := handleAcceptedHiveCI(ctx, ledger, runner, item)
 			if item.EventID == state.ID.Hex() {
 				if err == nil {
-					err = handleAcceptedHiveCI(ctx, runner, item)
+					err = handleAcceptedHiveCI(ctx, ledger, runner, item)
 				} // a replay must not win the same shared claim
 				handled <- err
 			}

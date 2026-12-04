@@ -49,15 +49,15 @@ func TestArchiveBootRefreshContinuesPastIncompleteMapping(t *testing.T) {
 	}
 }
 
-func TestGRASP05NIP11RequiresWiringAndGRASP02Readiness(t *testing.T) {
+func TestParityNIP11ProfilesAreIndependentlyEnabledAndReady(t *testing.T) {
 	dir := t.TempDir()
 	db, err := store.Open(filepath.Join(dir, "bridge.db"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer db.Close()
-	for mask := 0; mask < 64; mask++ {
-		cfg := config.Config{ArchiveMode: mask&32 != 0, ParityConfig: config.ParityConfig{GRASP02Enabled: mask&8 != 0, GRASP05Enabled: mask&16 != 0}}
+	for mask := 0; mask < 512; mask++ {
+		cfg := config.Config{ArchiveMode: mask&32 != 0, ParityConfig: config.ParityConfig{GRASP02Enabled: mask&8 != 0, GRASP05Enabled: mask&16 != 0, GRASP03Enabled: mask&64 != 0}}
 		r := &profileRegistry{}
 		if cfg.GRASP02Enabled {
 			prov := provisioner.New(cfg, db, db, nil, nil, nil, nil, nil)
@@ -66,6 +66,11 @@ func TestGRASP05NIP11RequiresWiringAndGRASP02Readiness(t *testing.T) {
 		}
 		r.relayReady(mask&1 != 0, mask&2 != 0)
 		r.git.Store(mask&4 != 0)
+		r.mailbox.Store(mask&128 != 0)
+		// An unwired archive must not be advertised even with its flag on.
+		if mask&256 == 0 {
+			r.archive.Store(false)
+		}
 		w := httptest.NewRecorder()
 		writeGRASPNIP11(w, khatru.NewRelay(), cfg, nil, r)
 		var doc struct {
@@ -74,9 +79,18 @@ func TestGRASP05NIP11RequiresWiringAndGRASP02Readiness(t *testing.T) {
 		if err := json.Unmarshal(w.Body.Bytes(), &doc); err != nil {
 			t.Fatal(err)
 		}
-		want := mask&31 == 31
-		if slices.Contains(doc.Profiles, "GRASP-05") != want {
-			t.Fatalf("configuration/readiness mask %d advertised %v, want archive=%v", mask, doc.Profiles, want)
+		want := []string{"GRASP-01"}
+		if mask&15 == 15 {
+			want = append(want, "GRASP-02")
+			if mask&(64|128) == (64 | 128) {
+				want = append(want, "GRASP-03")
+			}
+			if mask&(16|256) == (16 | 256) {
+				want = append(want, "GRASP-05")
+			}
+		}
+		if !slices.Equal(doc.Profiles, want) {
+			t.Fatalf("configuration/readiness mask %d advertised %v, want %v", mask, doc.Profiles, want)
 		}
 	}
 }

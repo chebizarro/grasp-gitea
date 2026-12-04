@@ -288,7 +288,7 @@ func validateParityBoot(cfg *config.Config) error {
 }
 
 func handleAcceptedParityCI(ctx context.Context, intake *graspci.Coordinator, item repoadmission.FeedItem) error {
-	if !item.Visible {
+	if !item.Visible || item.Disposition == "archive" {
 		return nil
 	}
 	return intake.HandleAccepted(ctx, item.Event, item.Coordinate, graspci.Provenance{Relay: item.SourceRelay, PlacementGeneration: item.PlacementGeneration})
@@ -308,9 +308,13 @@ func handleSubscriberGraspList(ctx context.Context, ev *nostr.Event, source stri
 	return handle(ctx, ev, source)
 }
 
-func handleAcceptedHiveCI(ctx context.Context, runner *hiveci.Runner, item repoadmission.FeedItem) error {
-	if !item.Visible {
+func handleAcceptedHiveCI(ctx context.Context, ledger *store.SQLiteStore, runner *hiveci.Runner, item repoadmission.FeedItem) error {
+	if !item.Visible || item.Disposition == "archive" || item.Coordinate.OwnerPubkey == "" || item.Coordinate.RepoID == "" {
 		return nil
+	}
+	allowed, err := ledger.RepositoryAutomationEligible(ctx, item.Coordinate.String())
+	if err != nil || !allowed {
+		return err
 	}
 	return runner.HandleAcceptedEvent(ctx, &item.Event, item.Coordinate)
 }
@@ -962,7 +966,7 @@ func main() {
 			})
 		}
 		consume("hive-ci", func(ctx context.Context, item repoadmission.FeedItem) error {
-			return handleAcceptedHiveCI(ctx, hiveRunner, item)
+			return handleAcceptedHiveCI(ctx, st, hiveRunner, item)
 		})
 		consume("reflector", func(ctx context.Context, item repoadmission.FeedItem) error {
 			if !item.Visible {

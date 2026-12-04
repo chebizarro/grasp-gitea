@@ -83,13 +83,26 @@ func openCIIntake(cfg config.Config, sqlite *store.SQLiteStore, postgres *store.
 		}) {
 			return graspci.Scope{}, nil
 		}
+		eligible, err := sqlite.RepositoryAutomationEligible(ctx, coord.String())
+		if err != nil || !eligible {
+			return graspci.Scope{}, err
+		}
 		var announcements []nostr.Event
+		var policyErr error
 		err = admission.WalkVisible(ctx, nostr.Filter{Kinds: []nostr.Kind{30617}, Tags: nostr.TagMap{"d": []string{coord.RepoID}}}, func(ev nostr.Event) bool {
-			announcements = append(announcements, ev)
-			return true
+			source := nostrauthz.RepositoryCoordinate{OwnerPubkey: ev.PubKey.Hex(), RepoID: ev.Tags.GetD()}
+			var allowed bool
+			allowed, policyErr = sqlite.RepositoryAutomationEligible(ctx, source.String())
+			if allowed {
+				announcements = append(announcements, ev)
+			}
+			return policyErr == nil
 		})
 		if err != nil {
 			return graspci.Scope{}, err
+		}
+		if policyErr != nil {
+			return graspci.Scope{}, policyErr
 		}
 		members := graspci.ConfirmedMaintainers(coord, announcements)
 		return graspci.Scope{Eligible: len(members) > 0, Maintainers: members}, nil

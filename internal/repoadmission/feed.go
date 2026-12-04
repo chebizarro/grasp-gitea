@@ -18,6 +18,7 @@ import (
 type FeedItem struct {
 	Sequence            int64
 	EventID             string
+	Disposition         string
 	TransitionID        string
 	Event               nostr.Event
 	Coordinate          nostrauthz.RepositoryCoordinate
@@ -189,7 +190,7 @@ func (s *Service) consume(ctx context.Context, name string, handle func(context.
 	if err != nil {
 		return err
 	}
-	item := FeedItem{Sequence: row.Seq, EventID: row.EventID, TransitionID: row.TransitionID, PlacementGeneration: row.Generation, SourceRelay: row.Source, Visible: row.Visible}
+	item := FeedItem{Sequence: row.Seq, EventID: row.EventID, TransitionID: row.TransitionID, Disposition: row.Disposition, PlacementGeneration: row.Generation, SourceRelay: row.Source, Visible: row.Visible}
 	if row.Coordinate != "" {
 		item.Coordinate, err = nostrauthz.ParseRepositoryCoordinate(row.Coordinate)
 		if err != nil {

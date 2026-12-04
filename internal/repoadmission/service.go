@@ -66,7 +66,7 @@ type Policy func(context.Context, Input) (Decision, error)
 type PlacementGate func(nostrauthz.RepositoryCoordinate, func() error) error
 
 type Service struct {
-	mailboxEligible   func(nostrauthz.RepositoryCoordinate) bool
+	mailboxEligible   func(context.Context, nostrauthz.RepositoryCoordinate) bool
 	ledger            *store.SQLiteStore
 	backend           Backend
 	policy            Policy
@@ -548,6 +548,15 @@ func (s *Service) commit(ctx context.Context, d Decision) (bool, error) {
 	}
 	repl, f := replacement(ev)
 	a := store.AdmissionRecord{ID: ev.ID.Hex(), Coordinate: key(d.Coordinate), Kind: int(ev.Kind), Created: int64(ev.CreatedAt), Raw: raw, Phase: "intent", Disposition: d.Disposition, Generation: d.PlacementGeneration, Received: d.input.ReceivedAt.UnixMilli(), Origin: string(d.input.Origin), Source: d.input.SourceRelay, Parents: string(parentJSON), Replacement: repl}
+	if s.ledger.ArchiveAccessEnabled() && a.Coordinate != "" && ev.Kind != nostr.KindRepositoryAnnouncement {
+		disposition, err := s.ledger.ArchiveDisposition(ctx, a.Coordinate)
+		if err != nil {
+			return false, err
+		}
+		if disposition == "archive" {
+			a.Disposition = "archive"
+		}
+	}
 	if d.Held {
 		a.Phase = "held"
 		a.SuspendsListing = d.SuspendsListing

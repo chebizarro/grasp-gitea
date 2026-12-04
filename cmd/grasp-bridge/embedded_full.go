@@ -464,8 +464,13 @@ func writeGRASPNIP11(w http.ResponseWriter, relayHandler *khatru.Relay, cfg conf
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
-	doc["supported_grasps"] = appendMailboxProfile(cfg.GRASP03Enabled, supportedProfiles(cfg.GRASP02Enabled, profiles), profiles)
+	supported := supportedProfiles(cfg.GRASP02Enabled, profiles)
+	supported = appendMailboxProfile(cfg.GRASP03Enabled, supported, profiles)
+	doc["supported_grasps"] = appendArchiveProfile(cfg.GRASP05Enabled, supported, profiles)
 	doc["repo_acceptance_criteria"] = "Repository announcements must list this service in clone and relays tags; collaboration events must reference a hosted repository or accepted issue, patch, or pull request."
+	if cfg.GRASP05Enabled {
+		doc["repo_acceptance_criteria"] = "Repository announcements normally list this service in clone and relays tags; verified maintainer and archive exceptions may apply. Collaboration events must reference a hosted repository or an accepted thread."
+	}
 	allowlistEnabled := cfg.AllowlistEnabled()
 	if snapshot := policies.Current(); snapshot != nil {
 		allowlistEnabled = len(snapshot.PubkeyAllowlist) > 0

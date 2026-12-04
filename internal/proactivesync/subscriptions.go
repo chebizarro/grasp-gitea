@@ -265,9 +265,9 @@ func (p *subscriptionPlanner) run(ctx context.Context, self []string) error {
 			mu.Lock()
 			if item.Visible && strings.HasPrefix(item.TransitionID, "relist:") {
 				coord := item.Coordinate.String()
-				if err := p.admission.WalkVisibleCoordinates(ctx, nostr.Filter{Kinds: anchorKinds}, func(anchor nostr.Event, c string) {
+				if err := p.admission.WalkVisibleCoordinates(ctx, nostr.Filter{Kinds: kinds}, func(anchor nostr.Event, c string) {
 					if c == coord {
-						index[anchor.ID.Hex()] = acceptedTarget{anchor, c}
+						track(anchor, c)
 					}
 				}); err != nil {
 					mu.Unlock()
@@ -338,7 +338,7 @@ func (p *subscriptionPlanner) run(ctx context.Context, self []string) error {
 		var mailboxExpiry time.Time
 		var mailboxTopologyReady bool
 		if p.mailbox != nil {
-			mailboxTargets, mailboxExpiry, mailboxTopologyReady = planMailboxScopes(mailboxSnapshot, p.mailbox, excluded, p.clock.now(), p.admission.MailboxRepositoryEligible)
+			mailboxTargets, mailboxExpiry, mailboxTopologyReady = planMailboxScopes(mailboxSnapshot, p.mailbox, excluded, p.clock.now(), func(c nostrauthz.RepositoryCoordinate) bool { return p.admission.MailboxRepositoryEligible(ctx, c) })
 		}
 		desired, deferred := admitScopes(desired)
 		holds, err := p.admission.HeldStateScopes(ctx)

@@ -4,7 +4,9 @@ package main
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
+	"errors"
 	"io"
 	"log/slog"
 	"net/http"
@@ -20,8 +22,10 @@ import (
 	"fiatjaf.com/nostr/nip19"
 	"github.com/sharegap/grasp-gitea/internal/config"
 	"github.com/sharegap/grasp-gitea/internal/gitea"
+	"github.com/sharegap/grasp-gitea/internal/nostrauthz"
 	"github.com/sharegap/grasp-gitea/internal/policy"
 	"github.com/sharegap/grasp-gitea/internal/provisioner"
+	"github.com/sharegap/grasp-gitea/internal/relay"
 	"github.com/sharegap/grasp-gitea/internal/repoadmission"
 	"github.com/sharegap/grasp-gitea/internal/store"
 )
@@ -87,7 +91,11 @@ func TestGRASP05EmbeddedStartupWiresGiteaArchiveTransition(t *testing.T) {
 		t.Fatal(err)
 	}
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	cfg.GRASPCIEnabled = true
+	cfg.CITriggerRepos = []string{"*"}
+	cfg.GraspPublicURL, cfg.GraspRelayURL = "https://grasp.example", "wss://grasp.example"
 	policies := policy.New(cfg)
+	bindArchiveAccess(cfg, policies, db)
 	provision := provisioner.New(cfg, db, db, nil, gitea.NewClient(backend.URL, "fixture"), nil, nil, logger)
 	if err := provision.ConfigureArchiveBudget(ctx); err != nil {
 		t.Fatal(err)
@@ -121,5 +129,90 @@ func TestGRASP05EmbeddedStartupWiresGiteaArchiveTransition(t *testing.T) {
 	}
 	if !archived.Load() {
 		t.Fatal("embedded startup did not wire the Gitea archive boundary")
+	}
+	coord := nostrauthz.RepositoryCoordinate{OwnerPubkey: ev.PubKey.Hex(), RepoID: "repo"}
+	intake, _, err := openCIIntake(cfg, db, nil, admission, policies)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if scope, err := intake.ResolveScope(ctx, coord); err != nil || scope.Eligible || len(scope.Maintainers) != 0 {
+		t.Fatalf("archive-only owner obtained CI/secret scope: %+v %v", scope, err)
+	}
+	// A visible pre-upgrade feed row without the archive stamp must also be
+	// stopped by the current disposition before invoking the runner.
+	item := repoadmission.FeedItem{Visible: true, Coordinate: coord, Event: nostr.Event{Kind: nostr.KindRepositoryState}}
+	if err := handleAcceptedHiveCI(ctx, db, nil, item); err != nil {
+		t.Fatal(err)
+	}
+	old := nostr.Event{Kind: relay.KindIssue, CreatedAt: ev.CreatedAt, Tags: nostr.Tags{{"a", coord.String()}}}
+	if err := old.Sign([32]byte{31: 8}); err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := admission.Submit(ctx, repoadmission.Input{Event: old, Origin: repoadmission.Sync}); err != nil || !ok {
+		t.Fatalf("archive collaboration: %v %v", ok, err)
+	}
+	// Simulate an accepted feed row written before disposition stamping.
+	sqlite, err := sql.Open("sqlite3", cfg.DBPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sqlite.Close()
+	if _, err := sqlite.ExecContext(ctx, `UPDATE repo_admission SET disposition='' WHERE event_id=?`, old.ID.Hex()); err != nil {
+		t.Fatal(err)
+	}
+	listed := ev
+	listed.CreatedAt++
+	listed.Tags = nostr.Tags{{"d", "repo"}, {"clone", cfg.GraspPublicURL + "/" + nip19.EncodeNpub(ev.PubKey) + "/repo.git"}, {"relays", cfg.GraspRelayURL}}
+	if err := listed.Sign([32]byte{31: 8}); err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := admission.Submit(ctx, repoadmission.Input{Event: listed, Origin: repoadmission.Sync}); err != nil || !ok {
+		t.Fatalf("listed upgrade: %v %v", ok, err)
+	}
+	if scope, err := intake.ResolveScope(ctx, coord); err != nil || !scope.Eligible || !scope.Maintainers[coord.OwnerPubkey] {
+		t.Fatalf("listed control lost configured CI scope: %+v %v", scope, err)
+	}
+	// Delayed archive feed work stays ineligible even after a listed upgrade.
+	// Read the old, unstamped row through the actual durable feed query.
+	for {
+		row, err := db.NextAdmissionFeed(ctx, "archive-authority-test")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if row.EventID == old.ID.Hex() {
+			if row.Disposition != "archive" {
+				t.Fatalf("queued archive event acquired listed authority: %+v", row)
+			}
+			item.Disposition = row.Disposition
+			break
+		}
+		if err := db.AckAdmissionFeed(ctx, "archive-authority-test", row.Seq); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := handleAcceptedHiveCI(ctx, db, nil, item); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestArchiveMatchDoesNotGrantPrivateMembership(t *testing.T) {
+	ctx := t.Context()
+	db, err := store.Open(filepath.Join(t.TempDir(), "private.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	ev := nostr.Event{Kind: nostr.KindRepositoryAnnouncement, Tags: nostr.Tags{{"d", "repo"}}}
+	if err := ev.Sign([32]byte{31: 8}); err != nil {
+		t.Fatal(err)
+	}
+	rules := repoadmission.Rules{Ledger: db, Config: config.ParityConfig{GRASP02Enabled: true, GRASP05Enabled: true, GRASPArchiveAll: true, GRASP08Enabled: true}}
+	in := repoadmission.Input{Event: ev, Origin: repoadmission.Sync}
+	if _, err := rules.Evaluate(ctx, in); !errors.Is(err, repoadmission.ErrRejected) {
+		t.Fatalf("archive match bypassed private membership: %v", err)
+	}
+	rules.Config.GRASPPrivateMembers = []string{ev.PubKey.Hex()}
+	if d, err := rules.Evaluate(ctx, in); err != nil || d.Disposition != "archive" {
+		t.Fatalf("explicit member lost archive eligibility: %+v %v", d, err)
 	}
 }

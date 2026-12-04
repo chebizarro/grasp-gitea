@@ -62,6 +62,21 @@ func (s *SQLiteStore) ResumeArchiveHydration(ctx context.Context, wasBlocked fun
 	return tx.Commit()
 }
 
+// RepositoryAutomationEligible keeps archive hosting separate from authority
+// to run CI or accept repository secrets, irrespective of the Git write option.
+func (s *SQLiteStore) RepositoryAutomationEligible(ctx context.Context, coord string) (bool, error) {
+	if !s.ArchiveAccessEnabled() {
+		return true, nil
+	}
+	if s.RepositoryBlacklisted(coord) {
+		return false, nil
+	}
+	var eligible bool
+	err := s.db.QueryRowContext(ctx, `SELECT NOT EXISTS(SELECT 1 FROM repo_lifecycle WHERE coordinate=? AND (disposition='archive' OR visibility<>'active'))
+	AND NOT EXISTS(SELECT 1 FROM repo_admission WHERE coordinate=? AND kind=30617 AND phase='intent')`, coord, coord).Scan(&eligible)
+	return eligible, err
+}
+
 func (s *SQLiteStore) ArchiveDisposition(ctx context.Context, coord string) (string, error) {
 	var d string
 	err := s.db.QueryRowContext(ctx, `SELECT CASE WHEN visibility='parked' AND EXISTS(SELECT 1 FROM repo_holding WHERE event_id=active_announcement_id AND reason='archive-delist') THEN 'delisted' ELSE disposition END FROM repo_lifecycle WHERE coordinate=?`, coord).Scan(&d)
