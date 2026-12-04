@@ -6,8 +6,11 @@ package store
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
+	"fiatjaf.com/nostr"
 	"fmt"
+	"github.com/sharegap/grasp-gitea/internal/graspci/wire"
 	"time"
 )
 
@@ -75,22 +78,34 @@ type CIStatusIntent struct {
 	Payload     []byte
 }
 
-func (s *ParityCILedger) QueueWithStatus(ctx context.Context, run ParityCIRun, publish []ParityCIPublish, status *CIStatusIntent) (bool, error) {
+func (s *ParityCILedger) QueueWithStatus(ctx context.Context, run ParityCIRun, publish []ParityCIPublish, status *CIStatusIntent, jobs ...string) (bool, error) {
 	c := s.claims
 	tx, err := c.db.BeginTx(ctx, nil)
 	if err != nil {
 		return false, err
 	}
 	defer tx.Rollback()
+	binding, err := s.bindStatusGeneration(ctx, tx, run)
+	if err != nil {
+		return false, err
+	}
 	inserted, err := ciChanged(tx.ExecContext(ctx, c.query(`INSERT INTO ci_runs
 	 (run_id,claim_key,coordinator_pubkey,coordinate,trigger_id,"commit",workflow_path,workflow_sha256,family,backend,state,binding_doc,plan_doc,queued_at)
 	 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,'queued',$11,$12,DB_NOW) ON CONFLICT DO NOTHING`),
-		run.RunID, run.ClaimKey, s.coordinator, run.Coordinate, run.TriggerID, run.Commit, run.WorkflowPath, run.WorkflowSHA256, run.Family, run.Backend, run.Binding, run.Plan))
+		run.RunID, run.ClaimKey, s.coordinator, run.Coordinate, run.TriggerID, run.Commit, run.WorkflowPath, run.WorkflowSHA256, run.Family, run.Backend, binding, run.Plan))
 	if err != nil || !inserted {
 		return false, err
 	}
 	if err := s.insertPublications(ctx, tx, publish); err != nil {
 		return false, err
+	}
+	for _, job := range jobs {
+		if job == "" {
+			return false, errors.New("empty CI job id")
+		}
+		if _, err := tx.ExecContext(ctx, c.query(`INSERT INTO ci_jobs(run_id,job_id,state,versioned_job_doc) VALUES($1,$2,'pending','{"schema_version":1}')`), run.RunID, job); err != nil {
+			return false, err
+		}
 	}
 	if err := s.insertCITransitionStatus(ctx, tx, run.RunID, 0, status); err != nil {
 		return false, err
@@ -224,22 +239,86 @@ func (s *ParityCILedger) RecordObservedJob(ctx context.Context, id, run, job, si
 // ObservedJobIDs associates retained observations with a now-admitted run.
 // The results are candidates, not authorized terminal job evidence.
 func (s *ParityCILedger) ObservedJobIDs(ctx context.Context, run string) ([]string, error) {
+	snapshot, found, err := s.Run(ctx, run)
+	if err != nil || !found {
+		return nil, err
+	}
 	c := s.claims
-	rows, err := c.db.QueryContext(ctx, c.query(`SELECT e.event_id FROM ci_evidence e JOIN ci_runs r ON r.run_id=e.run_id WHERE r.run_id=$1 AND r.coordinator_pubkey=$2 AND e.evidence_type='observed' ORDER BY e.event_id`), run, s.coordinator)
+	rows, err := c.db.QueryContext(ctx, c.query(`SELECT e.raw_event,e.job_id FROM ci_evidence e JOIN ci_jobs j ON j.run_id=e.run_id AND j.job_id=e.job_id
+      WHERE e.run_id=$1 AND e.evidence_type='observed' ORDER BY e.event_id`), run)
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
-	var result []string
+	type candidate struct {
+		raw []byte
+		job string
+	}
+	var candidates []candidate
 	for rows.Next() {
-		var id string
-		if err := rows.Scan(&id); err != nil {
+		var candidate candidate
+		if err := rows.Scan(&candidate.raw, &candidate.job); err != nil {
+			rows.Close()
 			return nil, err
 		}
-		result = append(result, id)
+		candidates = append(candidates, candidate)
 	}
-	return result, rows.Err()
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return nil, err
+	}
+	rows.Close()
+	var ids []string
+	for _, candidate := range candidates {
+		var ev nostr.Event
+		if json.Unmarshal(candidate.raw, &ev) != nil {
+			continue
+		}
+		_, allocIDs := wire.JobRoutes(ev)
+		var allocation *nostr.Event
+		switch snapshot.Family {
+		case "act":
+			if len(allocIDs) != 0 {
+				continue
+			}
+		case "nix":
+			if len(allocIDs) != 1 {
+				continue
+			}
+			var raw []byte
+			err := c.db.QueryRowContext(ctx, c.query(`SELECT raw_allocation FROM ci_allocations WHERE allocation_id=$1 AND run_id=$2 AND job_id=$3`), allocIDs[0].Hex(), run, candidate.job).Scan(&raw)
+			if errors.Is(err, sql.ErrNoRows) {
+				continue
+			}
+			if err != nil {
+				return nil, err
+			}
+			allocation = new(nostr.Event)
+			if json.Unmarshal(raw, allocation) != nil {
+				continue
+			}
+		default:
+			continue
+		}
+		b, err := wire.ParseJobBinding(&ev, allocation, ev.CreatedAt)
+		if err != nil || b.Coordinator != s.coordinator || b.RunID != run || b.Job != candidate.job || b.Repository != snapshot.Coordinate ||
+			b.Commit != snapshot.Commit || b.Workflow != snapshot.WorkflowPath || b.WorkflowSHA256 != snapshot.WorkflowSHA256 {
+			continue
+		}
+		ids = append(ids, ev.ID.Hex())
+	}
+	return ids, nil
 }
 
 // CoordinatorIdentity is the public actor to which this ledger is bound.
 func (s *ParityCILedger) CoordinatorIdentity() string { return s.coordinator }
+
+// RetainedWorkflowResult reads the exact signed bytes persisted by terminal
+// publication, not an event supplied by the restart request's relay.
+func (s *ParityCILedger) RetainedWorkflowResult(ctx context.Context, id string) ([]byte, error) {
+	var raw []byte
+	err := s.claims.db.QueryRowContext(ctx, s.claims.query(`SELECT payload FROM ci_outbox WHERE event_id=$1 ORDER BY destination LIMIT 1`), id).Scan(&raw)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	return raw, err
+}

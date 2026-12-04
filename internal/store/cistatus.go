@@ -3,7 +3,9 @@ package store
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
+	"strings"
 	"sync"
 	"time"
 )
@@ -83,10 +85,10 @@ type ciStatusSQL interface {
 func (s *ParityCILedger) deliverCIStatus(ctx context.Context, db ciStatusSQL, d CIStatusDelivery, retry time.Duration, send func(context.Context) error) error {
 	c := s.claims
 	var latest bool
-	err := db.QueryRowContext(ctx, c.query(`SELECT r.revision=o.transition_revision AND NOT EXISTS (
+	err := db.QueryRowContext(ctx, s.statusGenerationQuery(`SELECT r.revision=o.transition_revision AND NOT EXISTS (
  SELECT 1 FROM ci_outbox newer JOIN ci_runs n ON n.run_id=newer.run_id
  WHERE newer.destination=o.destination AND n.coordinator_pubkey=r.coordinator_pubkey
- AND (n.queued_at>r.queued_at OR (n.queued_at=r.queued_at AND n.run_id>r.run_id)))
+ AND (STATUS_GENERATION_N>STATUS_GENERATION_R OR (STATUS_GENERATION_N=STATUS_GENERATION_R AND n.run_id>r.run_id)))
  FROM ci_outbox o JOIN ci_runs r ON r.run_id=o.run_id
  WHERE o.run_id=$1 AND o.transition_revision=$2 AND o.destination=$3 AND o.acknowledged_at IS NULL AND r.coordinator_pubkey=$4`),
 		d.RunID, d.Revision, d.Destination, s.coordinator).Scan(&latest)
@@ -119,4 +121,43 @@ func (s *ParityCILedger) insertCITransitionStatus(ctx context.Context, tx *sql.T
 	_, err := tx.ExecContext(ctx, s.claims.query(`INSERT INTO ci_outbox(run_id,transition_revision,destination,payload,next_attempt_at)VALUES($1,$2,$3,$4,DB_NOW)`),
 		run, revision, status.Destination, status.Payload)
 	return err
+}
+
+func (s *ParityCILedger) statusGenerationQuery(q string) string {
+	expr := func(alias string) string {
+		if s.claims.sqlite {
+			return "COALESCE(CASE WHEN json_valid(" + alias + ".binding_doc) THEN CAST(json_extract(" + alias + ".binding_doc,char(36)||'.status_generation') AS INTEGER) END," + alias + ".queued_at)"
+		}
+		return "COALESCE(CAST(NULLIF(" + alias + ".binding_doc,'')::jsonb->>'status_generation' AS BIGINT)," + alias + ".queued_at)"
+	}
+	return s.claims.query(strings.NewReplacer("STATUS_GENERATION_N", expr("n"), "STATUS_GENERATION_R", expr("r")).Replace(q))
+}
+
+// A per-coordinate/commit counter is shared by all status contexts at that
+// target. State revisions order one attempt; this orders different attempts.
+func (s *ParityCILedger) bindStatusGeneration(ctx context.Context, tx *sql.Tx, run ParityCIRun) (string, error) {
+	if s.claims.sqlite {
+		if _, err := tx.ExecContext(ctx, `UPDATE ci_runs SET revision=revision WHERE 1=0`); err != nil {
+			return "", err
+		}
+	} else {
+		key, _ := json.Marshal([]string{s.coordinator, run.Coordinate, run.Commit})
+		if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock(hashtextextended($1,0))`, "ci-status-generation:"+string(key)); err != nil {
+			return "", err
+		}
+	}
+	var generation int64
+	if err := tx.QueryRowContext(ctx, s.statusGenerationQuery(`SELECT COALESCE(MAX(STATUS_GENERATION_R),0)+1
+ FROM ci_runs r WHERE coordinator_pubkey=$1 AND coordinate=$2 AND "commit"=$3`), s.coordinator, run.Coordinate, run.Commit).Scan(&generation); err != nil {
+		return "", err
+	}
+	doc := map[string]json.RawMessage{"schema_version": json.RawMessage("1")}
+	if run.Binding != "" {
+		if err := json.Unmarshal([]byte(run.Binding), &doc); err != nil || doc == nil {
+			return "", errors.New("invalid CI binding document")
+		}
+	}
+	doc["status_generation"], _ = json.Marshal(generation)
+	raw, err := json.Marshal(doc)
+	return string(raw), err
 }

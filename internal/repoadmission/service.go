@@ -240,7 +240,10 @@ func (s *Service) RouteLiveSecret(ctx context.Context, in Input) error {
 	if !visible {
 		return rejected("blocked: repository is not visible")
 	}
-	return handle(ctx, in.Event, in.SourceRelay)
+	// Relay policy and coordinator application are separate. A refusal
+	// by this coordinator must not prevent other authorized live recipients.
+	_ = handle(ctx, in.Event, in.SourceRelay)
+	return nil
 }
 
 func (s *Service) checkGit(ctx context.Context, d Decision) (Decision, error) {
@@ -668,4 +671,34 @@ func (s *Service) Promote(ctx context.Context, broadcast func(nostr.Event)) erro
 		}
 	}
 	return failures
+}
+
+// ApplyCIStatusWithdrawal is the narrow lifecycle integration seam for an
+// existing status. It is not wired by default; W8 owns general deletion,
+// preemptive tombstones, history, and wire admission of kind 5.
+func (s *Service) ApplyCIStatusWithdrawal(ctx context.Context, deletion nostr.Event) error {
+	if deletion.Kind != 5 || nostrverify.ValidateEventIDAndSignature(&deletion) != nil {
+		return rejected("invalid: CI status withdrawal")
+	}
+	idTag, coordTag := deletion.Tags.Find("e"), deletion.Tags.Find("a")
+	if len(idTag) < 2 || len(coordTag) < 2 {
+		return rejected("invalid: CI status withdrawal target")
+	}
+	id, err := nostr.IDFromHex(idTag[1])
+	if err != nil {
+		return rejected("invalid: CI status withdrawal id")
+	}
+	s.writer.Lock()
+	defer s.writer.Unlock()
+	for status := range s.backend.QueryEvents(nostr.Filter{Kinds: []nostr.Kind{39844}, IDs: []nostr.ID{id}}, 1) {
+		address := "39844:" + status.PubKey.Hex() + ":" + status.Tags.GetD()
+		if status.ID == id && status.PubKey == deletion.PubKey && address == coordTag[1] && status.CreatedAt <= deletion.CreatedAt {
+			err := s.ledger.SuppressCIRepositoryStatus(ctx, id.Hex())
+			if err == nil {
+				s.signalFeed()
+			}
+			return err
+		}
+	}
+	return rejected("blocked: CI status withdrawal author or target mismatch")
 }

@@ -202,45 +202,73 @@ func (s *SecretInbox) listen(ctx context.Context, client *relay.Client, endpoint
 	}
 	defer sub.Close()
 	defer s.setReady(endpoint, false)
-	ready := false
-	handshake, done := context.WithTimeout(ctx, 10*time.Second)
-	defer func() { done() }()
-	for {
-		nextCtx := ctx
-		if !ready {
-			nextCtx = handshake
+	awaitEOSE := func(reason *string) error {
+		handshake, cancel := context.WithTimeout(ctx, 10*time.Second)
+		defer cancel()
+		if reason != nil {
+			if err := sub.RetryAuth(handshake, *reason); err != nil {
+				return err
+			}
 		}
-		frame, err := sub.Next(nextCtx)
+		for {
+			frame, err := sub.Next(handshake)
+			if err != nil {
+				return err
+			}
+			switch frame.Type {
+			case "EOSE":
+				return nil
+			case "CLOSED":
+				if err := sub.RetryAuth(handshake, frame.Reason); err != nil {
+					return err
+				}
+			case "EVENT":
+				if err := s.receiveWithRetry(handshake, frame.Event, endpoint); err != nil {
+					return err
+				}
+			}
+		}
+	}
+	if err := awaitEOSE(nil); err != nil {
+		return err
+	}
+	s.setReady(endpoint, true)
+	for {
+		frame, err := sub.Next(ctx)
 		if err != nil {
 			return err
 		}
 		switch frame.Type {
-		case "EOSE":
-			ready = true
-			done()
-			s.setReady(endpoint, true)
 		case "EVENT":
-			if err := s.Receive(ctx, frame.Event, endpoint); err != nil && !errors.Is(err, ErrInvalidSecretUpdate) && !errors.Is(err, ErrSecretStartupFailure) {
-				// The frame is ephemeral. Keep one bounded retry while its
-				// exact advertisement and recipient still exist.
-				t := time.NewTimer(250 * time.Millisecond)
-				select {
-				case <-ctx.Done():
-				case <-t.C:
-				}
-				t.Stop()
-				if err := s.Receive(ctx, frame.Event, endpoint); err != nil && !errors.Is(err, ErrInvalidSecretUpdate) && !errors.Is(err, ErrSecretStartupFailure) {
-					return errors.New("CI secret frontier write unavailable")
-				}
-			}
-		case "CLOSED":
-			ready = false
-			s.setReady(endpoint, false)
-			done()
-			handshake, done = context.WithTimeout(ctx, 10*time.Second)
-			if err := sub.RetryAuth(handshake, frame.Reason); err != nil {
+			if err := s.receiveWithRetry(ctx, frame.Event, endpoint); err != nil {
 				return err
 			}
+		case "CLOSED":
+			s.setReady(endpoint, false)
+			if err := awaitEOSE(&frame.Reason); err != nil {
+				return err
+			}
+			s.setReady(endpoint, true)
 		}
 	}
+}
+
+func (s *SecretInbox) receiveWithRetry(ctx context.Context, ev nostr.Event, endpoint string) error {
+	transient := func(err error) bool {
+		return err != nil && !errors.Is(err, ErrInvalidSecretUpdate) && !errors.Is(err, ErrSecretStartupFailure)
+	}
+	if !transient(s.Receive(ctx, ev, endpoint)) {
+		return nil
+	}
+	timer := time.NewTimer(250 * time.Millisecond)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+	}
+	if transient(s.Receive(ctx, ev, endpoint)) {
+		return errors.New("CI secret frontier write unavailable")
+	}
+	return nil
 }

@@ -320,3 +320,9 @@ func (s *SQLiteStore) AckAdmissionFeed(ctx context.Context, consumer string, seq
 	_, err := s.db.ExecContext(ctx, `INSERT INTO repo_feed_offsets (consumer,accepted_seq) VALUES (?,?) ON CONFLICT(consumer) DO UPDATE SET accepted_seq=MAX(accepted_seq,excluded.accepted_seq)`, consumer, seq)
 	return err
 }
+
+// SuppressCIRepositoryStatus hides an already matched 39844 record.
+func (s *SQLiteStore) SuppressCIRepositoryStatus(ctx context.Context, id string) error {
+	_, err := s.db.ExecContext(ctx, `UPDATE repo_admission SET phase='suppressed' WHERE event_id=? AND kind=39844 AND phase='active'`, id)
+	return err
+}

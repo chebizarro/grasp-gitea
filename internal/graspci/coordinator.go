@@ -10,6 +10,8 @@ import (
 	"encoding/json"
 	"errors"
 	"slices"
+	"strings"
+	"sync"
 	"time"
 
 	"fiatjaf.com/nostr"
@@ -46,10 +48,13 @@ type PlanIntent func(context.Context, Trigger) ([]WorkflowIntent, error)
 type WorkflowIntent struct {
 	Commit, Path, SHA256, Family, Backend string
 	Binding, Plan                         json.RawMessage
+	RestartSource                         string
+	Jobs                                  []string
 }
 
 type IntakeLedger interface {
-	QueueWithStatus(context.Context, store.ParityCIRun, []store.ParityCIPublish, *store.CIStatusIntent) (bool, error)
+	RetainedWorkflowResult(context.Context, string) ([]byte, error)
+	QueueWithStatus(context.Context, store.ParityCIRun, []store.ParityCIPublish, *store.CIStatusIntent, ...string) (bool, error)
 	AppendStandingControl(context.Context, store.ParityCIControl) (bool, error)
 	AppendManualControl(context.Context, store.ParityCIControl) (bool, error)
 	Run(context.Context, string) (store.ParityCIRunSnapshot, bool, error)
@@ -60,10 +65,18 @@ type IntakeLedger interface {
 // Optional planner and observation callbacks are installed only for supported
 // backend capabilities, not merely because a selector is configured.
 type Coordinator struct {
+	RepositoryStatus      *RepositoryStatusController
+	readyMu               sync.Mutex
+	readyRepositoryRelays map[string]map[string]bool
+	// ReadinessChanged is the backend-facing acting/withdrawal boundary.
+	// It is unset when no production execution backend is installed.
+	ReadinessChanged func(coordinate string, ready bool)
+
 	PublicKey      nostr.PubKey
 	Ledger         IntakeLedger
 	ResolveScope   func(context.Context, nostrauthz.RepositoryCoordinate) (Scope, error)
 	Plan           PlanIntent
+	PlanRestart    func(context.Context, Trigger, nostr.Event) ([]WorkflowIntent, error)
 	Observe        func(context.Context, nostr.Event, nostrauthz.RepositoryCoordinate, Provenance) error
 	OwnsAllocation func(context.Context, nostr.ID) (bool, error)
 	ReceiveSecret  func(context.Context, nostr.Event, string) error
@@ -222,23 +235,95 @@ func (c *Coordinator) handleControl(ctx context.Context, ev nostr.Event, provena
 }
 
 func (c *Coordinator) queue(ctx context.Context, trigger Trigger) error {
-	if c.Plan == nil {
-		return nil
+	var plans []WorkflowIntent
+	var err error
+	var restart string
+	if trigger.Manual != nil {
+		restart = trigger.Manual.RestartResult
 	}
-	plans, err := c.Plan(ctx, trigger)
+	if restart != "" {
+		if c.PlanRestart == nil {
+			return nil
+		}
+		raw, err := c.Ledger.RetainedWorkflowResult(ctx, restart)
+		if err != nil {
+			return err
+		}
+		var source nostr.Event
+		if len(raw) == 0 || json.Unmarshal(raw, &source) != nil || source.ID.Hex() != restart || source.PubKey != c.PublicKey || source.Kind != wire.WorkflowResult {
+			return nil
+		}
+		workflow, err := wire.ParseWorkflow(&source, nostr.Timestamp(c.now().Unix()))
+		if err != nil || len(workflow.Repositories) == 0 || workflow.Repositories[0] != trigger.Coordinate.String() ||
+			workflow.Path != trigger.Manual.Workflow || workflow.SHA256 != trigger.Manual.WorkflowSHA256 ||
+			!slices.Equal(workflow.Commits, trigger.Manual.Commits) {
+			return nil
+		}
+		run, ok, err := c.Ledger.Run(ctx, workflow.RunID)
+		if err != nil {
+			return err
+		}
+		if !ok || run.State != "concluded" || run.Coordinate != trigger.Coordinate.String() ||
+			run.Commit != workflow.Commits[0] || run.WorkflowPath != workflow.Path || run.WorkflowSHA256 != workflow.SHA256 {
+			return nil
+		}
+		tagValue := func(name string) string {
+			for _, tag := range source.Tags {
+				if len(tag) > 1 && tag[0] == name && (name != "r" || strings.HasPrefix(tag[1], "refs/")) {
+					return tag[1]
+				}
+			}
+			return ""
+		}
+		if tagValue("r") != trigger.Manual.Ref || tagValue("E") != trigger.Manual.PRRoot || tagValue("e") != trigger.Manual.PRParent {
+			return nil
+		}
+		plans, err = c.PlanRestart(ctx, trigger, source)
+		if err == nil && !slices.ContainsFunc(plans, func(p WorkflowIntent) bool {
+			return p.RestartSource == restart && p.Commit == run.Commit && p.Path == run.WorkflowPath && p.SHA256 == run.WorkflowSHA256 && p.Family == run.Family
+		}) {
+			return nil
+		}
+	} else {
+		if c.Plan == nil {
+			return nil
+		}
+		plans, err = c.Plan(ctx, trigger)
+	}
 	if err != nil {
 		return err
 	}
+	if trigger.Manual != nil && len(trigger.Manual.OverrideJobs) > 0 {
+		candidateFound := false
+		for _, p := range plans {
+			if p.Path != trigger.Manual.Workflow || p.SHA256 != trigger.Manual.WorkflowSHA256 {
+				continue
+			}
+			if p.Family != "nix" {
+				return nil
+			}
+			for _, job := range trigger.Manual.OverrideJobs {
+				if !slices.Contains(p.Jobs, job) {
+					return nil
+				}
+			}
+			candidateFound = true
+		}
+		if !candidateFound {
+			return nil
+		}
+	}
 	for _, p := range plans {
+		if restart != "" && p.RestartSource != restart {
+			return nil
+		}
 		if p.Commit == "" || p.Path == "" || p.SHA256 == "" || p.Family == "" || p.Backend == "" || !versionedDocument(p.Binding) || !versionedDocument(p.Plan) {
 			return errors.New("invalid workflow intent")
 		}
 	}
 	for _, p := range plans {
 		coordinate, eventID := trigger.Coordinate.String(), trigger.Event.ID.Hex()
-		domain, _ := json.Marshal([]string{c.PublicKey.Hex(), coordinate, eventID, p.Commit, p.Path, p.SHA256, p.Family})
-		digest := sha256.Sum256(domain)
-		id := hex.EncodeToString(digest[:])
+		id := WorkflowRunID(c.PublicKey, trigger, p)
 		run := store.ParityCIRun{RunID: id, ClaimKey: "nip-c1:" + id, Coordinate: coordinate, TriggerID: eventID, Commit: p.Commit, WorkflowPath: p.Path, WorkflowSHA256: p.SHA256, Family: p.Family, Backend: p.Backend, Binding: string(p.Binding), Plan: string(p.Plan)}
 		status, err := statusIntent(store.ParityCIRunSnapshot{ParityCIRun: run, State: "queued"}, c.StatusPrefix, "")
 		if err != nil {
@@ -251,7 +336,7 @@ func (c *Coordinator) queue(ctx context.Context, trigger Trigger) error {
 				return err
 			}
 		}
-		if _, err := c.Ledger.QueueWithStatus(ctx, run, publications, status); err != nil {
+		if _, err := c.Ledger.QueueWithStatus(ctx, run, publications, status, p.Jobs...); err != nil {
 			return err
 		}
 	}
@@ -263,4 +348,55 @@ func versionedDocument(raw []byte) bool {
 		SchemaVersion int `json:"schema_version"`
 	}
 	return json.Unmarshal(raw, &doc) == nil && doc.SchemaVersion == 1
+}
+
+func (c *Coordinator) RepositoryRelayReady(coordinate, endpoint string, ready bool) {
+	c.readyMu.Lock()
+	if c.readyRepositoryRelays == nil {
+		c.readyRepositoryRelays = map[string]map[string]bool{}
+	}
+	peers := c.readyRepositoryRelays[coordinate]
+	before := len(peers) > 0
+	if ready {
+		if peers == nil {
+			peers = map[string]bool{}
+			c.readyRepositoryRelays[coordinate] = peers
+		}
+		peers[endpoint] = true
+	} else {
+		delete(peers, endpoint)
+		if len(peers) == 0 {
+			delete(c.readyRepositoryRelays, coordinate)
+		}
+	}
+	after := len(peers) > 0
+	c.readyMu.Unlock()
+	if before != after && c.ReadinessChanged != nil {
+		c.ReadinessChanged(coordinate, after)
+	}
+}
+
+func (c *Coordinator) RepositoryReady(coordinate string) bool {
+	c.readyMu.Lock()
+	defer c.readyMu.Unlock()
+	return len(c.readyRepositoryRelays[coordinate]) > 0
+}
+
+// WorkflowRunID is the stable identity for one exact trigger and workflow binding.
+func WorkflowRunID(key nostr.PubKey, trigger Trigger, p WorkflowIntent) string {
+	domain, _ := json.Marshal([]string{key.Hex(), trigger.Coordinate.String(), trigger.Event.ID.Hex(), p.Commit, p.Path, p.SHA256, p.Family})
+	digest := sha256.Sum256(domain)
+	return hex.EncodeToString(digest[:])
+}
+
+func (c *Coordinator) readyRelay(coordinate string) string {
+	c.readyMu.Lock()
+	defer c.readyMu.Unlock()
+	endpoint := ""
+	for candidate := range c.readyRepositoryRelays[coordinate] {
+		if endpoint == "" || candidate < endpoint {
+			endpoint = candidate
+		}
+	}
+	return endpoint
 }

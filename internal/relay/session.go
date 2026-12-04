@@ -644,3 +644,13 @@ func (s *Session) publish(ctx context.Context, id nostr.ID, send func(context.Co
 	}
 	panic("unreachable publish attempt")
 }
+
+// NextAvailable drains a frame already queued at a handoff boundary without
+// waiting for another relay message. Like Next, it requires a sole reader.
+func (r *Subscription) NextAvailable(ctx context.Context) (Frame, bool, error) {
+	if len(r.frames) == 0 {
+		return Frame{}, false, nil
+	}
+	frame, err := r.Next(ctx)
+	return frame, err == nil, err
+}

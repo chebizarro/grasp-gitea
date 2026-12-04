@@ -815,7 +815,11 @@ func main() {
 			if source == embeddedRelayURL && cfg.GraspRelayURL != "" {
 				source = cfg.GraspRelayURL
 			}
-			return ciIntake.HandleControl(ctx, ev, source)
+			err := ciIntake.HandleControl(ctx, ev, source)
+			if err != nil && !errors.Is(err, graspci.ErrInvalidSecretUpdate) && !errors.Is(err, graspci.ErrSecretStartupFailure) && ctx.Err() == nil {
+				logger.Warn("CI live secret application unavailable")
+			}
+			return err
 		})
 	}
 	var admissionDone sync.WaitGroup
@@ -843,6 +847,14 @@ func main() {
 				adRelays = append(adRelays, embeddedRelayURL)
 			}
 			publisher := graspci.Publisher{PublicKey: ciIntake.PublicKey, Sign: func(ev *nostr.Event) error { return ev.Sign(key) }, Queue: ciLedger}
+			ciIntake.RepositoryStatus = &graspci.RepositoryStatusController{Publisher: publisher, Coordinator: ciIntake, LocalRelay: embeddedRelayURL, LifecycleEnabled: cfg.GRASPLifecycleEnabled}
+			ciIntake.ReadinessChanged = func(coordinate string, ready bool) {
+				if !ready {
+					if err := ciIntake.RepositoryStatus.StopActingIfUnready(ctx, time.Now(), coordinate); err != nil && ctx.Err() == nil {
+						logger.Warn("CI repository withdrawal not persisted", "error", err)
+					}
+				}
+			}
 			admissionDone.Go(func() {
 				if err := publisher.RunCoordinatorAdvertisement(ctx, cfg.GRASPCIExecutionPolicy, adRelays, inbox); err != nil && ctx.Err() == nil {
 					logger.Error("CI coordinator advertisement failed", "error", err)
@@ -864,6 +876,9 @@ func main() {
 				logger.Error("failed to initialize CI relay transport", "error", err)
 				os.Exit(1)
 			}
+			admissionDone.Go(func() {
+				runCIControlSubscriptions(ctx, logger, admission, dialer, ciIntake, policies, embeddedRelayURL)
+			})
 			if inbox != nil {
 				for _, endpoint := range inbox.Relays {
 					admissionDone.Go(func() {

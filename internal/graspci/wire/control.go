@@ -7,6 +7,7 @@ package wire
 
 import (
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"net/url"
 	"path"
@@ -134,6 +135,7 @@ type Control struct {
 	RestartResult, RestartJob string
 	Ref                       string
 	PRRoot, PRParent          string
+	OverrideJobs              []string
 }
 
 func ParseControl(ev *nostr.Event) (Control, error) {
@@ -213,6 +215,15 @@ func ParseControl(ev *nostr.Event) (Control, error) {
 			}
 			c.Ref = r[1]
 		}
+		if err := validateManualOverrides(f); err != nil {
+			return Control{}, err
+		}
+		for _, tag := range f["x"] {
+			c.OverrideJobs = append(c.OverrideJobs, tag[3])
+		}
+		for _, tag := range f["f"] {
+			c.OverrideJobs = append(c.OverrideJobs, tag[2])
+		}
 		if len(f["U"]) != 0 {
 			u, err := f.one("U", 2)
 			if err != nil || !lowerHex(field(u, 1), 32) || (len(u) > 2 && u[2] == "") {
@@ -239,4 +250,64 @@ func gitRef(v string) bool {
 		}
 	}
 	return true
+}
+
+func validateManualOverrides(f fields) error {
+	pins := map[string]bool{}
+	for _, tag := range f["x"] {
+		digest, url, job := field(tag, 1), field(tag, 2), field(tag, 3)
+		if !lowerHex(digest, 32) || job == "" || pins[job] {
+			return fmt.Errorf("invalid or duplicate manual environment override")
+		}
+		if url != "" {
+			if _, _, err := environment(fields{"x": {tag}}); err != nil {
+				return err
+			}
+		}
+		pins[job] = true
+	}
+	predicates := map[[3]string]bool{}
+	for _, tag := range f["f"] {
+		path, rest, ok := strings.Cut(field(tag, 1), ":")
+		operator, operand, ok2 := strings.Cut(rest, ":")
+		job := field(tag, 2)
+		if !ok || !ok2 || path == "" || job == "" || !enum(operator, "eq", "gte", "lte", "contains") {
+			return fmt.Errorf("invalid manual requirement override")
+		}
+		for i := 0; i < len(path); i++ {
+			if path[i] == '%' {
+				if i+2 >= len(path) || !enum(path[i+1:i+3], "25", "3A") {
+					return fmt.Errorf("invalid manual requirement path escape")
+				}
+				i += 2
+			}
+		}
+		path = strings.NewReplacer("%25", "%", "%3A", ":").Replace(path)
+		if strings.HasPrefix(path, "env/") {
+			if len(path) <= 4 {
+				return fmt.Errorf("invalid manual environment pointer")
+			}
+			for i := 4; i < len(path); i++ {
+				if path[i] == '~' {
+					if i+1 >= len(path) || !enum(path[i+1:i+2], "0", "1") {
+						return fmt.Errorf("invalid manual environment pointer")
+					}
+					i++
+				}
+			}
+		}
+		var str string
+		scalar := len(operand) > 0 && operand[0] == '"' && json.Unmarshal([]byte(operand), &str) == nil || enum(operand, "true", "false")
+		n, err := strconv.ParseInt(operand, 10, 64)
+		integer := err == nil && strconv.FormatInt(n, 10) == operand && n >= -9007199254740991 && n <= 9007199254740991
+		if (!integer && !scalar) || (!integer && enum(operator, "gte", "lte")) {
+			return fmt.Errorf("invalid manual requirement operand")
+		}
+		key := [3]string{job, path, operator}
+		if predicates[key] {
+			return fmt.Errorf("duplicate manual requirement")
+		}
+		predicates[key] = true
+	}
+	return nil
 }

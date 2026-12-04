@@ -3,13 +3,7 @@ package graspci
 import (
 	"context"
 	"encoding/json"
-	"github.com/coder/websocket"
-	"github.com/sharegap/grasp-gitea/internal/nostrauthz"
-	"github.com/sharegap/grasp-gitea/internal/relay"
-	"net/http"
-	"net/http/httptest"
 	"path/filepath"
-	"strings"
 	"testing"
 	"time"
 
@@ -65,106 +59,57 @@ func TestCIWithdrawalDestinationPolicy(t *testing.T) {
 	}
 }
 
-func TestCIRepositoryStatusWaitsForEOSE(t *testing.T) {
-	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
-	defer cancel()
+func TestCIActingStatusRequiresReadinessAndWithdraws(t *testing.T) {
+	ctx := t.Context()
 	db, err := store.Open(filepath.Join(t.TempDir(), "ci.db"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer db.Close()
-	key, owner := nostr.Generate(), nostr.Generate()
+	key := nostr.Generate()
 	ledger, err := db.ParityCILedger(key.Public().Hex())
 	if err != nil {
 		t.Fatal(err)
 	}
-	coord := nostrauthz.RepositoryCoordinate{OwnerPubkey: owner.Public().Hex(), RepoID: "repo"}.String()
-	ctrl := nostr.Event{Kind: 9843, CreatedAt: nostr.Now(), Tags: nostr.Tags{{"a", coord}, {"p", key.Public().Hex()}}}
-	if err := ctrl.Sign(owner); err != nil {
+	c := &Coordinator{PublicKey: key.Public()}
+	acting := &RepositoryStatusController{Publisher: Publisher{PublicKey: key.Public(), Queue: ledger, Sign: func(ev *nostr.Event) error { return ev.Sign(key) }}, Coordinator: c}
+	coord := "30617:" + key.Public().Hex() + ":repo"
+	endpoint := "wss://repo.example/"
+	start := func() error { return acting.StartActing(ctx, time.Now(), coord, nil, nil, []string{endpoint}) }
+	if err := start(); err == nil {
+		t.Fatal("acting status published before control EOSE")
+	}
+	var lost error
+	c.ReadinessChanged = func(coordinate string, ready bool) {
+		if !ready {
+			lost = acting.StopActing(ctx, time.Now(), coordinate)
+		}
+	}
+	c.RepositoryRelayReady(coord, endpoint, true)
+	if err := start(); err != nil {
 		t.Fatal(err)
 	}
-	req := make(chan struct{}, 1)
-	eose := make(chan struct{})
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		conn, err := websocket.Accept(w, r, nil)
-		if err != nil {
-			return
-		}
-		defer conn.CloseNow()
-		_, raw, err := conn.Read(r.Context())
-		if err != nil {
-			return
-		}
-		var f []json.RawMessage
-		if json.Unmarshal(raw, &f) != nil || len(f) != 3 || string(f[0]) != `"REQ"` {
-			t.Error("missing scoped REQ")
-			return
-		}
-		var sub string
-		if json.Unmarshal(f[1], &sub) != nil {
-			return
-		}
-		send := func(elements ...any) error {
-			raw, err := json.Marshal(elements)
-			if err != nil {
-				return err
-			}
-			return conn.Write(r.Context(), websocket.MessageText, raw)
-		}
-		if err := send("EVENT", sub, ctrl); err != nil {
-			t.Error(err)
-			return
-		}
-		req <- struct{}{}
-		select {
-		case <-eose:
-		case <-ctx.Done():
-			return
-		}
-		if err := send("EOSE", sub); err != nil {
-			t.Error(err)
-			return
-		}
-		if _, _, err := conn.Read(r.Context()); err != nil {
-			return
-		}
-	}))
-	defer server.Close()
-	endpoint := "ws" + strings.TrimPrefix(server.URL, "http")
-	client, err := relay.NewClientForEndpoint(endpoint, http.DefaultTransport, nil)
-	if err != nil {
-		t.Fatal(err)
+	c.RepositoryRelayReady(coord, endpoint, false)
+	if lost != nil {
+		t.Fatal(lost)
 	}
-	session, err := client.Connect(ctx, endpoint)
-	if err != nil {
-		t.Fatal(err)
+	due, err := ledger.DueRelayDeliveries(ctx, 8)
+	if err != nil || len(due) != 2 {
+		t.Fatalf("acting and withdrawal delivery count: %d %v", len(due), err)
 	}
-	defer session.Close()
-	c := &Coordinator{PublicKey: key.Public(), Ledger: ledger, ResolveScope: func(context.Context, nostrauthz.RepositoryCoordinate) (Scope, error) {
-		return Scope{Eligible: true}, nil
-	}}
-	p := Publisher{PublicKey: key.Public(), Queue: ledger, Sign: func(ev *nostr.Event) error { return ev.Sign(key) }}
-	result := make(chan error, 1)
-	go func() {
-		_, err := p.AdvertiseRepository(ctx, c, session, time.Now(), coord, endpoint, nil, nil, []string{endpoint})
-		result <- err
-	}()
-	select {
-	case <-req:
-	case <-ctx.Done():
-		t.Fatal(ctx.Err())
+	var deletion, status nostr.Event
+	for _, d := range due {
+		var ev nostr.Event
+		if err := json.Unmarshal(d.Payload, &ev); err != nil {
+			t.Fatal(err)
+		}
+		if ev.Kind == 5 {
+			deletion = ev
+		} else {
+			status = ev
+		}
 	}
-	if due, err := ledger.DueRelayDeliveries(ctx, 8); err != nil || len(due) != 0 {
-		t.Fatalf("status queued before EOSE: %d %v", len(due), err)
-	}
-	close(eose)
-	if err := <-result; err != nil {
-		t.Fatal(err)
-	}
-	if due, err := ledger.DueRelayDeliveries(ctx, 8); err != nil || len(due) != 1 {
-		t.Fatalf("status missing after EOSE: %d %v", len(due), err)
-	}
-	if got, ok, err := StandingRequest(ctx, ledger, coord, map[string]bool{owner.Public().Hex(): true}, nil); err != nil || !ok || got.EventID != ctrl.ID.Hex() {
-		t.Fatalf("retained control missing: %t %v", ok, err)
+	if deletion.Kind != 5 || status.Kind != 39844 || deletion.Tags.Find("e")[1] != status.ID.Hex() {
+		t.Fatal("readiness loss did not withdraw last status")
 	}
 }

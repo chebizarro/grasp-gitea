@@ -5,7 +5,6 @@ package main
 import (
 	"context"
 	"database/sql"
-	"encoding/json"
 	"errors"
 	"iter"
 	"log/slog"
@@ -72,6 +71,7 @@ func TestCILiveOnlyAndEarlyJobAttribution(t *testing.T) {
 	admission.SetLiveSecretHandler(func(_ context.Context, ev nostr.Event, _ string) error {
 		if ev.Kind == wire.SecretUpdate {
 			live++
+			return graspci.ErrInvalidSecretUpdate // this coordinator is not an advertised inbox
 		}
 		return nil
 	})
@@ -99,23 +99,23 @@ func TestCILiveOnlyAndEarlyJobAttribution(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	runID := strings.Repeat("1", 64)
-	common := nostr.Tags{{"a", coord.String()}, {"c", strings.Repeat("a", 40)}, {"w", "workflows/ci.yml", strings.Repeat("b", 64)}, {"o", "push"}, {"r", "refs/heads/main"}}
+	workflow := graspci.WorkflowIntent{Commit: strings.Repeat("a", 40), Path: "workflows/ci.yml", SHA256: strings.Repeat("b", 64), Family: "act", Backend: "test", Jobs: []string{"build"}, Binding: []byte(`{"schema_version":1}`), Plan: []byte(`{"schema_version":1}`)}
+	trigger := nostr.Event{Kind: 30618, CreatedAt: nostr.Timestamp(now.Unix()), Tags: nostr.Tags{{"d", coord.RepoID}}}
+	if err := trigger.Sign(owner); err != nil {
+		t.Fatal(err)
+	}
+	runID := graspci.WorkflowRunID(coordinator.Public(), graspci.Trigger{Event: trigger, Coordinate: coord}, workflow)
+	common := nostr.Tags{{"a", coord.String()}, {"c", workflow.Commit}, {"w", workflow.Path, workflow.SHA256}, {"o", "push"}, {"r", "refs/heads/main"}}
 	job := add(actor, wire.JobResult, append(append(nostr.Tags(nil), common...), nostr.Tag{"q", "39842:" + coordinator.Public().Hex() + ":" + runID, "wss://repo.example/"}, nostr.Tag{"job", "build"}, nostr.Tag{"conclusion", "success"}))
 	if _, visible, err := admission.Visible(ctx, job); err != nil || !visible {
 		t.Fatalf("early job not admitted: %t %v", visible, err)
 	}
-	intake := graspci.Coordinator{PublicKey: coordinator.Public(), Observe: func(ctx context.Context, ev nostr.Event, _ nostrauthz.RepositoryCoordinate, p graspci.Provenance) error {
-		binding, err := wire.ParseJobBinding(&ev, nil, nostr.Now())
-		if err != nil {
-			return err
-		}
-		raw, err := json.Marshal(ev)
-		if err != nil {
-			return err
-		}
-		return ledger.RecordObservedJob(ctx, ev.ID.Hex(), binding.RunID, binding.Job, ev.PubKey.Hex(), p.Relay, raw)
-	}}
+	intake := graspci.Coordinator{PublicKey: coordinator.Public(), Ledger: ledger, Observe: ciJobObserver(ledger, coordinator.Public(), actor.Public()),
+		ResolveScope: func(context.Context, nostrauthz.RepositoryCoordinate) (graspci.Scope, error) {
+			return graspci.Scope{Eligible: true, Maintainers: map[string]bool{owner.Public().Hex(): true}}, nil
+		}, Plan: func(context.Context, graspci.Trigger) ([]graspci.WorkflowIntent, error) {
+			return []graspci.WorkflowIntent{workflow}, nil
+		}}
 	feedCtx, stop := context.WithCancel(ctx)
 	defer stop()
 	done := make(chan struct{})
@@ -147,11 +147,28 @@ func TestCILiveOnlyAndEarlyJobAttribution(t *testing.T) {
 		t.Fatal("early job attributed before run exists")
 	}
 	add(coordinator, wire.WorkflowProgress, append(append(nostr.Tags(nil), common...), nostr.Tag{"d", runID}, nostr.Tag{"status", "queued"}, nostr.Tag{"expiration", strconv.FormatInt(now.Add(time.Minute).Unix(), 10)}))
-	if ok, err := ledger.Queue(t.Context(), store.ParityCIRun{RunID: runID, ClaimKey: runID, Coordinate: coord.String()}, nil); err != nil || !ok {
-		t.Fatalf("queue target run: %t %v", ok, err)
+	if err := intake.HandleAccepted(t.Context(), trigger, coord, graspci.Provenance{}); err != nil {
+		t.Fatal(err)
 	}
 	if ids, err := ledger.ObservedJobIDs(t.Context(), runID); err != nil || len(ids) != 1 || ids[0] != job.ID.Hex() {
 		t.Fatalf("early attribution: %v %v", ids, err)
+	}
+	// The same trusted act actor cannot bind an allocation-free result to a Nix run.
+	nix := workflow
+	nix.Family = "nix"
+	nixID := graspci.WorkflowRunID(coordinator.Public(), graspci.Trigger{Event: trigger, Coordinate: coord}, nix)
+	nixCandidate := add(actor, wire.JobResult, append(append(nostr.Tags(nil), common...), nostr.Tag{"q", "39842:" + coordinator.Public().Hex() + ":" + nixID, "wss://repo.example/"}, nostr.Tag{"job", "build"}, nostr.Tag{"conclusion", "success"}))
+	if err := intake.HandleAccepted(t.Context(), nixCandidate, coord, graspci.Provenance{}); err != nil {
+		t.Fatal(err)
+	}
+	intake.Plan = func(context.Context, graspci.Trigger) ([]graspci.WorkflowIntent, error) {
+		return []graspci.WorkflowIntent{nix}, nil
+	}
+	if err := intake.HandleAccepted(t.Context(), trigger, coord, graspci.Provenance{}); err != nil {
+		t.Fatal(err)
+	}
+	if ids, err := ledger.ObservedJobIDs(t.Context(), nixID); err != nil || len(ids) > 0 {
+		t.Fatalf("act candidate attributed to Nix: %v %v", ids, err)
 	}
 	status := func() nostr.Event {
 		return add(coordinator, wire.RepositoryStatus, nostr.Tags{{"a", coord.String()}, {"d", coord.String()}, {"s", "acting"}, {"expiration", strconv.FormatInt(now.Add(time.Minute).Unix(), 10)}})
@@ -178,14 +195,7 @@ func TestCILiveOnlyAndEarlyJobAttribution(t *testing.T) {
 		deletion.Tags.Find("e")[1] != current.ID.Hex() || deletion.Tags.Find("a")[1] != "39844:"+current.PubKey.Hex()+":"+coord.String() {
 		t.Fatal("invalid lifecycle deletion intent")
 	}
-	// Simulate W8 at the admission seam: matching author/id/coordinate
-	// tombstone made the current event suppressed, without changing expiry.
-	seam, err := sql.Open("sqlite3", dbPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer seam.Close()
-	if _, err := seam.ExecContext(t.Context(), "UPDATE repo_admission SET phase='suppressed' WHERE event_id=?", current.ID.Hex()); err != nil {
+	if err := admission.ApplyCIStatusWithdrawal(t.Context(), deletion); err != nil {
 		t.Fatal(err)
 	}
 	checkVisible(current, false)

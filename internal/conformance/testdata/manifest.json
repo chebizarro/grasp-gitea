@@ -37,7 +37,7 @@
   "fixtures": {
     "file": "nip-c1.jsonl",
     "format": "one signed NIP-01 event envelope plus expectation and context per JSON line",
-    "count": 46,
+    "count": 50,
     "clock": "each event's created_at unless a case explicitly tests a different binding"
   },
   "compatibility": [

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"slices"
 	"strconv"
+	"sync"
 	"time"
 
 	"fiatjaf.com/nostr"
@@ -68,13 +69,7 @@ func (p Publisher) AdvertiseCoordinator(ctx context.Context, now time.Time, poli
 	return p.advertisement(ctx, wire.CoordinatorAdvertisement, now, append(tags, capabilities...), destinations)
 }
 
-// AdvertiseRepository completes the W2 retained replay before signing a new
-// acting status. The supplied session must be an announced repository relay,
-// and live intake must already be active with overlap.
-func (p Publisher) AdvertiseRepository(ctx context.Context, c *Coordinator, session *relay.Session, now time.Time, repository, relayURL string, closure []string, capabilities nostr.Tags, destinations []string) (nostr.Event, error) {
-	if err := c.ReplayRepositoryControls(ctx, session, repository, relayURL); err != nil {
-		return nostr.Event{}, err
-	}
+func (p Publisher) publishRepositoryStatus(ctx context.Context, now time.Time, repository, relayURL string, closure []string, capabilities nostr.Tags, destinations []string) (nostr.Event, error) {
 	refs := append([]string(nil), closure...)
 	slices.Sort(refs)
 	tags := nostr.Tags{{"d", repository}, {"a", repository, relayURL}, {"s", "acting"}, expires(now, 24*time.Hour)}
@@ -144,4 +139,68 @@ func (p Publisher) RunCoordinatorAdvertisement(ctx context.Context, policy strin
 		case <-changes:
 		}
 	}
+}
+
+// RepositoryStatusController is the acting boundary for a registered backend.
+// A configured selector alone does not start acting. Disconnect or explicit
+// backend stop withdraws the exact last status.
+type RepositoryStatusController struct {
+	Publisher        Publisher
+	Coordinator      *Coordinator
+	LocalRelay       string
+	LifecycleEnabled bool
+	mu               sync.Mutex
+	active           map[string]repositoryStatusReceipt
+}
+type repositoryStatusReceipt struct {
+	event        nostr.Event
+	destinations []string
+}
+
+func (s *RepositoryStatusController) StartActing(ctx context.Context, now time.Time, coordinate string, closure []string, capabilities nostr.Tags, destinations []string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	endpoint := s.Coordinator.readyRelay(coordinate)
+	if endpoint == "" {
+		return errors.New("no repository relay completed control replay")
+	}
+	if s.active == nil {
+		s.active = map[string]repositoryStatusReceipt{}
+	}
+	if prior, ok := s.active[coordinate]; ok && prior.event.CreatedAt >= nostr.Timestamp(now.Unix()) {
+		return errors.New("repository status timestamp has not advanced")
+	}
+	ev, err := s.Publisher.publishRepositoryStatus(ctx, now, coordinate, endpoint, closure, capabilities, destinations)
+	if err != nil {
+		return err
+	}
+	s.active[coordinate] = repositoryStatusReceipt{ev, append([]string(nil), destinations...)}
+	return nil
+}
+func (s *RepositoryStatusController) StopActing(ctx context.Context, now time.Time, coordinate string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.stopActingLocked(ctx, now, coordinate)
+}
+
+// StopActingIfUnready ignores an obsolete loss notification after another
+// relay has already restored readiness.
+func (s *RepositoryStatusController) StopActingIfUnready(ctx context.Context, now time.Time, coordinate string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.Coordinator.RepositoryReady(coordinate) {
+		return nil
+	}
+	return s.stopActingLocked(ctx, now, coordinate)
+}
+func (s *RepositoryStatusController) stopActingLocked(ctx context.Context, now time.Time, coordinate string) error {
+	prior, ok := s.active[coordinate]
+	if !ok {
+		return nil
+	}
+	if _, err := s.Publisher.WithdrawRepository(ctx, now, coordinate, prior.event.ID.Hex(), s.LocalRelay, s.LifecycleEnabled, prior.destinations); err != nil {
+		return err
+	}
+	delete(s.active, coordinate)
+	return nil
 }

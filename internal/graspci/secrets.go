@@ -144,7 +144,7 @@ func (s SecretFrontier) Release(ctx context.Context, trigger Trigger, scopes, na
 			clear(value)
 		}
 	}
-	if authorize == nil || len(scopes) == 0 || trigger.Event.Kind == 1617 || trigger.Event.Kind == 1618 || trigger.Event.Kind == 1619 {
+	if authorize == nil || len(scopes) == 0 || prBound(trigger) {
 		return nil, ErrSecretStartupFailure
 	}
 	for _, scope := range scopes {
@@ -232,6 +232,9 @@ type SecretReleasePolicy struct {
 }
 
 func (p SecretReleasePolicy) Authorize(ctx context.Context, trigger Trigger, scope string) (bool, error) {
+	if prBound(trigger) {
+		return false, nil
+	}
 	if p.Resolve == nil || p.Acting == nil || p.Ready == nil || nostrverify.ValidateEventIDAndSignature(&trigger.Event) != nil {
 		return false, nil
 	}
@@ -268,4 +271,18 @@ func (p SecretReleasePolicy) Authorize(ctx context.Context, trigger Trigger, sco
 		return false, err
 	}
 	return p.Ready(ctx, trigger.Coordinate)
+}
+
+func prBound(trigger Trigger) bool {
+	switch trigger.Event.Kind {
+	case 1617, 1618, 1619:
+		return true
+	case wire.ManualTrigger:
+		if trigger.Manual != nil && trigger.Manual.PRRoot != "" {
+			return true
+		}
+		control, err := wire.ParseControl(&trigger.Event)
+		return err != nil || control.PRRoot != ""
+	}
+	return false
 }

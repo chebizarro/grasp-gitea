@@ -1,7 +1,6 @@
 package main
 
 import (
-	"bytes"
 	"context"
 	"crypto/sha256"
 	"database/sql"
@@ -15,12 +14,9 @@ import (
 	"github.com/sharegap/grasp-gitea/internal/policy"
 	"github.com/sharegap/grasp-gitea/internal/relay"
 	"github.com/sharegap/grasp-gitea/internal/repoadmission"
-	"io"
 	"net/http"
-	"os"
 	"slices"
 	"strings"
-	"syscall"
 	"time"
 
 	"github.com/sharegap/grasp-gitea/internal/config"
@@ -95,27 +91,19 @@ func openCIIntake(cfg config.Config, sqlite *store.SQLiteStore, postgres *store.
 		if err != nil {
 			return graspci.Scope{}, err
 		}
-		authority, err := nostrauthz.NewResolver(announcements).Resolve(coord.String())
-		if errors.Is(err, nostrauthz.ErrAuthorityUnavailable) {
-			return graspci.Scope{}, nil
-		}
-		if err != nil {
-			return graspci.Scope{}, err
-		}
-		scope := graspci.Scope{Eligible: true, Maintainers: make(map[string]bool)}
-		for _, ann := range announcements {
-			key := ann.PubKey.Hex()
-			if authority.IsAuthorized(key) {
-				scope.Maintainers[key] = true
-			}
-		}
-		return scope, nil
+		members := graspci.ConfirmedMaintainers(coord, announcements)
+		return graspci.Scope{Eligible: len(members) > 0, Maintainers: members}, nil
 	}}
 	intake.OwnsAllocation = func(ctx context.Context, id nostr.ID) (bool, error) {
 		raw, err := ledger.AllocationEvidence(ctx, id.Hex())
 		return len(raw) > 0, err
 	}
-	intake.Observe = func(ctx context.Context, ev nostr.Event, coord nostrauthz.RepositoryCoordinate, prov graspci.Provenance) error {
+	intake.Observe = ciJobObserver(ledger, coordinator, act)
+	return intake, ledger, nil
+}
+
+func ciJobObserver(ledger *store.ParityCILedger, coordinator, act nostr.PubKey) func(context.Context, nostr.Event, nostrauthz.RepositoryCoordinate, graspci.Provenance) error {
+	return func(ctx context.Context, ev nostr.Event, coord nostrauthz.RepositoryCoordinate, prov graspci.Provenance) error {
 		_, ids := wire.JobRoutes(ev)
 		var allocation *nostr.Event
 		for _, id := range ids {
@@ -155,7 +143,6 @@ func openCIIntake(cfg config.Config, sqlite *store.SQLiteStore, postgres *store.
 		}
 		return ledger.RecordObservedJob(ctx, ev.ID.Hex(), binding.RunID, binding.Job, ev.PubKey.Hex(), prov.Relay, raw)
 	}
-	return intake, ledger, nil
 }
 
 func ciStatusPlacement(sqlite *store.SQLiteStore) func(context.Context, string) (string, string, error) {
@@ -173,31 +160,9 @@ func openCISecretInbox(cfg config.Config, intake *graspci.Coordinator, ledger *s
 	if intake == nil || cfg.GRASPCISecretStorageKeyFile == "" {
 		return nil, nil
 	}
-	keyFile, err := os.OpenFile(cfg.GRASPCISecretStorageKeyFile, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	key, err := cfg.OpenCIStorageKey()
 	if err != nil {
-		return nil, errors.New("cannot open CI secret storage key")
-	}
-	defer keyFile.Close()
-	info, err := keyFile.Stat()
-	if err != nil || !info.Mode().IsRegular() || info.Mode().Perm()&0o077 != 0 {
-		return nil, errors.New("CI secret storage key must be owner-only and regular")
-	}
-	raw, err := io.ReadAll(io.LimitReader(keyFile, 128))
-	if err != nil {
-		return nil, errors.New("cannot read CI secret storage key")
-	}
-	defer clear(raw)
-	var key [32]byte
-	if len(raw) == 32 {
-		copy(key[:], raw)
-	} else {
-		input := bytes.TrimSpace(raw)
-		if len(input) != 64 {
-			return nil, errors.New("CI secret storage key must be 32 raw bytes or 64 hex digits")
-		}
-		if _, err := hex.Decode(key[:], input); err != nil {
-			return nil, errors.New("invalid CI secret storage key hex")
-		}
+		return nil, err
 	}
 	defer clear(key[:])
 	digest := sha256.Sum256(key[:])
@@ -268,4 +233,15 @@ func openCIOutboxDialer(cfg config.Config, localURL string, remote *relay.Client
 	client, err := relay.NewClientForEndpoint(local, transport, sign)
 	dialer.local, dialer.localEndpoint = client, local
 	return dialer, err
+}
+
+func (d ciRelayDialer) Probe(ctx context.Context, endpoint string) (relay.Capabilities, error) {
+	normalized, err := relay.NormalizeEndpoint(endpoint)
+	if err != nil {
+		return relay.Capabilities{}, err
+	}
+	if d.local != nil && normalized == d.localEndpoint {
+		return d.local.Probe(ctx, normalized)
+	}
+	return d.remote.Probe(ctx, normalized)
 }

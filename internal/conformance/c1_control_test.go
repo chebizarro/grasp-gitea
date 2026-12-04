@@ -120,7 +120,7 @@ func TestNIPC1GoldenEvents(t *testing.T) {
 			}
 		})
 	}
-	if count != 41 {
-		t.Fatalf("ran %d protocol fixture cases, want 41", count)
+	if count != 45 {
+		t.Fatalf("ran %d protocol fixture cases, want 45", count)
 	}
 }

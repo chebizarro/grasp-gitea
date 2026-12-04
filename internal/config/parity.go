@@ -1,6 +1,9 @@
 package config
 
 import (
+	"bytes"
+	"crypto/subtle"
+	"encoding/hex"
 	"fmt"
 	"io"
 	"net"
@@ -455,6 +458,13 @@ func (c *Config) validateParityCredentials() error {
 		}
 		p.admissionOwnerKeys = append(p.admissionOwnerKeys, pub)
 	}
+	if p.GRASPCISecretStorageKeyFile != "" {
+		key, err := c.OpenCIStorageKey()
+		clear(key[:])
+		if err != nil {
+			return err
+		}
+	}
 	return nil
 }
 
@@ -582,4 +592,72 @@ func (p ParityConfig) OpenCICoordinatorSigner() (nostr.SecretKey, error) {
 		return nostr.SecretKey{}, fmt.Errorf("%s changed after boot validation", role)
 	}
 	return signer, nil
+}
+
+// OpenCIStorageKey rechecks decoded key separation using the actual bytes
+// read at worker startup, not file identity or filename alone.
+func (c Config) OpenCIStorageKey() ([32]byte, error) {
+	keyFile, err := os.OpenFile(c.GRASPCISecretStorageKeyFile, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return [32]byte{}, fmt.Errorf("cannot open CI secret storage key")
+	}
+	defer keyFile.Close()
+	info, err := keyFile.Stat()
+	if err != nil || !info.Mode().IsRegular() || info.Mode().Perm()&0o077 != 0 {
+		return [32]byte{}, fmt.Errorf("CI secret storage key must be owner-only and regular")
+	}
+	raw, err := io.ReadAll(io.LimitReader(keyFile, 128))
+	if err != nil {
+		return [32]byte{}, fmt.Errorf("cannot read CI secret storage key")
+	}
+	defer clear(raw)
+	var key [32]byte
+	if len(raw) == 32 {
+		copy(key[:], raw)
+	} else {
+		input := bytes.TrimSpace(raw)
+		if len(input) != 64 {
+			return [32]byte{}, fmt.Errorf("CI secret storage key must be 32 raw bytes or 64 hex digits")
+		}
+		if _, err := hex.Decode(key[:], input); err != nil {
+			return [32]byte{}, fmt.Errorf("invalid CI secret storage key hex")
+		}
+	}
+
+	if key == ([32]byte{}) {
+		return [32]byte{}, fmt.Errorf("CI secret storage key must not be zero")
+	}
+	if typ, decoded, err := nip19.Decode(c.BridgeNsec); err == nil && typ == "nsec" {
+		if signer, ok := decoded.(nostr.SecretKey); ok && subtle.ConstantTimeCompare(signer[:], key[:]) == 1 {
+			clear(key[:])
+			return [32]byte{}, fmt.Errorf("GRASP_CI_SECRET_STORAGE_KEY_FILE must not reuse BRIDGE_NSEC key material")
+		}
+	}
+	for _, role := range []struct{ name, path string }{
+		{"GRASP_SERVICE_SIGNER_FILE", c.GRASPServiceSignerFile},
+		{"GRASP_CI_COORDINATOR_SIGNER_FILE", c.GRASPCICoordinatorSignerFile},
+		{"GRASP_CI_ACT_SIGNER_FILE", c.GRASPCIActSignerFile},
+		{"GRASP_BLOSSOM_KEEPER_SIGNER_FILE", c.GRASPBlossomKeeperSignerFile},
+	} {
+		if role.path == "" {
+			continue
+		}
+		info, err := os.Lstat(role.path)
+		if err != nil || !info.Mode().IsRegular() || info.Mode().Perm()&0o077 != 0 {
+			clear(key[:])
+			return [32]byte{}, fmt.Errorf("invalid %s", role.name)
+		}
+		signer, err := readParitySigner(role.name, role.path, info)
+		equal := subtle.ConstantTimeCompare(signer[:], key[:]) == 1
+		clear(signer[:])
+		if err != nil {
+			clear(key[:])
+			return [32]byte{}, err
+		}
+		if equal {
+			clear(key[:])
+			return [32]byte{}, fmt.Errorf("GRASP_CI_SECRET_STORAGE_KEY_FILE must not reuse %s key material", role.name)
+		}
+	}
+	return key, nil
 }

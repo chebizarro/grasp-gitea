@@ -21,6 +21,7 @@ type AllocationBinding struct {
 
 type JobBinding struct {
 	Coordinator, RunID, Job, AllocID, Conclusion string
+	Repository, Commit, Workflow, WorkflowSHA256 string
 }
 
 // JobRoutes extracts only syntactically valid hand-off keys. It neither
@@ -289,6 +290,8 @@ func ParseJobBinding(ev, allocation *nostr.Event, now nostr.Timestamp) (JobBindi
 		return out, fmt.Errorf("invalid job name")
 	}
 	out.Job = job[1]
+	out.Repository, out.Commit = f["a"][0][1], f["c"][0][1]
+	out.Workflow, out.WorkflowSHA256 = f["w"][0][1], f["w"][0][2]
 	var runQuote, allocationQuote nostr.Tag
 	for _, q := range f["q"] {
 		if strings.HasPrefix(field(q, 1), "39842:") {
@@ -372,7 +375,7 @@ func ParseJobBinding(ev, allocation *nostr.Event, now nostr.Timestamp) (JobBindi
 		if _, err := expiration(ev, f, now, 1800); err != nil {
 			return out, err
 		}
-		if err := f.forbid("conclusion", "exit_code", "output-omitted", "exec-termination", "exec-output", "exec-cleanup", "skip-reason"); err != nil {
+		if err := f.forbid("conclusion", "exit_code", "output-omitted", "exec-termination", "exec-output", "exec-cleanup", "exec-cancellation", "skip-reason"); err != nil {
 			return out, err
 		}
 	} else {
@@ -382,6 +385,13 @@ func ParseJobBinding(ev, allocation *nostr.Event, now nostr.Timestamp) (JobBindi
 		c, err := f.one("conclusion", 2)
 		if err != nil || !conclusion(field(c, 1)) {
 			return out, fmt.Errorf("invalid job conclusion")
+		}
+		if len(f["skip-reason"]) != 0 {
+			tag, err := f.one("skip-reason", 2)
+			if err != nil || field(tag, 1) != "condition" || c[1] != "skipped" || allocationQuote != nil || ev.PubKey.Hex() != out.Coordinator ||
+				len(f["started_at"])+len(f["step"])+len(f["exit_code"])+len(f["artifact"])+len(f["artifacts"])+len(f["output"]) != 0 {
+				return out, fmt.Errorf("invalid condition skip diagnostic")
+			}
 		}
 		out.Conclusion = c[1]
 	}

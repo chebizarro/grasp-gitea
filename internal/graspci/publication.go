@@ -12,7 +12,6 @@ import (
 	"time"
 
 	"fiatjaf.com/nostr"
-	"github.com/sharegap/grasp-gitea/internal/graspci/wire"
 	"github.com/sharegap/grasp-gitea/internal/relay"
 	"github.com/sharegap/grasp-gitea/internal/store"
 )
@@ -129,37 +128,6 @@ func deliverRelayBatch(ctx context.Context, ledger RelayOutbox, client RelayDial
 		}
 	}
 	return nil
-}
-
-// ReplayRepositoryControls returns successfully only on EOSE, after every
-// retained control in this exact perspective has been handed to intake.
-// The caller must establish an overlapping live consumer before this replay.
-func (c *Coordinator) ReplayRepositoryControls(ctx context.Context, session *relay.Session, coordinate, endpoint string) error {
-	f := nostr.Filter{Kinds: []nostr.Kind{wire.ServiceRequest, wire.ServiceStop, wire.ManualTrigger, wire.WorkflowCancel, wire.WorkflowForce},
-		Tags: nostr.TagMap{"a": []string{coordinate}, "p": []string{c.PublicKey.Hex()}}}
-	sub, err := session.Subscribe(ctx, f)
-	if err != nil {
-		return err
-	}
-	defer sub.Close()
-	for {
-		frame, err := sub.Next(ctx)
-		if err != nil {
-			return err
-		}
-		switch frame.Type {
-		case "EOSE":
-			return nil
-		case "EVENT":
-			if err := c.handleControl(ctx, frame.Event, Provenance{Relay: endpoint}, coordinate); err != nil {
-				return err
-			}
-		case "CLOSED":
-			if err := sub.RetryAuth(ctx, frame.Reason); err != nil {
-				return err
-			}
-		}
-	}
 }
 
 func terminalRelayFailure(err error) bool {
