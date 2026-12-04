@@ -136,8 +136,11 @@ func (s *SQLiteStore) RepositoryAccess(ctx context.Context, coord string) (gener
 
 // PR object cleanup temporarily fences Git access without parking the
 // repository or changing its revival cutoff.
-const pendingPRRetirement = `EXISTS (SELECT 1 FROM repo_holding h JOIN repo_admission p ON p.event_id=h.event_id
- JOIN repo_admission d ON h.reason='lifecycle:'||d.event_id WHERE h.coordinate=? AND p.kind IN (1618,1619) AND d.phase='intent')`
+const pendingPRRetirement = `EXISTS (SELECT 1 FROM repo_holding h JOIN repo_admission a ON a.event_id=h.event_id
+	JOIN repo_admission d ON h.reason='lifecycle:'||d.event_id WHERE h.coordinate=? AND a.kind IN (1618,1619) AND d.phase='intent'
+	AND (NOT EXISTS(SELECT 1 FROM grasp06_admissions g WHERE g.event_id=a.event_id) OR EXISTS(
+	SELECT 1 FROM pending_nostr_refs r JOIN mappings rm ON rm.gitea_repo_id=r.gitea_repo_id
+	WHERE r.event_id=a.event_id AND h.coordinate='30617:'||rm.pubkey||':'||rm.repo_id AND ` + trackedSignedContributorTip + `)))`
 
 func (s *SQLiteStore) PhysicalRepositoryAccess(ctx context.Context, owner, repo string, id int64) (visible, writable bool, err error) {
 	rows, err := s.db.QueryContext(ctx, `SELECT '30617:'||m.pubkey||':'||m.repo_id, COALESCE(l.visibility='active',TRUE), COALESCE(l.disposition,''), m.hook_installed,

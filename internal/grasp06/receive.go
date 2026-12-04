@@ -213,6 +213,15 @@ func (s *Service) record(ctx context.Context, sc scope, scratch string, refs map
 	now := s.now()
 	var add []store.SubmissionCandidate
 	for id, tip := range refs {
+		if s.stageSuppressed != nil {
+			denied, err := s.stageSuppressed(ctx, sc.owner, id)
+			if err != nil {
+				return err
+			}
+			if denied {
+				return ErrBinding
+			}
+		}
 		prior, err := s.ledger.Submission(ctx, id)
 		if err == nil {
 			if prior.Phase == "expired" || prior.Submitter != sc.owner || prior.Identifier != sc.identifier || prior.Commit != tip {

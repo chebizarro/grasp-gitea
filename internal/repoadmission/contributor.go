@@ -6,6 +6,7 @@ import (
 
 	"fiatjaf.com/nostr"
 	"github.com/sharegap/grasp-gitea/internal/nostrauthz"
+	"github.com/sharegap/grasp-gitea/internal/store"
 )
 
 // ContributorPolicy is the GRASP-06 boundary. Match cannot grant repository
@@ -45,6 +46,17 @@ func (s *Service) HostedContributorConsumer(handle func(context.Context, FeedIte
 		}
 		return handle(ctx, item)
 	}
+}
+
+// ContributorStageSuppressed applies the author/ID gates before copying scratch.
+// The ID is only a nomination; no lifecycle deadline is extended until admission
+// verifies a matching signed event.
+func (s *Service) ContributorStageSuppressed(ctx context.Context, author, id string) (bool, error) {
+	if s.lifecycle == nil || !s.lifecycle.Enforcing() {
+		return false, nil
+	}
+	request, err := s.ledger.LifecycleGate(ctx, store.LifecycleCandidate{Author: author, ID: id, Kind: int(nostr.KindGitPullRequest)}, s.now().UnixMilli())
+	return request != "", err
 }
 
 func (s *Service) PromoteContributor(ctx context.Context, ev nostr.Event, received time.Time) error {

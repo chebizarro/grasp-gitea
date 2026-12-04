@@ -162,6 +162,14 @@ func (s *Service) lifecycleNeighbors(ctx context.Context, ev nostr.Event, budget
 		// particular, service lists and owner-authorized identity/CI events
 		// admitted without a repository must not enter a cascade.
 		if ok && coordinate != "" {
+			if next.Kind == nostr.KindGitPullRequest || next.Kind == nostr.KindGitPullRequestUpdate {
+				// A contributor has an independent signed /prs/ admission.
+				// Parking the destination hides it without destroying that binding.
+				independent, err := s.ledger.IsContributorAdmission(ctx, next.ID.Hex())
+				if err != nil || independent {
+					return err
+				}
+			}
 			neighbors = append(neighbors, next)
 		}
 		return nil

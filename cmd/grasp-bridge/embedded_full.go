@@ -300,7 +300,17 @@ func startEmbeddedRelay(ctx context.Context, cfg config.Config, policies *policy
 			repoStore.Close()
 			return "", nil, nil, nil, fmt.Errorf("initialize repository lifecycle: %w", err)
 		}
-		lifecycleOptions = append(lifecycleOptions, repoadmission.WithLifecycle(life, cfg.GRASPHoldingRetention), repoadmission.WithLifecycleArchive(provision.ArchiveLifecyclePlacement), repoadmission.WithLifecyclePRRetirement(provision.RetireLifecyclePR), repoadmission.WithLifecycleRollback(provision.RollbackLifecycleState), repoadmission.WithLifecycleArchiveExpiry(func(path string) error {
+		retirePR := provision.RetireLifecyclePR
+		if cfg.GRASP06Enabled {
+			submissions := profiles[0].submissions
+			retirePR = func(ctx context.Context, target store.LifecycleHeldRecord) error {
+				if err := provision.RetireLifecyclePR(ctx, target); err != nil {
+					return err
+				}
+				return submissions.RetireLifecycleSubmission(ctx, target)
+			}
+		}
+		lifecycleOptions = append(lifecycleOptions, repoadmission.WithLifecycle(life, cfg.GRASPHoldingRetention), repoadmission.WithLifecycleArchive(provision.ArchiveLifecyclePlacement), repoadmission.WithLifecyclePRRetirement(retirePR), repoadmission.WithLifecycleRollback(provision.RollbackLifecycleState), repoadmission.WithLifecycleArchiveExpiry(func(path string) error {
 			return repolifecycle.RemoveArchive(filepath.Dir(cfg.DBPath), path)
 		}), repoadmission.WithLifecycleArchiveError(func(err error) {
 			logger.Warn("repository lifecycle transition remains parked", "error", err)

@@ -129,4 +129,50 @@ func TestLifecycleDeletionRetiresPRRef(t *testing.T) {
 	if got := git("config", "--get", "uploadpack.allowReachableSHA1InWant"); got != "true" {
 		t.Fatalf("GRASP-01 reachable wants disabled: %s", got)
 	}
+
+	// Restart after GC removed the deleted tip but before recovery cleared
+	// its temporary preservation pins.
+	git("update-ref", prPrunePins+extra, extra)
+	if err := pruneLifecyclePR(ctx, repo, prOID, nil); err != nil {
+		t.Fatal(err)
+	}
+	if got := git("for-each-ref", "--format=%(refname)", prPrunePins); got != "" {
+		t.Fatalf("temporary pins survived recovery: %s", got)
+	}
+
+	// An independently accepted feed item can still need the same object
+	// before its Git ref is installed. Retirement must not fence it forever.
+	demand := func(signer nostr.SecretKey) nostr.Event {
+		ev := nostr.Event{Kind: nostr.KindGitPullRequest, CreatedAt: 3, Tags: nostr.Tags{{"c", extra}, {"a", coord.String()}}}
+		if err := ev.Sign(signer); err != nil {
+			t.Fatal(err)
+		}
+		if ok, err := admission.Submit(ctx, repoadmission.Input{Event: ev}); !ok || err != nil {
+			t.Fatalf("shared Git demand: %v %v", ok, err)
+		}
+		return ev
+	}
+	otherDemand := demand(nostr.SecretKey{31: 2})
+	retiredDemand := demand(key)
+	git("update-ref", "refs/nostr/"+retiredDemand.ID.Hex(), extra)
+	remove := nostr.Event{Kind: 5, CreatedAt: 4, Tags: nostr.Tags{{"e", retiredDemand.ID.Hex()}}}
+	if err := remove.Sign(key); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := admission.Submit(ctx, repoadmission.Input{Event: remove}); err == nil {
+		t.Fatal("expected a pending retirement receipt")
+	}
+	if err := admission.Recover(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, visible, _, err := ledger.RepositoryAccess(ctx, coord.String()); err != nil || !visible {
+		t.Fatalf("independent demand left placement fenced: %v %v", visible, err)
+	}
+	if _, visible, err := admission.Visible(ctx, otherDemand); err != nil || !visible {
+		t.Fatalf("retirement affected other demand: %v %v", visible, err)
+	}
+	if got := git("for-each-ref", "--format=%(refname)", "refs/nostr/"); got != "" {
+		t.Fatalf("retired ref remains: %s", got)
+	}
+	git("cat-file", "-e", extra+"^{commit}")
 }

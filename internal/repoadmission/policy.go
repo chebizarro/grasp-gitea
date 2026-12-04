@@ -114,7 +114,11 @@ func (p Rules) path(m store.Mapping) string {
 	if name == "" {
 		return ""
 	}
-	return filepath.Join(p.RepositoriesDir, m.Owner, name+".git")
+	owner := m.Owner
+	if p.Config.GRASPLifecycleEnabled {
+		owner, name = m.PhysicalRepositoryNames()
+	}
+	return filepath.Join(p.RepositoriesDir, owner, name+".git")
 }
 
 func (p Rules) Evaluate(ctx context.Context, in Input) (d Decision, err error) {

@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"syscall"
 	"time"
@@ -29,10 +30,19 @@ import (
 // so never wait for a placement lock: a placement owner may itself be waiting
 // for that writer. An unavailable placement leaves the existing intent parked.
 func (s *Service) ArchiveLifecyclePlacement(ctx context.Context, r store.LifecycleHeldRecord) error {
-	return s.withQuiescedLifecyclePlacement(ctx, r.Coordinate, false, func(path string, _ int64) error {
+	return s.withQuiescedLifecyclePlacement(ctx, r.Coordinate, false, nil, func(path string, repoID int64) error {
 		if path == "" {
 			return nil
 		} // No physical placement was provisioned.
+		rows, err := s.store.LifecycleMirrorRefs(ctx, r.Coordinate, repoID)
+		if err != nil {
+			return err
+		}
+		for _, row := range rows {
+			if _, err := detachLifecyclePR(ctx, path, row.ID, row.Raw); err != nil {
+				return err
+			}
+		}
 		return repolifecycle.WriteArchive(ctx, filepath.Dir(s.cfg.DBPath), r.ArchivePath, path)
 	})
 }
@@ -44,34 +54,23 @@ func (s *Service) RetireLifecyclePR(ctx context.Context, target store.LifecycleH
 	if target.Coordinate == "" {
 		return nil
 	}
-	if _, err := nostr.IDFromHex(target.ID); err != nil {
+	contributor, err := s.store.IsContributorAdmission(ctx, target.ID)
+	if err != nil {
 		return err
 	}
-	var event nostr.Event
-	if err := json.Unmarshal(target.Raw, &event); err != nil {
-		return err
+	shouldQuiesce := func(repoID int64) (bool, error) {
+		if !contributor {
+			return true, nil
+		}
+		return s.store.HasContributorMirror(ctx, target.ID, repoID)
 	}
-	return s.withQuiescedLifecyclePlacement(ctx, target.Coordinate, false, func(path string, _ int64) error {
+	return s.withQuiescedLifecyclePlacement(ctx, target.Coordinate, false, shouldQuiesce, func(path string, _ int64) error {
 		if path == "" {
 			return nil
 		}
-		ref := refsnostr.RefPrefix + target.ID
-		out, err := exec.CommandContext(ctx, "git", "--git-dir", path, "for-each-ref", "--format=%(refname) %(objectname) %(symref)", ref).Output()
+		tip, err := detachLifecyclePR(ctx, path, target.ID, target.Raw)
 		if err != nil {
 			return err
-		}
-		tag := event.Tags.Find("c")
-		if len(tag) < 2 || !refsnostr.EventIsAcceptedPRWithTip(&event, target.ID, tag[1]) {
-			return errors.New("held PR has no valid expected tip")
-		}
-		if len(out) != 0 {
-			parts := strings.SplitN(strings.TrimRight(string(out), "\n"), " ", 3)
-			if len(parts) != 3 || parts[0] != ref || parts[2] != "" || parts[1] != tag[1] {
-				return errors.New("held PR no longer matches repository ref")
-			}
-			if err := exec.CommandContext(ctx, "git", "--git-dir", path, "-c", "core.hooksPath="+os.DevNull, "update-ref", "--no-deref", "-d", ref, tag[1]).Run(); err != nil {
-				return err
-			}
 		}
 		rows, err := s.store.HydrationRecords(ctx, target.Coordinate)
 		if err != nil {
@@ -88,8 +87,34 @@ func (s *Service) RetireLifecyclePR(ctx context.Context, target store.LifecycleH
 			}
 			protected = append(protected, purgatory.RequiredSHAs(&ev)...)
 		}
-		return pruneLifecyclePR(ctx, path, tag[1], protected)
+		return pruneLifecyclePR(ctx, path, tip, protected)
 	})
+}
+
+func detachLifecyclePR(ctx context.Context, path, id string, raw []byte) (string, error) {
+	if _, err := nostr.IDFromHex(id); err != nil {
+		return "", err
+	}
+	var event nostr.Event
+	if err := json.Unmarshal(raw, &event); err != nil {
+		return "", err
+	}
+	tag := event.Tags.Find("c")
+	if len(tag) < 2 || !refsnostr.EventIsAcceptedPRWithTip(&event, id, tag[1]) {
+		return "", errors.New("lifecycle PR has no valid expected tip")
+	}
+	ref, tip := refsnostr.RefPrefix+id, tag[1]
+	out, err := exec.CommandContext(ctx, "git", "--git-dir", path, "for-each-ref", "--format=%(refname) %(objectname) %(symref)", ref).Output()
+	if err != nil {
+		return "", err
+	}
+	if len(out) == 0 {
+		return tip, nil
+	}
+	if string(out) != ref+" "+tip+" \n" {
+		return "", errors.New("lifecycle PR no longer matches repository ref")
+	}
+	return tip, exec.CommandContext(ctx, "git", "--git-dir", path, "-c", "core.hooksPath="+os.DevNull, "update-ref", "--no-deref", "-d", ref, tip).Run()
 }
 
 func pruneLifecyclePR(ctx context.Context, repo, tip string, protected []string) error {
@@ -97,6 +122,10 @@ func pruneLifecyclePR(ctx context.Context, repo, tip string, protected []string)
 	defer cancel()
 	git := func(args ...string) *exec.Cmd {
 		return exec.CommandContext(ctx, "git", append([]string{"--git-dir", repo}, args...)...)
+	}
+	// Clear temporary pins even if a pre-restart GC already removed the tip.
+	if err := clearPRPrunePins(ctx, repo); err != nil {
+		return err
 	}
 	if err := git("cat-file", "-e", tip+"^{commit}").Run(); err != nil {
 		if ctx.Err() != nil {
@@ -108,16 +137,13 @@ func pruneLifecyclePR(ctx context.Context, repo, tip string, protected []string)
 		}
 		return err
 	}
-	if err := clearPRPrunePins(ctx, repo); err != nil {
-		return err
-	}
 	reaches, err := git("for-each-ref", "--count=1", "--format=%(refname)", "--contains", tip).Output()
 	if err != nil {
 		return err
 	}
-	if len(reaches) != 0 {
-		return nil
-	} // Still independently reachable; not exclusively PR data.
+	if len(reaches) != 0 || slices.Contains(protected, tip) {
+		return nil // An installed ref or another admitted demand retains this closure.
+	}
 	var bytes int64
 	entries := 0
 	if err := filepath.WalkDir(filepath.Join(repo, "objects"), func(_ string, d fs.DirEntry, err error) error {
@@ -270,7 +296,7 @@ func clearPRPrunePins(ctx context.Context, repo string) error {
 }
 
 func (s *Service) RollbackLifecycleState(ctx context.Context, coordinate string, ev nostr.Event, finalize func() error) error {
-	return s.withQuiescedLifecyclePlacement(ctx, coordinate, true, func(path string, id int64) error {
+	return s.withQuiescedLifecyclePlacement(ctx, coordinate, true, nil, func(path string, id int64) error {
 		if path == "" {
 			return repolifecycle.ErrIncompleteState
 		}
@@ -285,7 +311,7 @@ func (s *Service) RollbackLifecycleState(ctx context.Context, coordinate string,
 	})
 }
 
-func (s *Service) withQuiescedLifecyclePlacement(ctx context.Context, coordinate string, reopening bool, fn func(string, int64) error) error {
+func (s *Service) withQuiescedLifecyclePlacement(ctx context.Context, coordinate string, reopening bool, shouldQuiesce func(int64) (bool, error), fn func(string, int64) error) error {
 	coord, err := nostrauthz.ParseRepositoryCoordinate(coordinate)
 	if err != nil {
 		return err
@@ -308,33 +334,36 @@ func (s *Service) withQuiescedLifecyclePlacement(ctx context.Context, coordinate
 	if err != nil {
 		return err
 	}
+	if shouldQuiesce != nil {
+		needed, err := shouldQuiesce(m.GiteaRepoID)
+		if err != nil || !needed {
+			return err
+		}
+	}
 	if m.Migrating {
 		return errors.New("lifecycle repository placement is migrating")
 	}
-	name := m.RepoName
-	if name == "" {
-		name = m.RepoID
-	}
-	repo := filepath.Join(s.cfg.GiteaRepositoriesDir, m.Owner, name+".git")
+	physicalOwner, name := m.PhysicalRepositoryNames()
+	repo := filepath.Join(s.cfg.GiteaRepositoriesDir, physicalOwner, name+".git")
 	if reopening {
 		if err := writeLifecycleQuiesceReceipt(repo); err != nil {
 			return err
 		}
 	}
-	if err := s.installer.QuiesceAt(m.Owner, name, npub, coord.RepoID); err != nil {
+	if err := s.installer.QuiesceAt(physicalOwner, name, npub, coord.RepoID); err != nil {
 		return err
 	}
-	if err := s.installer.CheckQuiescentAt(m.Owner, name); err != nil {
+	if err := s.installer.CheckQuiescentAt(physicalOwner, name); err != nil {
 		return err
 	}
-	if err := s.installer.VerifyMigrationAt(m.Owner, name, npub, coord.RepoID); err != nil {
+	if err := s.installer.VerifyMigrationAt(physicalOwner, name, npub, coord.RepoID); err != nil {
 		return err
 	}
 	opErr := fn(repo, m.GiteaRepoID)
 	if opErr != nil && !errors.Is(opErr, repolifecycle.ErrIncompleteState) {
 		return opErr
 	}
-	if err := s.installer.UnquiesceAt(m.Owner, name); err != nil {
+	if err := s.installer.UnquiesceAt(physicalOwner, name); err != nil {
 		return err
 	}
 	if reopening {
@@ -415,17 +444,14 @@ func (s *Service) RecoverLifecycleQuiesce(ctx context.Context) error {
 			if m.Migrating {
 				return nil
 			}
-			name := m.RepoName
-			if name == "" {
-				name = m.RepoID
-			}
-			repo := filepath.Join(s.cfg.GiteaRepositoriesDir, m.Owner, name+".git")
+			physicalOwner, name := m.PhysicalRepositoryNames()
+			repo := filepath.Join(s.cfg.GiteaRepositoriesDir, physicalOwner, name+".git")
 			if _, err := os.Stat(filepath.Join(repo, lifecycleQuiesceReceipt)); errors.Is(err, os.ErrNotExist) {
 				return nil
 			} else if err != nil {
 				return err
 			}
-			if err := s.installer.UnquiesceAt(m.Owner, name); err != nil {
+			if err := s.installer.UnquiesceAt(physicalOwner, name); err != nil {
 				return err
 			}
 			return removeLifecycleQuiesceReceipt(repo)

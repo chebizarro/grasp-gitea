@@ -147,6 +147,10 @@ func (s *Service) PendingGitRead(ctx context.Context, coordinate nostrauthz.Repo
 	if coord == "" || !s.hydration || s.ledger.RepositoryBlacklisted(coord) {
 		return false, nil
 	}
+	parked, err := s.ledger.IsCoordinateParked(ctx, coord)
+	if err != nil || parked {
+		return false, err
+	}
 	pending, err := s.ledger.PendingInitialHydration(ctx, coord)
 	if err != nil || !pending {
 		return false, err

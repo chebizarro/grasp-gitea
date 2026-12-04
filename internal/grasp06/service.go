@@ -38,6 +38,7 @@ type Service struct {
 	logger           *slog.Logger
 	now              func() time.Time
 	visible          func(context.Context, nostr.Event) (string, bool, error)
+	stageSuppressed  func(context.Context, string, string) (bool, error)
 	slots            proactivesync.ReceiveSourceSlots
 	// Serialize scratch state and quota reservations. Never invoke admission
 	// or hosted placement while holding mu; both can call back into Prepare.
@@ -164,7 +165,10 @@ func (s *Service) Policy() *repoadmission.ContributorPolicy {
 }
 
 // BindAdmission installs the shared relay visibility predicate before serving.
-func (s *Service) BindAdmission(admission *repoadmission.Service) { s.visible = admission.Visible }
+func (s *Service) BindAdmission(admission *repoadmission.Service) {
+	s.visible = admission.Visible
+	s.stageSuppressed = admission.ContributorStageSuppressed
+}
 
 func (s *Service) submissionVisible(ctx context.Context, row store.Submission) (bool, error) {
 	if s.visible == nil {

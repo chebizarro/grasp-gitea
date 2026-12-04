@@ -5,15 +5,20 @@ import (
 	"database/sql"
 	"errors"
 	"path/filepath"
-	"strings"
 
 	"github.com/sharegap/grasp-gitea/internal/repoadmission"
+	"github.com/sharegap/grasp-gitea/internal/repolifecycle"
 )
 
 // Mirror consumes only the finalized feed. Transfer is local and one-way;
 // there is no dependency from PR admission back to this operation.
 func (s *Service) Mirror(ctx context.Context, item repoadmission.FeedItem, repositories string, placement repoadmission.PlacementGate, admission *repoadmission.Service) error {
 	if !item.Visible {
+		return nil
+	}
+	if item.Event.Kind == repolifecycle.KindDeletion || item.Event.Kind == repolifecycle.KindVanish {
+		// Wake scratch cleanup even for a gate against an unsigned nomination.
+		s.Wake()
 		return nil
 	}
 	target, claimed, err := s.Match(item.Event)
@@ -23,6 +28,10 @@ func (s *Service) Mirror(ctx context.Context, item repoadmission.FeedItem, repos
 	ctx, cancel := context.WithTimeout(ctx, gitDeadline)
 	defer cancel()
 	return placement(target, func() error {
+		parked, err := s.ledger.IsCoordinateParked(ctx, target.String())
+		if err != nil || parked {
+			return err
+		}
 		a, err := s.ledger.Admission(ctx, item.Event.ID.Hex())
 		if err != nil {
 			return err
@@ -67,7 +76,8 @@ func (s *Service) Mirror(ctx context.Context, item repoadmission.FeedItem, repos
 		// Gitea stores the physical owner and repository in lower case even
 		// when its API retains the display name. This is not an alias for
 		// a contributor identifier, whose spelling remains exact.
-		path := filepath.Join(repositories, strings.ToLower(mapping.Owner), strings.ToLower(mapping.RepoName)+".git")
+		owner, repo := mapping.PhysicalRepositoryNames()
+		path := filepath.Join(repositories, owner, repo+".git")
 		if err = realDir(filepath.Dir(path), false); err != nil {
 			return err
 		}
@@ -92,15 +102,19 @@ func (s *Service) Mirror(ctx context.Context, item repoadmission.FeedItem, repos
 			s.logger.Warn("GRASP-06 mirror refused conflicting hosted ref", "event", row.ID)
 			return nil
 		}
+		// Journal before importing objects, not just before writing the ref.
+		// A racing tombstone can now fence object reads even if it wins while
+		// the transfer is in progress and the destination ref is still absent.
+		if err = admission.TrackPRRef(ctx, target, row.ID, row.Commit); err != nil {
+			return err
+		}
+		if _, visible, err := admission.Visible(ctx, item.Event); err != nil || !visible {
+			return err
+		}
 		if len(prior) == 0 {
 			if err = s.transfer(ctx, source, path, ref, row.Commit); err != nil {
 				return err
 			}
-		}
-		// Tracking precedes the expected-old write so a crash cannot orphan a
-		// hosted PR ref from refsnostr's current-placement reaper.
-		if err = admission.TrackPRRef(ctx, target, row.ID, row.Commit); err != nil {
-			return err
 		}
 		return s.setRef(ctx, path, ref, row.Commit)
 	})
