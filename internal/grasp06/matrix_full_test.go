@@ -258,6 +258,25 @@ func TestGRASP06SubmissionMatrix(t *testing.T) {
 			}
 		}
 	}
+	legacy := event(1, 1618, "legacy hold", clone(1, "legacy hold"), tip)
+	wire, err := json.Marshal(legacy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a := store.AdmissionRecord{ID: legacy.ID.Hex(), Coordinate: coord("legacy hold").String(), Kind: int(legacy.Kind), Created: int64(legacy.CreatedAt), Raw: wire, Phase: "held", Received: now().UnixMilli(), Parents: "[]", Origin: "client"}
+	if err = db.WriteAdmission(ctx, a, &store.PurgatoryEvent{Pubkey: legacy.PubKey.Hex(), AcceptedAt: now()}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err = s.Recover(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if marked, err := db.IsContributorAdmission(ctx, a.ID); err != nil || !marked {
+		t.Fatalf("legacy hold provenance: %v %v", marked, err)
+	}
+	rows, err := db.HydrationRecords(ctx, a.Coordinate)
+	if err != nil || len(rows) != 0 {
+		t.Fatalf("legacy hold leaked into hydration: %v %v", rows, err)
+	}
 	never := clone(1, "never pushed")
 	expectRefs(never, "")
 	if _, err := os.Lstat(filepath.Join(root, pub(1).Hex())); !errors.Is(err, os.ErrNotExist) {
@@ -297,7 +316,7 @@ func TestGRASP06SubmissionMatrix(t *testing.T) {
 	if err := h.Accept(ctx, repoadmission.FeedItem{Event: gitFirst, Coordinate: coord("git first"), Visible: true, Contributor: true}); err != nil {
 		t.Fatal(err)
 	}
-	rows, err := db.HydrationRecords(ctx, coord("git first").String())
+	rows, err = db.HydrationRecords(ctx, coord("git first").String())
 	if err != nil || len(rows) != 0 {
 		t.Fatalf("contributor entered canonical hydration: %v %v", rows, err)
 	}
@@ -517,6 +536,20 @@ func TestGRASP06SubmissionMatrix(t *testing.T) {
 	clock.Add(time.Minute.Milliseconds())
 	visible(expiring, false)
 	assertRawWantDenied(t, server.Client(), expiringURL, otherTip)
+	var negotiation strings.Builder
+	_ = uploadPkt(&negotiation, "want "+tip+" multi_ack_detailed side-band-64k\n")
+	negotiation.WriteString("0000")
+	_ = uploadPkt(&negotiation, "have "+otherTip+"\n")
+	_ = uploadPkt(&negotiation, "done\n")
+	neg, err := server.Client().Post(expiringURL+"/git-upload-pack", "application/x-git-upload-pack-request", strings.NewReader(negotiation.String()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, err := io.ReadAll(neg.Body)
+	neg.Body.Close()
+	if err != nil || neg.StatusCode != 200 || !strings.Contains(string(data), "PACK") || strings.Contains(string(data), "ACK "+otherTip) {
+		t.Fatalf("invalid negotiation %d: %x %v", neg.StatusCode, data, err)
+	}
 	if err := s.sweep(ctx, admission.PromoteContributor); err != nil {
 		t.Fatal(err)
 	}
@@ -542,5 +575,15 @@ func TestGRASP06SubmissionMatrix(t *testing.T) {
 	}
 	if strings.Contains(ls(path), stale.ID.Hex()) {
 		t.Fatal("mirror accepted mapping with expired announcement")
+	}
+	// Simulate out-of-band ref corruption while the signed binding survives.
+	run(true, activePath, "fetch", "--no-write-fetch-head", work, "HEAD")
+	run(true, activePath, "update-ref", stableRef, otherTip, tip)
+	expectRefs(expiringURL, "")
+	if err := s.Recover(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(activePath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("mismatched physical ref survived recovery: %v", err)
 	}
 }

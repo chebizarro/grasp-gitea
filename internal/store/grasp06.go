@@ -126,6 +126,12 @@ func (s *SQLiteStore) PrepareSubmission(ctx context.Context, c SubmissionCandida
 	return nil
 }
 
+// RecordLegacyContributorHold records classification only; it cannot admit an event.
+func (s *SQLiteStore) RecordLegacyContributorHold(ctx context.Context, id string) error {
+	_, err := s.db.ExecContext(ctx, `INSERT OR IGNORE INTO grasp06_admissions(event_id) SELECT event_id FROM repo_admission WHERE event_id=? AND phase='held' AND kind IN (1618,1619)`, id)
+	return retryableAdmissionStorage(err)
+}
+
 func (s *SQLiteStore) IsContributorAdmission(ctx context.Context, id string) (bool, error) {
 	var found bool
 	err := s.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM grasp06_admissions WHERE event_id=?)`, id).Scan(&found)

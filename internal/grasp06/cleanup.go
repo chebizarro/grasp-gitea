@@ -13,6 +13,7 @@ import (
 	"fiatjaf.com/nostr"
 	"fiatjaf.com/nostr/nip40"
 
+	"github.com/sharegap/grasp-gitea/internal/nostrverify"
 	"github.com/sharegap/grasp-gitea/internal/proactivesync"
 	"github.com/sharegap/grasp-gitea/internal/store"
 )
@@ -20,6 +21,9 @@ import (
 // Recover runs before the public route opens, after relay admission has
 // finished its durable intents. No client owns an incoming directory yet.
 func (s *Service) Recover(ctx context.Context) error {
+	if err := s.classifyLegacyHolds(ctx); err != nil {
+		return err
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	incoming, err := os.ReadDir(s.incoming())
@@ -33,6 +37,40 @@ func (s *Service) Recover(ctx context.Context) error {
 	}
 	_, err = s.cleanup(ctx, true)
 	return err
+}
+
+// Upgrade event-first holds that predate the contributor provenance table.
+// Only classify immutable, verified signed metadata; promotion still rechecks
+// live policy and the staged commit through admission.
+func (s *Service) classifyLegacyHolds(ctx context.Context) error {
+	held, err := s.ledger.ListPurgatoryEvents(ctx)
+	if err != nil {
+		return err
+	}
+	for _, h := range held {
+		if h.Kind != int(nostr.KindGitPullRequest) && h.Kind != int(nostr.KindGitPullRequestUpdate) {
+			continue
+		}
+		known, err := s.ledger.IsContributorAdmission(ctx, h.EventID)
+		if err != nil {
+			return err
+		}
+		if known {
+			continue
+		}
+		var ev nostr.Event
+		if json.Unmarshal([]byte(h.EventJSON), &ev) != nil || ev.ID.Hex() != h.EventID || nostrverify.ValidateEventIDAndSignature(&ev) != nil {
+			continue
+		}
+		_, claimed, err := s.Match(ev)
+		if !claimed || err != nil {
+			continue
+		}
+		if err = s.ledger.RecordLegacyContributorHold(ctx, h.EventID); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (s *Service) cleanup(ctx context.Context, startup bool) ([]store.SubmissionCandidate, error) {
@@ -204,7 +242,7 @@ func (s *Service) cleanOrphans(ctx context.Context, stages map[string]bool, live
 				continue
 			}
 			for id, oid := range refs {
-				if _, ok := live[sc][id]; !ok {
+				if row, ok := live[sc][id]; !ok || row.Commit != oid {
 					if e = s.removeRef(ctx, sc, id, oid); e != nil {
 						report(e)
 					}
@@ -237,7 +275,11 @@ func (s *Service) refs(ctx context.Context, path string) (map[string]string, err
 }
 
 func (s *Service) removeRef(ctx context.Context, sc scope, id, oid string) error {
-	s.viewMu.Lock()
+	if !s.viewMu.TryLock() {
+		// Reads have their own deadlines; defer compaction rather than
+		// holding the global writer gate behind a slow HTTP response.
+		return errors.New("submission object database is serving a reader")
+	}
 	defer s.viewMu.Unlock()
 	path, err := s.repo(sc, false)
 	if errors.Is(err, os.ErrNotExist) {

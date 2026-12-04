@@ -133,7 +133,8 @@ func (s *Service) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write(out)
 		return
 	}
-	if !allowedWants(want, tips) {
+	want, err = filterNegotiation(want, tips)
+	if err != nil {
 		w.Header().Set("Content-Type", "application/x-git-upload-pack-result")
 		_ = uploadPkt(w, "ERR submission Git upload refused\n")
 		return
@@ -188,6 +189,18 @@ func (s *Service) readView(ctx context.Context, sc scope) (string, map[string]st
 	}
 	if err != nil {
 		return "", nil, noop, err
+	}
+	actual, err := s.refs(ctx, path)
+	if err != nil {
+		return "", nil, noop, err
+	}
+	for ref, oid := range refs {
+		if actual[strings.TrimPrefix(ref, refPrefix)] != oid {
+			delete(refs, ref)
+		}
+	}
+	if len(refs) == 0 {
+		return "", nil, noop, nil
 	}
 	s.viewMu.RLock()
 	return path, refs, s.viewMu.RUnlock, nil

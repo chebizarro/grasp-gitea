@@ -13,36 +13,45 @@ var errUploadProtocol = errors.New("invalid submission upload protocol")
 
 // GRASP-06 serves accepted tips, not arbitrary object IDs. Inspect every v0
 // want independently of the Git hideRefs mask and deny unadvertised OIDs.
-func allowedWants(wire []byte, tips map[string]string) bool {
+func filterNegotiation(wire []byte, tips map[string]string) ([]byte, error) {
+	filtered := make([]byte, 0, len(wire))
 	allowed := map[string]bool{}
 	for _, oid := range tips {
 		allowed[oid] = true
 	}
 	for len(wire) > 0 {
 		if len(wire) < 4 {
-			return false
+			return nil, errUploadProtocol
 		}
 		n, e := strconv.ParseUint(string(wire[:4]), 16, 16)
 		if e != nil || n > uint64(len(wire)) {
-			return false
+			return nil, errUploadProtocol
 		}
 		if n == 0 {
+			filtered = append(filtered, wire[:4]...)
 			wire = wire[4:]
 			continue
 		}
 		if n < 4 {
-			return false
+			return nil, errUploadProtocol
 		}
-		p := wire[4:n]
+		packet := wire[:n]
+		p := packet[4:]
 		wire = wire[n:]
 		if bytes.HasPrefix(p, []byte("want ")) {
 			oid, _, _ := strings.Cut(strings.TrimSpace(string(p[5:])), " ")
 			if !allowed[oid] {
-				return false
+				return nil, errUploadProtocol
 			}
 		}
+		// Unknown haves can otherwise produce ACKs for hidden objects in a
+		// shared on-disk object graph. Prefer a full pack to that disclosure.
+		if bytes.HasPrefix(p, []byte("have ")) && !allowed[strings.TrimSpace(string(p[5:]))] {
+			continue
+		}
+		filtered = append(filtered, packet...)
 	}
-	return true
+	return filtered, nil
 }
 
 // uploadWire streams pack bytes and protocol negotiation but never forwards
