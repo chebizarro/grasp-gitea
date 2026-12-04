@@ -503,7 +503,17 @@ func Scoped(f nostr.Filter) bool {
 			return false
 		}
 	}
-	return len(f.IDs) > 0 || len(f.Kinds) > 0 && (len(f.Authors) > 0 || len(f.Tags) > 0)
+	if len(f.IDs) > 0 || len(f.Kinds) > 0 && (len(f.Authors) > 0 || len(f.Tags) > 0) {
+		return true
+	}
+	// A thread reference is itself a scope: related events can have any
+	// kind. This is not permission to issue an unfiltered REQ.
+	if len(f.Tags) == 1 {
+		for tag := range f.Tags {
+			return strings.Contains("aAeEq", tag)
+		}
+	}
+	return false
 }
 
 // Subscription owns one REQ and exposes EVENT, EOSE and CLOSED. The owner

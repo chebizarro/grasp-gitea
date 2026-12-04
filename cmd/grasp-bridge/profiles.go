@@ -1,12 +1,16 @@
 package main
 
-import "sync/atomic"
+import (
+	"slices"
+	"sync/atomic"
+)
 
 // profileRegistry is boot wiring plus runtime worker readiness, not an
 // operator-supplied list of capability claims.
 type profileRegistry struct {
-	relay atomic.Uint32
-	git   atomic.Bool
+	relay   atomic.Uint32
+	git     atomic.Bool
+	mailbox atomic.Bool
 }
 
 func (p *profileRegistry) relayReady(live, retained bool) {
@@ -18,6 +22,13 @@ func (p *profileRegistry) relayReady(live, retained bool) {
 		state |= 2
 	}
 	p.relay.Store(state)
+}
+
+func appendMailboxProfile(enabled bool, profiles []string, registry []*profileRegistry) []string {
+	if enabled && slices.Contains(profiles, "GRASP-02") && len(registry) > 0 && registry[0] != nil && registry[0].mailbox.Load() {
+		return append(profiles, "GRASP-03")
+	}
+	return profiles
 }
 
 func supportedProfiles(enabled bool, registry []*profileRegistry) []string {

@@ -186,6 +186,8 @@ type subscriptionPlanner struct {
 	ringNext                  int
 	policyChanges             func() <-chan struct{}
 	coverage                  plannerCoverage
+	mailbox                   *MailboxOptions
+	mailboxCoverage           plannerCoverage
 	expiryTimer               gitTimer
 }
 
@@ -196,8 +198,15 @@ func (s *Service) RunSubscriptions(ctx context.Context, client *relay.Client, ad
 }
 
 func (s *Service) RunSubscriptionsWithPolicy(ctx context.Context, client *relay.Client, admission *repoadmission.Service, store relay.FrontierStore, policyChanges func() <-chan struct{}, ready func(bool, bool), self ...string) error {
-	p := &subscriptionPlanner{client: client, admission: admission, store: store, logger: s.logger, clock: plannerClock{time.Now, realWait}, dialing: make(chan struct{}, 8), history: make(chan struct{}, 8), spacing: make(chan struct{}, 1), accepted: make(map[nostr.ID]bool)}
+	return s.RunSubscriptionsWithMailbox(ctx, client, admission, store, policyChanges, ready, nil, self...)
+}
+
+func (s *Service) RunSubscriptionsWithMailbox(ctx context.Context, client *relay.Client, admission *repoadmission.Service, store relay.FrontierStore, policyChanges func() <-chan struct{}, ready func(bool, bool), mailbox *MailboxOptions, self ...string) error {
+	p := &subscriptionPlanner{client: client, admission: admission, store: store, logger: s.logger, clock: plannerClock{time.Now, realWait}, dialing: make(chan struct{}, 8), history: make(chan struct{}, 8), spacing: make(chan struct{}, 1), accepted: make(map[nostr.ID]bool), mailbox: mailbox}
 	p.policyChanges, p.coverage.report = policyChanges, ready
+	if mailbox != nil {
+		p.mailboxCoverage.report = mailbox.Ready
+	}
 	return p.run(ctx, self)
 }
 
@@ -213,7 +222,20 @@ func (p *subscriptionPlanner) run(ctx context.Context, self []string) error {
 	index := make(map[string]acceptedTarget)
 	var mu sync.Mutex
 	kinds := append(slices.Clone(anchorKinds), relay.KindRepositoryAnnouncement)
-	if err := p.admission.BootstrapConsumer(ctx, plannerConsumer, nostr.Filter{Kinds: kinds}, func(ev nostr.Event, coord string) { index[ev.ID.Hex()] = acceptedTarget{ev, coord} }); err != nil {
+	mailboxIndex := make(map[string]acceptedTarget)
+	if p.mailbox != nil {
+		kinds = nil // descendants may be any accepted reference-bearing kind
+	}
+	track := func(ev nostr.Event, coord string) {
+		if isPlannerKind(ev.Kind) {
+			index[ev.ID.Hex()] = acceptedTarget{ev, coord}
+		}
+		if p.mailbox != nil && mailboxIndexed(ev) {
+			ev.Content = "" // topology needs only signed identity, time and tags
+			mailboxIndex[ev.ID.Hex()] = acceptedTarget{ev, coord}
+		}
+	}
+	if err := p.admission.BootstrapConsumer(ctx, plannerConsumer, nostr.Filter{Kinds: kinds}, track); err != nil {
 		return err
 	}
 	changes := make(chan struct{}, 1)
@@ -233,14 +255,15 @@ func (p *subscriptionPlanner) run(ctx context.Context, self []string) error {
 			}
 			mu.Lock()
 			_, known := index[item.EventID]
-			changed := known || item.Visible && isPlannerKind(ev.Kind)
-			if changed {
-				if item.Visible && isPlannerKind(ev.Kind) {
-					index[item.EventID] = acceptedTarget{ev, item.Coordinate.String()}
-				} else {
-					delete(index, item.EventID)
-				}
+			_, knownMailbox := mailboxIndex[item.EventID]
+			delete(index, item.EventID)
+			delete(mailboxIndex, item.EventID)
+			if item.Visible && ev.ID.Hex() == item.EventID {
+				track(ev, item.Coordinate.String())
 			}
+			_, current := index[item.EventID]
+			_, currentMailbox := mailboxIndex[item.EventID]
+			changed := known || current || knownMailbox || currentMailbox
 			mu.Unlock()
 			if changed {
 				select {
@@ -255,6 +278,7 @@ func (p *subscriptionPlanner) run(ctx context.Context, self []string) error {
 	var lastDeferred scopeDeferral
 	defer func() {
 		p.coverage.stop()
+		p.mailboxCoverage.stop()
 		cancel()
 		for _, peer := range peers {
 			<-peer.done
@@ -269,6 +293,12 @@ func (p *subscriptionPlanner) run(ctx context.Context, self []string) error {
 		}
 		mu.Lock()
 		desired := planSubscriptions(index, excluded)
+		var mailboxTargets map[string]filtersByKey
+		var mailboxExpiry time.Time
+		var mailboxTopologyReady bool
+		if p.mailbox != nil {
+			mailboxTargets, mailboxExpiry, mailboxTopologyReady = planMailboxScopes(mailboxIndex, p.mailbox, excluded, p.clock.now())
+		}
 		mu.Unlock()
 		desired, deferred := admitScopes(desired)
 		holds, err := p.admission.HeldStateScopes(ctx)
@@ -280,6 +310,16 @@ func (p *subscriptionPlanner) run(ctx context.Context, self []string) error {
 			held = append(held, heldTarget{hold.Announcement, hold.FinalExpiry})
 		}
 		expiry := addHeldScopes(desired, &deferred, held, excluded, p.clock.now())
+		p.coverage.plan(desired, deferred.count > 0)
+		if p.mailbox != nil {
+			mailboxScopes, mailboxDeferred := addMailboxScopes(desired, mailboxTargets)
+			p.mailboxCoverage.plan(mailboxScopes, !mailboxTopologyReady || mailboxDeferred.count > 0)
+			deferred.add(mailboxDeferred.sample[:min(mailboxDeferred.count, len(mailboxDeferred.sample))])
+			deferred.count += max(0, mailboxDeferred.count-len(mailboxDeferred.sample))
+			if !mailboxExpiry.IsZero() && (expiry.IsZero() || mailboxExpiry.Before(expiry)) {
+				expiry = mailboxExpiry
+			}
+		}
 		if deferred != lastDeferred {
 			if deferred.count > 0 {
 				p.logger.Warn("parity relay scopes uncovered until capacity is available", "deferred", deferred.count, "sample_filters", deferred.sample[:min(deferred.count, len(deferred.sample))])
@@ -288,7 +328,6 @@ func (p *subscriptionPlanner) run(ctx context.Context, self []string) error {
 			}
 			lastDeferred = deferred
 		}
-		p.coverage.plan(desired, deferred.count > 0)
 		for endpoint, peer := range peers {
 			if _, ok := desired[endpoint]; !ok {
 				peer.stop()
@@ -575,6 +614,9 @@ func (p *subscriptionPlanner) runFilter(ctx context.Context, endpoint, key strin
 		return err
 	}
 	process := func(ctx context.Context, ev nostr.Event) error { return p.process(ctx, endpoint, ev) }
+	if strings.HasPrefix(key, historyScope) {
+		return p.mailboxHistory(ctx, session, filter, caps, peerHistory, process, save, scopeIdentity{endpoint, key})
+	}
 	pending := liveDeferrals{changes: p.admission.SyncPrerequisiteChanges, process: process}
 	live := filter.Clone()
 	live.LimitZero = true
@@ -634,13 +676,13 @@ func (p *subscriptionPlanner) runFilter(ctx context.Context, endpoint, key strin
 func (p *subscriptionPlanner) liveGeneration(ctx context.Context, sub *relay.Subscription, session *relay.Session, filter nostr.Filter, caps relay.Capabilities, peerHistory chan struct{}, pending *liveDeferrals, save func(context.Context, relay.Frontier) error, id scopeIdentity) (string, error) {
 	ctx, cancel := context.WithCancelCause(ctx)
 	done := make(chan struct{})
-	p.coverage.ready(id, coverageState{live: true})
-	defer func() { cancel(context.Canceled); <-done; p.coverage.ready(id, coverageState{}) }()
+	p.scopeReady(id, coverageState{live: true})
+	defer func() { cancel(context.Canceled); <-done; p.scopeReady(id, coverageState{}) }()
 	go func() {
 		defer close(done)
 		for ctx.Err() == nil {
 			changed := p.admission.SyncPrerequisiteChanges()
-			err := p.retainedPass(ctx, session, filter, caps, peerHistory, pending.process, save)
+			err := p.routeRetainedPass(ctx, session, filter, caps, peerHistory, pending.process, save, id.filter)
 			switch {
 			case errors.Is(err, relay.ErrEventDeferred):
 				p.logger.Warn("parity relay history waiting on admission prerequisites", "filter", id.filter)
@@ -655,7 +697,7 @@ func (p *subscriptionPlanner) liveGeneration(ctx context.Context, sub *relay.Sub
 			case err != nil:
 				cancel(err)
 			default:
-				p.coverage.ready(id, coverageState{live: true, retained: true})
+				p.scopeReady(id, coverageState{live: true, retained: true})
 			}
 			return
 		}
