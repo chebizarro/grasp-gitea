@@ -23,11 +23,83 @@ func TestRepositoryLifecycleRecovery(t *testing.T) {
 	t.Run("direct journal boundaries", testLifecycleDirectAdmissionRecoversAtJournalBoundaries)
 	t.Run("request retention", testLifecyclePreemptiveGateUsesRelayClock)
 	t.Run("surviving maintainer path", testLifecycleMultiMaintainer)
+	t.Run("archive failure isolates repository", testLifecycleArchiveIsolation)
+	t.Run("rollback leaves foreign wire incumbent", testLifecycleForeignIncumbent)
 	t.Run("vanish and disrespector", testLifecycleVanishModes)
 	t.Run("retained state rollback", func(t *testing.T) { testLifecycleStateRollback(t, false, "") })
 	t.Run("park then hydrate", func(t *testing.T) { testLifecycleStateRollback(t, true, "") })
 	for _, phase := range []string{"lifecycle-archive", "lifecycle-rollback-git", "lifecycle-rollback-lmdb"} {
 		t.Run(phase, func(t *testing.T) { testLifecycleStateRollback(t, false, phase) })
+	}
+}
+
+func testLifecycleForeignIncumbent(t *testing.T) {
+	ctx := t.Context()
+	ledger, backend := openAdmission(t, t.TempDir())
+	incumbent := signed(t, 30618, 10, 1, nostr.Tag{"d", "repo"})
+	other := coordinate((nostr.SecretKey{31: 2}).Public(), "repo")
+	s := New(ledger, backend, func(context.Context, Input) (Decision, error) { return Decision{Coordinate: other}, nil }, nil)
+	submit(t, s, incumbent, true)
+	candidate := signed(t, 30618, 11, 1, nostr.Tag{"d", "repo"})
+	parked := coordinate(candidate.PubKey, "repo")
+	if err := s.installRetainedState(ctx, "revival", "owner", store.AdmissionRecord{ID: candidate.ID.Hex(), Coordinate: parked.String()}, candidate); !errors.Is(err, ErrRejected) {
+		t.Fatalf("cross-placement replacement: %v", err)
+	}
+	queryIDs(t, s, nostr.Filter{IDs: []nostr.ID{incumbent.ID, candidate.ID}}, incumbent.ID)
+}
+
+func testLifecycleArchiveIsolation(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	ledger, backend := openAdmission(t, t.TempDir())
+	life, err := repolifecycle.New("wss://relay.example", false, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	owner := signed(t, 30617, 1, 1, nostr.Tag{"d", "repo"})
+	coord := coordinate(owner.PubKey, "repo")
+	policy := func(_ context.Context, in Input) (Decision, error) {
+		if in.Event.ID == owner.ID {
+			return Decision{Coordinate: coord, Disposition: "listed"}, nil
+		}
+		return Decision{}, nil
+	}
+	entered, release := make(chan struct{}), make(chan struct{})
+	diskErr := errors.New("archive storage unavailable")
+	s := New(ledger, backend, policy, nil, WithLifecycle(life, 90*24*time.Hour), WithLifecycleArchive(func(ctx context.Context, _ store.LifecycleHeldRecord) error {
+		close(entered)
+		select {
+		case <-release:
+			return diskErr
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}))
+	submit(t, s, owner, true)
+	request := signed(t, 5, 2, 1, nostr.Tag{"e", owner.ID.Hex()})
+	done := make(chan error, 1)
+	go func() { _, err := s.Submit(ctx, Input{Event: request}); done <- err }()
+	select {
+	case <-entered:
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	unrelated := signed(t, 10317, 3, 2)
+	if ok, err := s.Submit(ctx, Input{Event: unrelated}); err != nil || !ok {
+		t.Fatalf("unrelated admission blocked by archive: %v %v", ok, err)
+	}
+	close(release)
+	if err := <-done; !errors.Is(err, diskErr) {
+		t.Fatalf("archive failure: %v", err)
+	}
+	s = New(ledger, backend, policy, nil, WithLifecycle(life, 90*24*time.Hour), WithLifecycleArchive(func(context.Context, store.LifecycleHeldRecord) error { return diskErr }))
+	if err := s.Recover(ctx); err != nil {
+		t.Fatalf("archive failure fenced restart: %v", err)
+	}
+	queryIDs(t, s, nostr.Filter{IDs: []nostr.ID{owner.ID, request.ID}})
+	queryIDs(t, s, nostr.Filter{IDs: []nostr.ID{unrelated.ID}}, unrelated.ID)
+	if cutoff, err := ledger.LifecycleRevivalCutoff(ctx, coord.String()); err != nil || cutoff.Valid {
+		t.Fatalf("incomplete archive permitted revival: %v %v", cutoff, err)
 	}
 }
 
@@ -37,7 +109,8 @@ func testLifecycleMultiMaintainer(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	a, b := signed(t, 30617, 1, 1, nostr.Tag{"d", "repo"}), signed(t, 30617, 1, 2, nostr.Tag{"d", "repo"})
+	independent := signed(t, 10317, 1, 3)
+	a, b := signed(t, 30617, 1, 1, nostr.Tag{"d", "repo"}, nostr.Tag{"q", independent.ID.Hex()}), signed(t, 30617, 1, 2, nostr.Tag{"d", "repo"})
 	ca, cb := coordinate(a.PubKey, "repo"), coordinate(b.PubKey, "repo")
 	policy := func(_ context.Context, in Input) (Decision, error) {
 		switch in.Event.ID {
@@ -52,6 +125,7 @@ func testLifecycleMultiMaintainer(t *testing.T) {
 		return Decision{}, nil
 	}
 	s := New(ledger, backend, policy, nil, WithLifecycle(life, 90*24*time.Hour), WithLifecycleArchive(func(context.Context, store.LifecycleHeldRecord) error { return nil }))
+	submit(t, s, independent, true)
 	submit(t, s, a, true)
 	submit(t, s, b, true)
 	both := signed(t, 1621, 3, 3, nostr.Tag{"a", ca.String()}, nostr.Tag{"a", cb.String()})
@@ -61,6 +135,7 @@ func testLifecycleMultiMaintainer(t *testing.T) {
 	request := signed(t, 5, 4, 1, nostr.Tag{"a", ca.String()})
 	submit(t, s, request, true)
 	queryIDs(t, s, nostr.Filter{IDs: []nostr.ID{a.ID, b.ID, both.ID, orphan.ID}}, b.ID, both.ID)
+	queryIDs(t, s, nostr.Filter{IDs: []nostr.ID{independent.ID}}, independent.ID)
 	if coord, visible, err := s.Visible(t.Context(), both); err != nil || !visible || coord != cb.String() {
 		t.Fatalf("surviving path: %s %v %v", coord, visible, err)
 	}
@@ -132,7 +207,8 @@ func testLifecycleStateRollback(t *testing.T, missing bool, interruptedAt string
 	git(peer, "update-ref", "refs/heads/main", oldOID)
 	git(repository, "fetch", "--no-write-fetch-head", peer, "refs/heads/main")
 	git(repository, "update-ref", "refs/heads/main", newOID)
-	clock := func() time.Time { return time.Unix(1_800_000_000, 0) }
+	now := time.Unix(1_800_000_000, 0)
+	clock := func() time.Time { return now }
 	life, err := repolifecycle.New("wss://relay.example", false, clock)
 	if err != nil {
 		t.Fatal(err)
@@ -161,8 +237,11 @@ func testLifecycleStateRollback(t *testing.T, missing bool, interruptedAt string
 	}
 	s = New(ledger, backend, policy, nil, WithLifecycle(life, 90*24*time.Hour), WithClock(clock), WithLifecycleArchive(func(ctx context.Context, r store.LifecycleHeldRecord) error {
 		return repolifecycle.WriteArchive(ctx, dir, r.ArchivePath, repository)
-	}), WithLifecycleRollback(func(ctx context.Context, _ string, ev nostr.Event) error {
-		return repolifecycle.ReconcileParkedRefs(ctx, repository, ev, nil)
+	}), WithLifecycleArchiveExpiry(func(path string) error { return repolifecycle.RemoveArchive(dir, path) }), WithLifecycleRollback(func(ctx context.Context, _ string, ev nostr.Event, finalize func() error) error {
+		if err := repolifecycle.ReconcileParkedRefs(ctx, repository, ev, nil); err != nil {
+			return err
+		}
+		return finalize()
 	}))
 	submit(t, s, owner, true)
 	old := signed(t, 30618, 10, 1, nostr.Tag{"d", "repo"}, nostr.Tag{"refs/heads/main", oldOID})
@@ -230,6 +309,27 @@ func testLifecycleStateRollback(t *testing.T, missing bool, interruptedAt string
 	}
 	removeOwner := signed(t, 5, 20, 1, nostr.Tag{"e", owner.ID.Hex()})
 	submit(t, s, removeOwner, true)
+	now = now.Add(400 * 24 * time.Hour)
+	if err := s.ExpireLifecycleRequests(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ledger.Admission(ctx, removeOwner.ID.Hex()); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("request did not expire: %v", err)
+	}
+	if rows, err := ledger.LifecycleHeldForRequest(ctx, removeOwner.ID.Hex()); err != nil || len(rows) != 0 {
+		t.Fatalf("holding did not expire: %v %v", rows, err)
+	}
+	archives, err := filepath.Glob(filepath.Join(dir, ".archive", "*", "*.tar.gz"))
+	if err != nil || len(archives) != 0 {
+		t.Fatalf("expired archives: %v %v", archives, err)
+	}
+	if cutoff, err := ledger.LifecycleRevivalCutoff(ctx, coord.String()); err != nil || !cutoff.Valid || cutoff.Int64 != 20 {
+		t.Fatalf("cutoff did not survive expiry: %v %v", cutoff, err)
+	}
+	stale := signed(t, 30617, 19, 1, nostr.Tag{"d", "repo"}, nostr.Tag{"clone", "https://git.example/repo"})
+	if _, err := s.Submit(ctx, Input{Event: stale}); !errors.Is(err, ErrRejected) || !strings.Contains(err.Error(), "stale relisting") {
+		t.Fatalf("expired request allowed stale relist: %v", err)
+	}
 	queryIDs(t, s, nostr.Filter{Kinds: []nostr.Kind{30617, 30618}})
 	freshOwner := signed(t, 30617, 30, 1, nostr.Tag{"d", "repo"}, nostr.Tag{"clone", "https://git.example/repo"})
 	submit(t, s, freshOwner, false)
@@ -308,6 +408,12 @@ func testLifecyclePreemptiveGateUsesRelayClock(t *testing.T) {
 	request := signed(t, 5, 20, 1, nostr.Tag{"e", target.ID.Hex()})
 	submit(t, s, request, true)
 	now = now.Add(30 * 24 * time.Hour)
+	if err := s.ExpireLifecycleRequests(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if s.hasRaw(request.ID) {
+		t.Fatal("unserved request still occupies LMDB")
+	}
 	queryIDs(t, s, nostr.Filter{IDs: []nostr.ID{request.ID}})
 	if _, err := s.Submit(t.Context(), Input{Event: target}); !errors.Is(err, ErrRejected) {
 		t.Fatalf("late target: %v", err)

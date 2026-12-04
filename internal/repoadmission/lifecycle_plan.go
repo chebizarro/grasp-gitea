@@ -146,14 +146,37 @@ func (s *Service) lifecycleNeighbors(ctx context.Context, ev nostr.Event) ([]nos
 			return nil
 		}
 		seen[next.ID] = true
-		_, ok, err := s.Visible(ctx, next)
+		coordinate, ok, err := s.Visible(ctx, next)
 		if err != nil {
 			return err
 		}
-		if ok {
+		// A signed reference is not proof of admission dependency. In
+		// particular, service lists and owner-authorized identity/CI events
+		// admitted without a repository must not enter a cascade.
+		if ok && coordinate != "" {
 			neighbors = append(neighbors, next)
 		}
 		return nil
+	}
+	// The canonical admission coordinate is itself an acceptance edge;
+	// an independently hosted thread need not carry an explicit owner tag.
+	row, err := s.ledger.Admission(ctx, ev.ID.Hex())
+	if err != nil {
+		return nil, err
+	}
+	if row.Coordinate != "" {
+		owner, err := s.ledger.LifecycleActiveAnnouncement(ctx, row.Coordinate)
+		if err == nil && owner.ID != row.ID {
+			var announcement nostr.Event
+			if err := json.Unmarshal(owner.Raw, &announcement); err != nil {
+				return nil, err
+			}
+			if err := collect(announcement); err != nil {
+				return nil, err
+			}
+		} else if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return nil, err
+		}
 	}
 	for _, tag := range ev.Tags {
 		if len(tag) < 2 {

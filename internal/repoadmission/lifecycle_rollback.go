@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"iter"
 	"time"
 
@@ -22,53 +23,129 @@ const lifecycleRelistOrigin = "lifecycle-relist"
 type rollbackAuthorityKey struct{}
 
 func (s *Service) installRetainedState(ctx context.Context, requestID, ownerID string, row store.AdmissionRecord, ev nostr.Event) error {
-	if err := s.lifecycleRollback(ctx, row.Coordinate, ev); err != nil {
-		return err
-	}
-	if err := s.at("lifecycle-rollback-git"); err != nil {
-		return err
-	}
-	if !s.hasRaw(ev.ID) {
-		if _, err := s.backend.ReplaceEvent(ev); err != nil && !errors.Is(err, eventstore.ErrDupEvent) {
+	// Revival must not evict a different placement's visible wire revision.
+	// Ordinary admission owns cross-placement replacement; a parked view
+	// needs a separate, unambiguous signed revision before it can reopen.
+	_, filter := replacement(ev)
+	var foreign bool
+	if err := s.lifecycleRaw(filter, func(incumbent nostr.Event) error {
+		if incumbent.ID == ev.ID {
+			return nil
+		}
+		prior, err := s.ledger.Admission(ctx, incumbent.ID.Hex())
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil
+		}
+		if err != nil {
 			return err
 		}
+		foreign = foreign || (prior.Phase == "active" && prior.Coordinate != row.Coordinate)
+		return nil
+	}); err != nil {
+		return err
 	}
-	if !s.hasRaw(ev.ID) {
-		return errors.New("rollback signed state did not reach the relay store")
+	if foreign {
+		return rejected("parked state wire address is occupied by another repository")
 	}
-	owner, err := s.ledger.Admission(ctx, ownerID)
+	if err := s.checkLifecycleArchiveRelist(ctx, ownerID); err != nil {
+		return err
+	}
+	gen, _, err := s.ledger.RepositoryVisibility(ctx, row.Coordinate)
 	if err != nil {
 		return err
 	}
-	if owner.Phase == "held" && owner.Origin == lifecycleRelistOrigin {
-		var announcement nostr.Event
-		if err := json.Unmarshal(owner.Raw, &announcement); err != nil {
+	enteredFinalize := false
+	err = s.lifecycleRollback(ctx, row.Coordinate, ev, func() error {
+		enteredFinalize = true
+		if err := s.at("lifecycle-rollback-git"); err != nil {
 			return err
 		}
-		if announcement.ID.Hex() != ownerID {
-			return errors.New("relisting event ID disagrees with journal")
-		}
-		if s.archiveTransition != nil {
-			if err := s.archiveTransition(ctx, owner); err != nil {
+		if !s.hasRaw(ev.ID) {
+			if _, err := s.backend.ReplaceEvent(ev); err != nil && !errors.Is(err, eventstore.ErrDupEvent) {
 				return err
 			}
 		}
-		if !s.hasRaw(announcement.ID) {
-			if _, err := s.backend.ReplaceEvent(announcement); err != nil && !errors.Is(err, eventstore.ErrDupEvent) {
+		if !s.hasRaw(ev.ID) {
+			return errors.New("rollback signed state did not reach the relay store")
+		}
+		owner, err := s.ledger.Admission(ctx, ownerID)
+		if err != nil {
+			return err
+		}
+		if owner.Phase == "held" && owner.Origin == lifecycleRelistOrigin {
+			var announcement nostr.Event
+			if err := json.Unmarshal(owner.Raw, &announcement); err != nil {
 				return err
 			}
+			if announcement.ID.Hex() != ownerID {
+				return errors.New("relisting event ID disagrees with journal")
+			}
+			if s.archiveTransition != nil {
+				if err := s.archiveTransition(ctx, owner); err != nil {
+					return err
+				}
+			}
+			if !s.hasRaw(announcement.ID) {
+				if _, err := s.backend.ReplaceEvent(announcement); err != nil && !errors.Is(err, eventstore.ErrDupEvent) {
+					return err
+				}
+			}
+			if !s.hasRaw(announcement.ID) {
+				return errors.New("relisting announcement did not reach the relay store")
+			}
 		}
-		if !s.hasRaw(announcement.ID) {
-			return errors.New("relisting announcement did not reach the relay store")
+		if err := s.at("lifecycle-rollback-lmdb"); err != nil {
+			return err
 		}
+		if err := s.ledger.RestoreLifecycleState(ctx, requestID, ownerID, row, gen, s.now().UnixMilli()); err != nil {
+			return err
+		}
+		s.signalFeed()
+		return nil
+	})
+	if err != nil && !enteredFinalize && !errors.Is(err, repolifecycle.ErrIncompleteState) {
+		if s.lifecycleArchiveError != nil {
+			s.lifecycleArchiveError(err)
+		}
+		return fmt.Errorf("%w: %w", errLifecycleGitPending, err)
 	}
-	if err := s.at("lifecycle-rollback-lmdb"); err != nil {
+	return err
+}
+
+func (s *Service) lifecycleRelistDemand(ctx context.Context, a store.AdmissionRecord) (GitDemand, error) {
+	h, ev, err := s.CurrentHeldAnnouncement(ctx, a.ID)
+	if err != nil {
+		return GitDemand{}, err
+	}
+	d, err := s.policy(ctx, Input{Event: ev, Origin: Promotion})
+	if err != nil {
+		return GitDemand{}, err
+	}
+	if key(d.Coordinate) != a.Coordinate || d.Disposition != a.Disposition || len(d.ArchiveSources) == 0 {
+		return GitDemand{}, rejected("parked announcement requires an authorized state before Git revival")
+	}
+	return GitDemand{ArchiveSources: d.ArchiveSources, Disposition: d.Disposition, Event: ev, Coordinate: d.Coordinate, RepoPath: d.RepoPath, Generation: a.Generation, Held: true, Origin: Sync, ReceivedAt: time.UnixMilli(h.Received)}, nil
+}
+
+func (s *Service) checkLifecycleArchiveRelist(ctx context.Context, ownerID string) error {
+	owner, err := s.ledger.Admission(ctx, ownerID)
+	if err != nil || owner.Phase != "held" || owner.Origin != lifecycleRelistOrigin {
 		return err
 	}
-	if err := s.ledger.RestoreLifecycleState(ctx, requestID, ownerID, row, s.now().UnixMilli()); err != nil {
+	_, ev, err := s.CurrentHeldAnnouncement(ctx, ownerID)
+	if err != nil {
 		return err
 	}
-	s.signalFeed()
+	d, err := s.policy(ctx, Input{Event: ev, Origin: Promotion})
+	if err != nil {
+		return err
+	}
+	if d.Disposition != owner.Disposition {
+		return rejected("relisting disposition changed before revival")
+	}
+	if len(d.ArchiveSources) != 0 && !HasArchiveProof(ctx, s.HydrationStage(ev.ID), d.ArchiveSources) {
+		return repolifecycle.ErrIncompleteState
+	}
 	return nil
 }
 
@@ -150,13 +227,6 @@ func (s *Service) stageLifecycleRelist(ctx context.Context, in Input) (bool, err
 	if err != nil || !parked {
 		return false, err
 	}
-	cause, err := s.ledger.LifecycleParkCause(ctx, coord)
-	if errors.Is(err, sql.ErrNoRows) {
-		return false, nil
-	}
-	if err != nil {
-		return true, err
-	}
 	if err := validateHydrationAnnouncement(ev); err != nil {
 		return true, err
 	}
@@ -177,11 +247,11 @@ func (s *Service) stageLifecycleRelist(ctx context.Context, in Input) (bool, err
 	in.Event = copy
 	s.writer.Lock()
 	defer s.writer.Unlock()
-	prior, err := s.ledger.Admission(ctx, cause)
-	if err != nil {
-		return true, err
+	cutoff, err := s.ledger.LifecycleRevivalCutoff(ctx, coord)
+	if err != nil || !cutoff.Valid {
+		return false, err
 	}
-	if int64(ev.CreatedAt) <= prior.Created {
+	if int64(ev.CreatedAt) <= cutoff.Int64 {
 		return true, rejected("stale relisting announcement")
 	}
 	if _, err := s.ledger.Admission(ctx, ev.ID.Hex()); err == nil {
@@ -264,18 +334,11 @@ func (s *Service) submitNewLifecycleState(ctx context.Context, in Input) (handle
 	var candidate store.AdmissionRecord
 	var demand GitDemand
 	for _, coord := range coords {
-		cause, err := s.ledger.LifecycleParkCause(ctx, coord)
-		if errors.Is(err, sql.ErrNoRows) {
-			continue
-		}
+		cutoff, err := s.ledger.LifecycleRevivalCutoff(ctx, coord)
 		if err != nil {
 			return true, err
 		}
-		deleted, err := s.ledger.Admission(ctx, cause)
-		if err != nil {
-			return true, err
-		}
-		if int64(ev.CreatedAt) <= deleted.Created {
+		if !cutoff.Valid || int64(ev.CreatedAt) <= cutoff.Int64 {
 			continue
 		}
 		gen, visible, err := s.ledger.RepositoryVisibility(ctx, coord)
@@ -314,13 +377,11 @@ func (s *Service) submitNewLifecycleState(ctx context.Context, in Input) (handle
 func (s *Service) promoteLifecycleState(ctx context.Context, a store.AdmissionRecord) error {
 	s.writer.Lock()
 	defer s.writer.Unlock()
-	cause, err := s.ledger.LifecycleParkCause(ctx, a.Coordinate)
-	if errors.Is(err, sql.ErrNoRows) {
-		return nil
-	}
-	if err != nil {
+	cutoff, err := s.ledger.LifecycleRevivalCutoff(ctx, a.Coordinate)
+	if err != nil || !cutoff.Valid {
 		return err
 	}
+	cause := fmt.Sprintf("generation:%s:%d", a.Coordinate, a.Generation)
 	demand, ownerID, err := s.lifecycleGitDemand(ctx, a)
 	if err != nil {
 		return err
@@ -361,7 +422,7 @@ func (s *Service) PolicyQuery(ctx context.Context, f nostr.Filter, limit int) it
 	}
 }
 
-func WithLifecycleRollback(fn func(context.Context, string, nostr.Event) error) Option {
+func WithLifecycleRollback(fn func(context.Context, string, nostr.Event, func() error) error) Option {
 	return func(s *Service) { s.lifecycleRollback = fn }
 }
 
@@ -446,7 +507,9 @@ func (s *Service) rollbackLifecycle(ctx context.Context, request store.Admission
 		if newer {
 			continue
 		}
-		if err := s.installRetainedState(ctx, request.ID, owner.ID, row, ev); errors.Is(err, repolifecycle.ErrIncompleteState) {
+		if err := s.installRetainedState(ctx, request.ID, owner.ID, row, ev); errors.Is(err, ErrRejected) {
+			continue
+		} else if errors.Is(err, repolifecycle.ErrIncompleteState) {
 			err = s.ledger.QueueLifecycleRollback(ctx, row, store.PurgatoryEvent{Pubkey: ev.PubKey.Hex(), DTag: ev.Tags.GetD(), RepoPath: d.RepoPath, RequiredSHAs: purgatory.RequiredSHAs(&ev)}, time.UnixMilli(request.Received))
 			if err == nil {
 				s.signalFeed()

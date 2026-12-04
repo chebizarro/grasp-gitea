@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"strconv"
 )
 
 // LifecycleRequestWindows are absolute Unix millisecond deadlines. They are
@@ -184,8 +185,10 @@ func applyLifecycleSuppression(ctx context.Context, tx *sql.Tx, request Admissio
  AND NOT EXISTS (SELECT 1 FROM repo_lifecycle WHERE coordinate=? AND visibility<>'active')`, marker+":park:"+park.Coordinate+":", request.Received, park.Coordinate, park.Coordinate); err != nil {
 			return err
 		}
-		if _, err := tx.ExecContext(ctx, `INSERT INTO repo_lifecycle(coordinate,generation,visibility,disposition) VALUES(?,1,'parked','')
- ON CONFLICT(coordinate) DO UPDATE SET visibility='parked',generation=generation+1 WHERE visibility<>'parked'`, park.Coordinate); err != nil {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO repo_lifecycle(coordinate,generation,visibility,disposition,revival_cutoff)
+	SELECT ?,1,'parked','',MAX(?,created_at) FROM repo_admission WHERE event_id=?
+	ON CONFLICT(coordinate) DO UPDATE SET visibility='parked',generation=generation+1,
+	revival_cutoff=MAX(COALESCE(repo_lifecycle.revival_cutoff,excluded.revival_cutoff),excluded.revival_cutoff)`, park.Coordinate, request.Created, park.AnchorID); err != nil {
 			return err
 		}
 	}
@@ -203,7 +206,7 @@ type LifecycleCandidate struct {
 const lifecycleGateSQL = `SELECT gate.request_id
  FROM repo_tombstones gate JOIN repo_tombstones life
  ON life.type='request-retain' AND life.request_id=gate.request_id AND life.author=gate.author AND life.target=gate.request_id
- JOIN repo_admission a ON a.event_id=gate.request_id
+ JOIN repo_admission a ON a.event_id=gate.request_id AND a.phase IN ('active','intent')
  WHERE gate.author=? AND gate.expires_at>? AND gate.request_id<>? AND
  ((gate.type='event' AND gate.target=? AND ? NOT IN (5,62))
   OR (gate.type='address' AND gate.target=? AND gate.cutoff>=?)
@@ -212,13 +215,13 @@ const lifecycleGateSQL = `SELECT gate.request_id
 
 // LifecycleGate reports a matching live gate without extending its lifetime.
 // UseLifecycleGate repeats the lookup in the immediate transaction to credit it.
-func (s *SQLiteStore) LifecycleGate(ctx context.Context, c LifecycleCandidate, now int64) (bool, error) {
+func (s *SQLiteStore) LifecycleGate(ctx context.Context, c LifecycleCandidate, now int64) (string, error) {
 	var requestID string
 	err := s.db.QueryRowContext(ctx, lifecycleGateSQL, c.Author, now, c.ID, c.ID, c.Kind, c.Address, c.Created, c.Author).Scan(&requestID)
 	if errors.Is(err, sql.ErrNoRows) {
-		return false, nil
+		return "", nil
 	}
-	return err == nil, err
+	return requestID, err
 }
 
 // UseLifecycleGate deterministically credits only one sufficient request and
@@ -239,8 +242,21 @@ func (s *SQLiteStore) UseLifecycleGate(ctx context.Context, c LifecycleCandidate
 	if err != nil {
 		return "", err
 	}
+	var wasUnserved bool
+	if err := tx.QueryRowContext(ctx, `SELECT expires_at<=? FROM repo_tombstones WHERE request_id=? AND author=? AND type='request-serve'`, now, requestID, c.Author).Scan(&wasUnserved); err != nil {
+		return "", err
+	}
 	if err := renewLifecycleWindow(ctx, tx, requestID, c.Author, used); err != nil {
 		return "", err
+	}
+	if wasUnserved {
+		if _, err := tx.ExecContext(ctx, `UPDATE repo_event_index SET visible=TRUE WHERE event_id=?`, requestID); err != nil {
+			return "", err
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT INTO repo_feed(transition_id,coordinate,event_id,visible,recorded_at)
+ SELECT ?,coordinate,event_id,TRUE,? FROM repo_admission WHERE event_id=? AND phase='active' ON CONFLICT(transition_id) DO NOTHING`, "lifecycle-request-visible:"+requestID+":"+strconv.FormatInt(now, 10), now, requestID); err != nil {
+			return "", err
+		}
 	}
 	if err := tx.Commit(); err != nil {
 		return "", err

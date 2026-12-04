@@ -302,6 +302,8 @@ func startEmbeddedRelay(ctx context.Context, cfg config.Config, policies *policy
 		}
 		lifecycleOptions = append(lifecycleOptions, repoadmission.WithLifecycle(life, cfg.GRASPHoldingRetention), repoadmission.WithLifecycleArchive(provision.ArchiveLifecyclePlacement), repoadmission.WithLifecycleRollback(provision.RollbackLifecycleState), repoadmission.WithLifecycleArchiveExpiry(func(path string) error {
 			return repolifecycle.RemoveArchive(filepath.Dir(cfg.DBPath), path)
+		}), repoadmission.WithLifecycleArchiveError(func(err error) {
+			logger.Warn("repository lifecycle transition remains parked", "error", err)
 		}))
 	}
 	admission = repoadmission.New(repoStore, db, rules.Evaluate, func(c nostrauthz.RepositoryCoordinate, fn func() error) error {
@@ -324,6 +326,9 @@ func startEmbeddedRelay(ctx context.Context, cfg config.Config, policies *policy
 		db.Close()
 		repoStore.Close()
 		return "", nil, nil, nil, fmt.Errorf("recover admission: %w", err)
+	}
+	if err := provision.RecoverLifecycleQuiesce(ctx); err != nil {
+		logger.Warn("recover lifecycle Git write fence", "error", err)
 	}
 	if err := admission.ExpireLifecycleRequests(ctx); err != nil {
 		db.Close()
@@ -376,6 +381,9 @@ func startEmbeddedRelay(ctx context.Context, cfg config.Config, policies *policy
 				}
 			}
 			if cfg.GRASPLifecycleEnabled {
+				if err := provision.RecoverLifecycleQuiesce(workerCtx); err != nil && workerCtx.Err() == nil {
+					logger.Warn("recover lifecycle Git write fence", "error", err)
+				}
 				if err := admission.ExpireLifecycleRequests(workerCtx); err != nil && workerCtx.Err() == nil {
 					logger.Warn("expire lifecycle requests", "error", err)
 				}

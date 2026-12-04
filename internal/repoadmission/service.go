@@ -71,8 +71,11 @@ type Service struct {
 	lifecycle              *repolifecycle.Service
 	lifecycleHolding       time.Duration
 	lifecycleArchive       func(context.Context, store.LifecycleHeldRecord) error
-	lifecycleRollback      func(context.Context, string, nostr.Event) error
+	lifecycleRollback      func(context.Context, string, nostr.Event, func() error) error
 	lifecycleRemoveArchive func(string) error
+	lifecycleArchiveMu     sync.Mutex
+	lifecycleArchived      sync.Map
+	lifecycleArchiveError  func(error)
 	mailboxEligible        func(context.Context, nostrauthz.RepositoryCoordinate) bool
 	ledger                 *store.SQLiteStore
 	backend                Backend
@@ -801,6 +804,9 @@ func (s *Service) recoverOne(ctx context.Context, a store.AdmissionRecord) (bool
 	if err := s.announcementTransition(a.Kind, func() error { return s.ledger.FinishAdmission(ctx, a, a.Origin == string(historical)) }); err != nil {
 		return false, err
 	}
+	if lifecycleKind(ev.Kind) {
+		s.clearLifecycleArchiveKeys(a.ID)
+	}
 	s.blocked = false
 	s.signalFeed()
 	if err := s.at("finalize"); err != nil {
@@ -819,6 +825,9 @@ func (s *Service) hasRaw(id nostr.ID) bool {
 }
 
 func (s *Service) Recover(ctx context.Context) error {
+	if err := s.prepareLifecycleArchives(ctx); err != nil {
+		return err
+	}
 	s.writer.Lock()
 	events, err := s.recoverPending(ctx)
 	s.writer.Unlock()
@@ -842,7 +851,7 @@ func (s *Service) recoverPending(ctx context.Context) ([]nostr.Event, error) {
 	var recovered []nostr.Event
 	for _, a := range intents {
 		accepted, err := s.finishDurable(ctx, a)
-		if errors.Is(err, ErrRejected) || errors.Is(err, errArchiveTransitionPending) {
+		if errors.Is(err, ErrRejected) || errors.Is(err, errArchiveTransitionPending) || errors.Is(err, errLifecycleArchivePending) || errors.Is(err, errLifecycleGitPending) {
 			continue
 		}
 		if err != nil {

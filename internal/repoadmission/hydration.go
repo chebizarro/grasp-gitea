@@ -319,7 +319,7 @@ type GitDemand struct {
 // not a publication decision or permission to install at the returned path.
 func (s *Service) CurrentGitDemand(ctx context.Context, a store.AdmissionRecord) (GitDemand, error) {
 	if a.Origin == lifecycleRelistOrigin {
-		return GitDemand{}, rejected("parked announcement requires an authorized state before Git revival")
+		return s.lifecycleRelistDemand(ctx, a)
 	}
 	if a.Origin == lifecycleRevivalOrigin {
 		demand, _, err := s.lifecycleGitDemand(ctx, a)

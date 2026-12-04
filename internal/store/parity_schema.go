@@ -45,5 +45,8 @@ func migrateSQLiteParity(db *sql.DB) error {
 	if err := migrateAdmissionColumns(ctx, tx); err != nil {
 		return err
 	}
+	if err := ensureSQLiteColumn(tx, "repo_lifecycle", "revival_cutoff", "BIGINT"); err != nil {
+		return fmt.Errorf("ensure lifecycle revival cutoff: %w", err)
+	}
 	return tx.Commit()
 }

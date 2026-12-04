@@ -9,6 +9,42 @@ import (
 	"time"
 )
 
+func TestLifecycleRevivalCutoffUpgradesExistingSQLite(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "legacy.db")
+	prior, err := sql.Open("sqlite3", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := prior.Exec(`CREATE TABLE repo_lifecycle(coordinate TEXT PRIMARY KEY,generation BIGINT NOT NULL DEFAULT 0,
+ visibility TEXT NOT NULL,disposition TEXT NOT NULL,active_announcement_id TEXT,active_state_id TEXT);
+ INSERT INTO repo_lifecycle(coordinate,generation,visibility,disposition) VALUES('legacy',7,'parked','listed')`); err != nil {
+		prior.Close()
+		t.Fatal(err)
+	}
+	if err := prior.Close(); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		st, err := Open(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cutoff, err := st.LifecycleRevivalCutoff(ctx, "legacy")
+		if err != nil || cutoff.Valid {
+			st.Close()
+			t.Fatalf("legacy NULL cutoff: %v, %v", cutoff, err)
+		}
+		if generation, visible, err := st.RepositoryVisibility(ctx, "legacy"); err != nil || visible || generation != 7 {
+			st.Close()
+			t.Fatalf("legacy row changed: %d %v %v", generation, visible, err)
+		}
+		if err := st.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
 func TestLifecycleIntentDeadlinesSurviveRestart(t *testing.T) {
 	ctx := context.Background()
 	path := filepath.Join(t.TempDir(), "lifecycle.db")

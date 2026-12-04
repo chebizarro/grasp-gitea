@@ -19,7 +19,7 @@ func (s *SQLiteStore) WriteAdmissionWithHistory(ctx context.Context, a Admission
 
 // RestoreLifecycleState publishes the already-installed state and reopens
 // its currently admitted owner view. It cannot restore a held direct target.
-func (s *SQLiteStore) RestoreLifecycleState(ctx context.Context, requestID, ownerID string, state AdmissionRecord, now int64) (err error) {
+func (s *SQLiteStore) RestoreLifecycleState(ctx context.Context, requestID, ownerID string, state AdmissionRecord, generation, now int64) (err error) {
 	defer func() { err = retryableAdmissionStorage(err) }()
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -28,13 +28,14 @@ func (s *SQLiteStore) RestoreLifecycleState(ctx context.Context, requestID, owne
 	defer tx.Rollback()
 	var activeState sql.NullString
 	var visibility string
-	if err := tx.QueryRowContext(ctx, `SELECT visibility,active_state_id FROM repo_lifecycle WHERE coordinate=?`, state.Coordinate).Scan(&visibility, &activeState); err != nil {
+	var currentGeneration int64
+	if err := tx.QueryRowContext(ctx, `SELECT visibility,active_state_id,generation FROM repo_lifecycle WHERE coordinate=?`, state.Coordinate).Scan(&visibility, &activeState, &currentGeneration); err != nil {
 		return err
 	}
 	if visibility == "active" && activeState.String == state.ID {
 		return nil
 	}
-	if visibility != "parked" {
+	if visibility != "parked" || currentGeneration != generation {
 		return errors.New("rollback coordinate is not parked")
 	}
 	owner, err := scanAdmission(tx.QueryRowContext(ctx, `SELECT `+admissionFields+` FROM repo_admission WHERE event_id=? AND coordinate=? AND kind=30617`, ownerID, state.Coordinate))

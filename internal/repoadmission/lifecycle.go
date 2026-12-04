@@ -7,10 +7,13 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strings"
 	"time"
 
 	"fiatjaf.com/nostr"
+	"fiatjaf.com/nostr/eventstore"
 	"github.com/sharegap/grasp-gitea/internal/nostrauthz"
+	"github.com/sharegap/grasp-gitea/internal/nostrverify"
 	"github.com/sharegap/grasp-gitea/internal/repolifecycle"
 	"github.com/sharegap/grasp-gitea/internal/store"
 )
@@ -31,6 +34,15 @@ func lifecycleKind(kind nostr.Kind) bool {
 	return kind == repolifecycle.KindDeletion || kind == repolifecycle.KindVanish
 }
 
+// BroadcastLifecycleTransition delivers newly visible signed events only
+// after the durable feed consumer has rechecked visibility.
+func (s *Service) BroadcastLifecycleTransition(_ context.Context, item FeedItem) error {
+	if s.lifecycle != nil && s.broadcast != nil && item.Visible && (strings.HasPrefix(item.TransitionID, "lifecycle-rollback:") || strings.HasPrefix(item.TransitionID, "lifecycle-request-visible:")) {
+		s.broadcast(item.Event)
+	}
+	return nil
+}
+
 func lifecycleCandidate(ev nostr.Event) store.LifecycleCandidate {
 	return store.LifecycleCandidate{Author: ev.PubKey.Hex(), ID: ev.ID.Hex(), Address: repolifecycle.WireAddress(ev), Kind: int(ev.Kind), Created: int64(ev.CreatedAt)}
 }
@@ -40,21 +52,154 @@ func (s *Service) lifecycleGate(ctx context.Context, ev nostr.Event, use bool) e
 		return nil
 	}
 	candidate := lifecycleCandidate(ev)
-	matched, err := s.ledger.LifecycleGate(ctx, candidate, s.now().UnixMilli())
-	if err != nil || !matched {
+	now := s.now().UnixMilli()
+	matched, err := s.ledger.LifecycleGate(ctx, candidate, now)
+	if err != nil || matched == "" {
 		return err
 	}
 	if use {
 		serve, retain := s.lifecycle.Deadlines(true)
-		id, err := s.ledger.UseLifecycleGate(ctx, candidate, s.now().UnixMilli(), store.LifecycleRequestWindows{ServedUntil: serve, RetainUntil: retain})
+		// Restore exact bytes while the request is still unserved; a crash
+		// before renewal leaves the copy invisible and safely removable.
+		if err := s.restoreLifecycleRequestBytes(ctx, matched); err != nil {
+			return err
+		}
+		id, err := s.ledger.UseLifecycleGate(ctx, candidate, now, store.LifecycleRequestWindows{ServedUntil: serve, RetainUntil: retain})
 		if err != nil || id == "" {
 			return err
 		}
+		s.signalFeed()
 	}
 	return rejected("blocked: lifecycle tombstone")
 }
 
-func (s *Service) submitLifecycle(ctx context.Context, in Input) (accepted bool, err error) {
+func (s *Service) restoreLifecycleRequestBytes(ctx context.Context, rawID string) error {
+	id, err := nostr.IDFromHex(rawID)
+	if err != nil {
+		return err
+	}
+	if s.hasRaw(id) {
+		return nil
+	}
+	a, err := s.ledger.Admission(ctx, rawID)
+	if err != nil {
+		return err
+	}
+	if a.Phase != "active" {
+		return nil
+	} // Pending intent will publish its own bytes.
+	var ev nostr.Event
+	if err := json.Unmarshal(a.Raw, &ev); err != nil {
+		return err
+	}
+	if ev.ID != id || !lifecycleKind(ev.Kind) {
+		return errors.New("invalid lifecycle request journal identity")
+	}
+	if err := nostrverify.ValidateEventIDAndSignature(&ev); err != nil {
+		return err
+	}
+	if err := s.backend.SaveEvent(ev); err != nil && !errors.Is(err, eventstore.ErrDupEvent) {
+		return err
+	}
+	if !s.hasRaw(id) {
+		return errors.New("lifecycle request copy not restored")
+	}
+	return nil
+}
+
+type lifecycleArchiveKey struct{ request, path string }
+
+func (s *Service) clearLifecycleArchiveKeys(id string) {
+	s.lifecycleArchived.Range(func(key, value any) bool {
+		if key.(lifecycleArchiveKey).request == id {
+			s.lifecycleArchived.Delete(key)
+		}
+		return true
+	})
+}
+
+var errLifecycleArchivePending = errors.New("repository lifecycle archive is pending")
+var errLifecycleGitPending = errors.New("repository lifecycle Git transition is pending")
+
+func WithLifecycleArchiveError(report func(error)) Option {
+	return func(s *Service) { s.lifecycleArchiveError = report }
+}
+
+func (s *Service) prepareLifecycleArchives(ctx context.Context) error {
+	if s.lifecycle == nil {
+		return nil
+	}
+	intents, err := s.ledger.AdmissionIntents(ctx)
+	if err != nil {
+		return err
+	}
+	for _, a := range intents {
+		if !lifecycleKind(nostr.Kind(a.Kind)) {
+			continue
+		}
+		if err := s.prepareLifecycleArchive(ctx, a.ID); err != nil && s.lifecycleArchiveError != nil {
+			s.lifecycleArchiveError(err)
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// Slow filesystem work is serialized separately, never under the relay writer.
+// A restart rechecks physical artifacts by replaying the idempotent callback.
+func (s *Service) prepareLifecycleArchive(ctx context.Context, id string) error {
+	s.lifecycleArchiveMu.Lock()
+	defer s.lifecycleArchiveMu.Unlock()
+	a, err := s.ledger.Admission(ctx, id)
+	if err != nil || a.Phase != "intent" {
+		return err
+	}
+	held, err := s.ledger.LifecycleHeldForRequest(ctx, id)
+	if err != nil {
+		return err
+	}
+	for _, target := range held {
+		if target.ArchivePath == "" {
+			continue
+		}
+		if _, ok := s.lifecycleArchived.Load(lifecycleArchiveKey{id, target.ArchivePath}); ok {
+			continue
+		}
+		if s.lifecycleArchive == nil {
+			return errLifecycleArchivePending
+		}
+		if err := s.lifecycleArchive(ctx, target); err != nil {
+			return fmt.Errorf("archive lifecycle placement %s: %w", target.Coordinate, err)
+		}
+		if err := s.at("lifecycle-archive"); err != nil {
+			return err
+		}
+		s.lifecycleArchived.Store(lifecycleArchiveKey{id, target.ArchivePath}, true)
+	}
+	return nil
+}
+
+func (s *Service) submitLifecycle(ctx context.Context, in Input) (bool, error) {
+	accepted, err := s.journalLifecycle(ctx, in)
+	if !errors.Is(err, errLifecycleArchivePending) {
+		return accepted, err
+	}
+	id := in.Event.ID.Hex()
+	if err := s.prepareLifecycleArchive(ctx, id); err != nil {
+		return false, err
+	}
+	s.writer.Lock()
+	defer s.writer.Unlock()
+	a, err := s.ledger.Admission(ctx, id)
+	if err != nil {
+		return false, err
+	}
+	return s.finishDurable(ctx, a)
+}
+
+func (s *Service) journalLifecycle(ctx context.Context, in Input) (accepted bool, err error) {
 	var recovered []nostr.Event
 	defer func() { s.broadcastRecovered(recovered) }()
 	d, err := s.Evaluate(ctx, in)
@@ -225,6 +370,24 @@ func (s *Service) ExpireLifecycleRequests(ctx context.Context) error {
 	}
 	s.writer.Lock()
 	defer s.writer.Unlock()
+	unserved, err := s.ledger.UnservedLifecycleRequests(ctx, s.now().UnixMilli(), s.lifecycle.Enforcing(), 128)
+	if err != nil {
+		return err
+	}
+	for _, raw := range unserved {
+		id, err := nostr.IDFromHex(raw)
+		if err != nil {
+			return err
+		}
+		if s.hasRaw(id) {
+			if err := s.backend.DeleteEvent(id); err != nil {
+				return err
+			}
+		}
+		if err := s.ledger.MarkLifecycleUnserved(ctx, raw); err != nil {
+			return err
+		}
+	}
 	held, err := s.ledger.ExpiredLifecycleHolding(ctx, s.now().UnixMilli(), 128)
 	if err != nil {
 		return err
@@ -273,16 +436,12 @@ func (s *Service) finishLifecycle(ctx context.Context, a store.AdmissionRecord, 
 	}
 	for _, target := range held {
 		if target.ArchivePath != "" {
-			if s.lifecycleArchive == nil {
-				return errors.New("cannot finalize incomplete lifecycle archive")
-			}
-			if err := s.lifecycleArchive(ctx, target); err != nil {
-				return err
-			}
-			if err := s.at("lifecycle-archive"); err != nil {
-				return err
+			if _, ok := s.lifecycleArchived.Load(lifecycleArchiveKey{a.ID, target.ArchivePath}); !ok {
+				return errLifecycleArchivePending
 			}
 		}
+	}
+	for _, target := range held {
 		if target.Phase != "holding" {
 			continue
 		}

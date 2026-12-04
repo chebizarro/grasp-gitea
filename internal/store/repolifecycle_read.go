@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"database/sql"
+	"errors"
 )
 
 // LifecycleHeldCandidates filters the durable Git hold ledger instead of
@@ -31,6 +32,23 @@ func scanLifecycleRecords(rows *sql.Rows) ([]AdmissionRecord, error) {
 
 // LifecycleParkedCoordinates finds candidate hosted placements for a signed
 // state d tag. The caller still has to resolve signer authority.
+func (s *SQLiteStore) LifecycleReopenedCoordinates(ctx context.Context) ([]string, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT coordinate FROM repo_lifecycle WHERE visibility='active' AND revival_cutoff IS NOT NULL AND active_state_id IS NOT NULL`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []string
+	for rows.Next() {
+		var coord string
+		if err := rows.Scan(&coord); err != nil {
+			return nil, err
+		}
+		out = append(out, coord)
+	}
+	return out, rows.Err()
+}
+
 func (s *SQLiteStore) LifecycleParkedCoordinates(ctx context.Context, identifier string, limit int) ([]string, error) {
 	rows, err := s.db.QueryContext(ctx, `SELECT l.coordinate FROM repo_lifecycle l JOIN mappings m ON l.coordinate='30617:'||m.pubkey||':'||m.repo_id
  WHERE l.visibility='parked' AND m.repo_id=? AND NOT m.migrating ORDER BY l.coordinate LIMIT ?`, identifier, limit)
@@ -49,14 +67,18 @@ func (s *SQLiteStore) LifecycleParkedCoordinates(ctx context.Context, identifier
 	return result, rows.Err()
 }
 
-// LifecycleParkCause returns the finalized suppression journal owner. A
-// hydration result cannot reopen a view while removal is unfinished.
-func (s *SQLiteStore) LifecycleParkCause(ctx context.Context, coordinate string) (string, error) {
-	var id string
-	err := s.db.QueryRowContext(ctx, `SELECT a.event_id FROM repo_holding h JOIN repo_admission a ON h.reason='lifecycle:'||a.event_id
- JOIN repo_lifecycle l ON l.coordinate=h.coordinate WHERE h.coordinate=? AND h.archive_path IS NOT NULL AND a.phase='active' AND l.visibility='parked'
- ORDER BY h.parked_at DESC,h.event_id LIMIT 1`, coordinate).Scan(&id)
-	return id, err
+// LifecycleRevivalCutoff is a wire timestamp, independent of request, archive,
+// and payload retention. NULL is not equivalent to a recorded timestamp of zero.
+// No cutoff is returned while a suppression affecting this placement is unfinished.
+func (s *SQLiteStore) LifecycleRevivalCutoff(ctx context.Context, coordinate string) (sql.NullInt64, error) {
+	var cutoff sql.NullInt64
+	err := s.db.QueryRowContext(ctx, `SELECT revival_cutoff FROM repo_lifecycle l WHERE coordinate=? AND visibility='parked'
+ AND NOT EXISTS (SELECT 1 FROM repo_holding h JOIN repo_admission a ON h.reason='lifecycle:'||a.event_id
+ WHERE h.coordinate=l.coordinate AND h.archive_path IS NOT NULL AND a.phase='intent')`, coordinate).Scan(&cutoff)
+	if errors.Is(err, sql.ErrNoRows) {
+		err = nil
+	}
+	return cutoff, err
 }
 
 // LifecycleActiveAnnouncement returns the admitted owner announcement even
@@ -89,6 +111,29 @@ func (s *SQLiteStore) LifecycleHeldForRequest(ctx context.Context, requestID str
 		held = append(held, r)
 	}
 	return held, rows.Err()
+}
+
+func (s *SQLiteStore) UnservedLifecycleRequests(ctx context.Context, now int64, enforcing bool, limit int) ([]string, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT t.request_id FROM repo_tombstones t JOIN repo_admission a ON a.event_id=t.request_id JOIN repo_event_index i ON i.event_id=a.event_id
+ WHERE t.type='request-serve' AND t.expires_at<=? AND (t.cutoff=0 OR ?) AND a.phase='active' AND i.visible ORDER BY t.expires_at,t.request_id LIMIT ?`, now, enforcing, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var ids []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		ids = append(ids, id)
+	}
+	return ids, rows.Err()
+}
+
+func (s *SQLiteStore) MarkLifecycleUnserved(ctx context.Context, id string) error {
+	_, err := s.db.ExecContext(ctx, `UPDATE repo_event_index SET visible=FALSE WHERE event_id=?`, id)
+	return err
 }
 
 // ExpiredLifecycleRequests only returns finalized records. Pending suppression

@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"database/sql"
 	"errors"
+	"os"
 	"path/filepath"
 
 	"fiatjaf.com/nostr"
@@ -19,7 +20,7 @@ import (
 // so never wait for a placement lock: a placement owner may itself be waiting
 // for that writer. An unavailable placement leaves the existing intent parked.
 func (s *Service) ArchiveLifecyclePlacement(ctx context.Context, r store.LifecycleHeldRecord) error {
-	return s.withQuiescedLifecyclePlacement(ctx, r.Coordinate, func(path string, _ int64) error {
+	return s.withQuiescedLifecyclePlacement(ctx, r.Coordinate, false, func(path string, _ int64) error {
 		if path == "" {
 			return nil
 		} // No physical placement was provisioned.
@@ -27,8 +28,8 @@ func (s *Service) ArchiveLifecyclePlacement(ctx context.Context, r store.Lifecyc
 	})
 }
 
-func (s *Service) RollbackLifecycleState(ctx context.Context, coordinate string, ev nostr.Event) error {
-	return s.withQuiescedLifecyclePlacement(ctx, coordinate, func(path string, id int64) error {
+func (s *Service) RollbackLifecycleState(ctx context.Context, coordinate string, ev nostr.Event, finalize func() error) error {
+	return s.withQuiescedLifecyclePlacement(ctx, coordinate, true, func(path string, id int64) error {
 		if path == "" {
 			return repolifecycle.ErrIncompleteState
 		}
@@ -36,11 +37,14 @@ func (s *Service) RollbackLifecycleState(ctx context.Context, coordinate string,
 		if err != nil {
 			return err
 		}
-		return repolifecycle.ReconcileParkedRefs(ctx, path, ev, heads)
+		if err := repolifecycle.ReconcileParkedRefs(ctx, path, ev, heads); err != nil {
+			return err
+		}
+		return finalize()
 	})
 }
 
-func (s *Service) withQuiescedLifecyclePlacement(ctx context.Context, coordinate string, fn func(string, int64) error) error {
+func (s *Service) withQuiescedLifecyclePlacement(ctx context.Context, coordinate string, reopening bool, fn func(string, int64) error) error {
 	coord, err := nostrauthz.ParseRepositoryCoordinate(coordinate)
 	if err != nil {
 		return err
@@ -70,13 +74,18 @@ func (s *Service) withQuiescedLifecyclePlacement(ctx context.Context, coordinate
 	if name == "" {
 		name = m.RepoID
 	}
+	repo := filepath.Join(s.cfg.GiteaRepositoriesDir, m.Owner, name+".git")
+	if reopening {
+		if err := writeLifecycleQuiesceReceipt(repo); err != nil {
+			return err
+		}
+	}
 	if err := s.installer.QuiesceAt(m.Owner, name, npub, coord.RepoID); err != nil {
 		return err
 	}
 	if err := s.installer.CheckQuiescentAt(m.Owner, name); err != nil {
 		return err
 	}
-	repo := filepath.Join(s.cfg.GiteaRepositoriesDir, m.Owner, name+".git")
 	if err := s.installer.VerifyMigrationAt(m.Owner, name, npub, coord.RepoID); err != nil {
 		return err
 	}
@@ -87,5 +96,97 @@ func (s *Service) withQuiescedLifecyclePlacement(ctx context.Context, coordinate
 	if err := s.installer.UnquiesceAt(m.Owner, name); err != nil {
 		return err
 	}
+	if reopening {
+		if err := removeLifecycleQuiesceReceipt(repo); err != nil {
+			return err
+		}
+	}
 	return opErr
+}
+
+const lifecycleQuiesceReceipt = ".grasp-lifecycle-quiesce"
+
+func writeLifecycleQuiesceReceipt(repo string) error {
+	f, err := os.OpenFile(filepath.Join(repo, lifecycleQuiesceReceipt), os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+	if errors.Is(err, os.ErrExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if err := errors.Join(f.Sync(), f.Close()); err != nil {
+		return err
+	}
+	return syncLifecycleRepoDir(repo)
+}
+
+func removeLifecycleQuiesceReceipt(repo string) error {
+	err := os.Remove(filepath.Join(repo, lifecycleQuiesceReceipt))
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	return syncLifecycleRepoDir(repo)
+}
+
+func syncLifecycleRepoDir(repo string) error {
+	d, err := os.Open(repo)
+	if err != nil {
+		return err
+	}
+	return errors.Join(d.Sync(), d.Close())
+}
+
+// RecoverLifecycleQuiesce clears only bridge-owned revival markers after
+// SQLite has made the installed view active. Parked views remain fenced.
+func (s *Service) RecoverLifecycleQuiesce(ctx context.Context) error {
+	coordinates, err := s.store.LifecycleReopenedCoordinates(ctx)
+	if err != nil {
+		return err
+	}
+	var failures error
+	for _, raw := range coordinates {
+		c, err := nostrauthz.ParseRepositoryCoordinate(raw)
+		if err != nil {
+			return err
+		}
+		pk, err := nostr.PubKeyFromHex(c.OwnerPubkey)
+		if err != nil {
+			return err
+		}
+		err = s.WithRepositoryPlacement(pk, c.RepoID, func() error {
+			_, visible, err := s.store.RepositoryVisibility(ctx, raw)
+			if err != nil || !visible {
+				return err
+			}
+			m, err := s.store.GetMapping(ctx, nip19.EncodeNpub(pk), c.RepoID)
+			if errors.Is(err, sql.ErrNoRows) {
+				return nil
+			}
+			if err != nil {
+				return err
+			}
+			if m.Migrating {
+				return nil
+			}
+			name := m.RepoName
+			if name == "" {
+				name = m.RepoID
+			}
+			repo := filepath.Join(s.cfg.GiteaRepositoriesDir, m.Owner, name+".git")
+			if _, err := os.Stat(filepath.Join(repo, lifecycleQuiesceReceipt)); errors.Is(err, os.ErrNotExist) {
+				return nil
+			} else if err != nil {
+				return err
+			}
+			if err := s.installer.UnquiesceAt(m.Owner, name); err != nil {
+				return err
+			}
+			return removeLifecycleQuiesceReceipt(repo)
+		})
+		failures = errors.Join(failures, err)
+	}
+	return failures
 }
