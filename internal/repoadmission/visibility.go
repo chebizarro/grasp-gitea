@@ -2,7 +2,9 @@ package repoadmission
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
+	"errors"
 	"iter"
 	"time"
 
@@ -22,6 +24,18 @@ func expired(ev nostr.Event, now time.Time) bool {
 func (s *Service) Visible(ctx context.Context, ev nostr.Event) (string, bool, error) {
 	if expired(ev, s.now()) {
 		return "", false, nil
+	}
+	if lifecycleKind(ev.Kind) {
+		if s.lifecycle == nil {
+			return "", false, nil
+		}
+		w, err := s.ledger.LifecycleWindows(ctx, ev.ID.Hex(), ev.PubKey.Hex())
+		if errors.Is(err, sql.ErrNoRows) {
+			return "", false, nil
+		}
+		if err != nil || (w.ServedUntil <= s.now().UnixMilli() && (s.lifecycle.Enforcing() || !w.Used)) {
+			return "", false, err
+		}
 	}
 	return s.ledger.AdmissionVisibility(ctx, ev.ID.Hex())
 }

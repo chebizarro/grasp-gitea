@@ -163,6 +163,9 @@ func RequireGuardedRepositoryIngress(cfg config.Config, enabled bool) error {
 	if !enabled && cfg.GRASP08Enabled {
 		return errors.New("full_proxy.enabled is required for GRASP-08 private ingress")
 	}
+	if !enabled && cfg.GRASPLifecycleEnabled {
+		return errors.New("full_proxy.enabled (GITEA_FULL_PROXY_ENABLED=true) is required for repository lifecycle: native Gitea ingress would bypass parked repository visibility")
+	}
 	if !enabled && cfg.GRASP05Enabled {
 		return errors.New("full_proxy.enabled is required for GRASP-05 read-only repository administration")
 	}

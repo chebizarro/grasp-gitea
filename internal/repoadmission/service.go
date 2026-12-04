@@ -22,6 +22,7 @@ import (
 	"github.com/sharegap/grasp-gitea/internal/nostrauthz"
 	"github.com/sharegap/grasp-gitea/internal/nostrverify"
 	"github.com/sharegap/grasp-gitea/internal/purgatory"
+	"github.com/sharegap/grasp-gitea/internal/repolifecycle"
 	"github.com/sharegap/grasp-gitea/internal/store"
 )
 
@@ -67,17 +68,26 @@ type Policy func(context.Context, Input) (Decision, error)
 type PlacementGate func(nostrauthz.RepositoryCoordinate, func() error) error
 
 type Service struct {
-	mailboxEligible   func(context.Context, nostrauthz.RepositoryCoordinate) bool
-	ledger            *store.SQLiteStore
-	backend           Backend
-	policy            Policy
-	placement         PlacementGate
-	objectType        func(context.Context, string, string) string
-	hydration         bool
-	staging           string
-	archiveTransition func(context.Context, store.AdmissionRecord) error
-	archiveReserve    func(context.Context, string, string, string, bool) error
-	now               func() time.Time
+	lifecycle              *repolifecycle.Service
+	lifecycleHolding       time.Duration
+	lifecycleArchive       func(context.Context, store.LifecycleHeldRecord) error
+	lifecyclePRRetire      func(context.Context, store.LifecycleHeldRecord) error
+	lifecycleRollback      func(context.Context, string, nostr.Event, func() error) error
+	lifecycleRemoveArchive func(string) error
+	lifecycleArchiveMu     sync.Mutex
+	lifecycleArchived      sync.Map
+	lifecycleArchiveError  func(error)
+	mailboxEligible        func(context.Context, nostrauthz.RepositoryCoordinate) bool
+	ledger                 *store.SQLiteStore
+	backend                Backend
+	policy                 Policy
+	placement              PlacementGate
+	objectType             func(context.Context, string, string) string
+	hydration              bool
+	staging                string
+	archiveTransition      func(context.Context, store.AdmissionRecord) error
+	archiveReserve         func(context.Context, string, string, string, bool) error
+	now                    func() time.Time
 	// LMDB has one designated writer. Wire replacements may span more than
 	// one admitted repository coordinate, so the journal also serializes them.
 	writer                       sync.Mutex
@@ -257,7 +267,7 @@ func (s *Service) evaluatePolicy(ctx context.Context, in Input) (Decision, error
 	if err != nil {
 		return Decision{}, err
 	}
-	if in.Event.Kind == 5 || in.Event.Kind == 62 || in.Event.Kind.IsEphemeral() {
+	if (lifecycleKind(in.Event.Kind) && s.lifecycle == nil) || in.Event.Kind.IsEphemeral() {
 		return Decision{}, rejected("blocked: event kind requires a dedicated policy")
 	}
 	d.input = in
@@ -409,6 +419,23 @@ func (s *Service) Submit(ctx context.Context, in Input) (bool, error) {
 	if err := nostrverify.ValidateEventIDAndSignature(&in.Event); err != nil {
 		return false, err
 	}
+	if s.lifecycle != nil {
+		s.writer.Lock()
+		err := s.lifecycleGate(ctx, in.Event, true)
+		s.writer.Unlock()
+		if err != nil {
+			return false, err
+		}
+	}
+	if s.lifecycle != nil && lifecycleKind(in.Event.Kind) {
+		return s.submitLifecycle(ctx, in)
+	}
+	if staged, err := s.stageLifecycleRelist(ctx, in); staged || err != nil {
+		return false, err
+	}
+	if staged, err := s.submitNewLifecycleState(ctx, in); staged || err != nil {
+		return false, err
+	}
 	// Active duplicates never re-run the policy or enter the feed twice.
 	a, err := s.ledger.Admission(ctx, in.Event.ID.Hex())
 	if err == nil && a.Phase == "expired" && s.hydration {
@@ -488,6 +515,9 @@ func (s *Service) Commit(ctx context.Context, decision Decision) (accepted bool,
 			if pending {
 				return prerequisite("blocked: native archive transition pending")
 			}
+		}
+		if err := s.lifecycleGate(ctx, decision.input.Event, true); err != nil {
+			return err
 		}
 		d, err := s.evaluatePolicy(ctx, decision.input)
 		if err != nil {
@@ -638,7 +668,12 @@ func (s *Service) commit(ctx context.Context, d Decision) (bool, error) {
 	if d.contributor != nil {
 		err = s.ledger.WriteSubmissionAdmission(ctx, a, nil)
 	} else {
-		err = s.announcementTransition(a.Kind, func() error { return s.ledger.WriteAdmission(ctx, a, nil, suppress) })
+		err = s.announcementTransition(a.Kind, func() error {
+			if s.lifecycle != nil && len(suppress) != 0 {
+				return s.ledger.WriteAdmissionWithHistory(ctx, a, suppress, time.UnixMilli(1<<63-1))
+			}
+			return s.ledger.WriteAdmission(ctx, a, nil, suppress)
+		})
 	}
 	if err != nil {
 		return false, err
@@ -661,6 +696,11 @@ func (s *Service) at(phase string) error {
 // Once intent is committed, finish even if the originating request leaves.
 // The same writer can recover it before handling unrelated live traffic.
 func (s *Service) finishDurable(ctx context.Context, a store.AdmissionRecord) (bool, error) {
+	if lifecycleKind(nostr.Kind(a.Kind)) {
+		// Archives may exceed the short LMDB-only deadline. If a client
+		// disconnects, the parked intent remains recoverable by the worker.
+		return s.recoverOne(ctx, a)
+	}
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 	defer cancel()
 	return s.recoverOne(ctx, a)
@@ -681,6 +721,26 @@ func (s *Service) recoverOne(ctx context.Context, a store.AdmissionRecord) (bool
 	}
 	if err := nostrverify.ValidateEventIDAndSignature(&ev); err != nil {
 		return false, err
+	}
+	if lifecycleKind(ev.Kind) {
+		if err := s.finishLifecycle(ctx, a, ev); err != nil {
+			return false, err
+		}
+	} else if gate := s.lifecycleGate(ctx, ev, false); gate != nil {
+		if !errors.Is(gate, ErrRejected) {
+			return false, gate
+		}
+		// A covered intent must never finalize or restore its predecessors.
+		if err := s.announcementTransition(a.Kind, func() error { return s.ledger.AbortAdmission(ctx, a.ID, nil) }); err != nil {
+			return false, err
+		}
+		s.signalFeed()
+		if s.hasRaw(ev.ID) {
+			if err := s.backend.DeleteEvent(ev.ID); err != nil {
+				return false, err
+			}
+		}
+		return false, gate
 	}
 	if !s.hasRaw(ev.ID) {
 		if permanent := checkStorageEncoding(ev); permanent != nil {
@@ -760,6 +820,9 @@ func (s *Service) recoverOne(ctx context.Context, a store.AdmissionRecord) (bool
 	if err := s.announcementTransition(a.Kind, func() error { return s.ledger.FinishAdmission(ctx, a, a.Origin == string(historical)) }); err != nil {
 		return false, err
 	}
+	if lifecycleKind(ev.Kind) {
+		s.clearLifecycleArchiveKeys(a.ID)
+	}
 	s.blocked = false
 	s.signalFeed()
 	if err := s.at("finalize"); err != nil {
@@ -778,6 +841,9 @@ func (s *Service) hasRaw(id nostr.ID) bool {
 }
 
 func (s *Service) Recover(ctx context.Context) error {
+	if err := s.prepareLifecycleArchives(ctx); err != nil {
+		return err
+	}
 	s.writer.Lock()
 	events, err := s.recoverPending(ctx)
 	s.writer.Unlock()
@@ -801,7 +867,7 @@ func (s *Service) recoverPending(ctx context.Context) ([]nostr.Event, error) {
 	var recovered []nostr.Event
 	for _, a := range intents {
 		accepted, err := s.finishDurable(ctx, a)
-		if errors.Is(err, ErrRejected) || errors.Is(err, errArchiveTransitionPending) {
+		if errors.Is(err, ErrRejected) || errors.Is(err, errArchiveTransitionPending) || errors.Is(err, errLifecycleArchivePending) || errors.Is(err, errLifecycleGitPending) {
 			continue
 		}
 		if err != nil {

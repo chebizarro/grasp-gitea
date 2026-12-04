@@ -99,6 +99,7 @@ func TestEmbeddedParityOffMatchesMainOKAndNIP11(t *testing.T) {
 	}
 	defer raw.Close()
 	old.UseEventstore(raw, 500)
+	old.Info.AddSupportedNIP("9") // Reproduce main's explicit legacy advertisement.
 	defer old.DisableExpirationManager()
 	old.OnEvent = func(_ context.Context, ev nostr.Event) (bool, string) {
 		switch ev.Kind {
@@ -128,6 +129,22 @@ func TestEmbeddedParityOffMatchesMainOKAndNIP11(t *testing.T) {
 		return doc
 	}
 	before, after := nip11(baseline), nip11(current)
+	// Main advertised NIP-09 even though its kind-5 whitelist refused deletion.
+	// The deliberate parity-off difference is to remove that inaccurate claim.
+	nips, ok := before["supported_nips"].([]any)
+	if !ok {
+		t.Fatalf("baseline has no supported_nips: %v", before)
+	}
+	filtered := make([]any, 0, len(nips))
+	for _, nip := range nips {
+		if nip != float64(9) {
+			filtered = append(filtered, nip)
+		}
+	}
+	if len(filtered) == len(nips) {
+		t.Fatal("legacy baseline must advertise NIP-09")
+	}
+	before["supported_nips"] = filtered
 	if !reflect.DeepEqual(before, after) {
 		t.Fatalf("NIP-11 changed: main=%v current=%v", before, after)
 	}
@@ -137,6 +154,7 @@ func TestEmbeddedParityOffMatchesMainOKAndNIP11(t *testing.T) {
 		{Kind: nostr.KindRepositoryState, CreatedAt: 101, Tags: nostr.Tags{{"d", "repo"}, {"refs/heads/main", commit}, {"HEAD", "ref: refs/heads/undeclared"}}},
 		{Kind: relay.KindIssue, CreatedAt: 102, Tags: nostr.Tags{{"a", "30617:" + pk.Hex() + ":repo"}}},
 		{Kind: relay.KindUserGraspList, CreatedAt: 103}, {Kind: 5, CreatedAt: 104}, {Kind: 20001, CreatedAt: 105},
+		{Kind: 62, CreatedAt: 106, Tags: nostr.Tags{{"relay", "ALL_RELAYS"}}},
 	} {
 		if err := ev.Sign(owner); err != nil {
 			t.Fatal(err)
@@ -155,6 +173,9 @@ func TestEmbeddedParityOffMatchesMainOKAndNIP11(t *testing.T) {
 		want, got := send(a), send(b)
 		if len(want) != 4 || want[0] != "OK" || !reflect.DeepEqual(want, got) {
 			t.Fatalf("kind %d: main=%v current=%v", ev.Kind, want, got)
+		}
+		if (ev.Kind == 5 || ev.Kind == 62) && got[2] != false {
+			t.Fatalf("kind %d accepted with lifecycle disabled: %v", ev.Kind, got)
 		}
 		if ev.Kind == nostr.KindRepositoryState && got[2] != true {
 			t.Fatal("legacy state with bad HEAD was rejected")

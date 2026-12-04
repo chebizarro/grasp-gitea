@@ -30,6 +30,7 @@ import (
 	"github.com/sharegap/grasp-gitea/internal/proactivesync"
 	relaypkg "github.com/sharegap/grasp-gitea/internal/relay"
 	"github.com/sharegap/grasp-gitea/internal/repoadmission"
+	"github.com/sharegap/grasp-gitea/internal/repolifecycle"
 	"github.com/sharegap/grasp-gitea/internal/store"
 )
 
@@ -69,7 +70,7 @@ func TestCILiveOnlyAndEarlyJobAttribution(t *testing.T) {
 	tree := git("mktree")
 	commit := git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit-tree", tree, "-m", "fixture")
 	git("update-ref", "refs/heads/main", commit)
-	cfg := config.Config{ParityConfig: config.ParityConfig{GRASP02Enabled: true, GRASPCIEnabled: true}, ProfileSyncInterval: 10 * time.Minute, ProfileSyncWorkers: 4, HiveCIJobTimeoutMinutes: 15, CITriggerRepos: []string{"owner/repo"}}
+	cfg := config.Config{ParityConfig: config.ParityConfig{GRASP02Enabled: true, GRASPCIEnabled: true, GRASPLifecycleEnabled: true}, FullProxyEnabled: true, ProfileSyncInterval: 10 * time.Minute, ProfileSyncWorkers: 4, HiveCIJobTimeoutMinutes: 15, CITriggerRepos: []string{"owner/repo"}}
 	rules := repoadmission.Rules{RepositoriesDir: dir, Ledger: db, Config: cfg.ParityConfig, Listed: func(nostr.Event) bool { return true }, ResolveState: func(ctx context.Context, _ *nostr.Event) (store.Mapping, error) {
 		return db.GetMapping(ctx, nip19.EncodeNpub(owner.Public()), coord.RepoID)
 	}}
@@ -79,7 +80,11 @@ func TestCILiveOnlyAndEarlyJobAttribution(t *testing.T) {
 	}
 	rules.CoordinateOf = func(ctx context.Context, ev nostr.Event) (string, bool, error) { return admission.Visible(ctx, ev) }
 	now := time.Now()
-	admission = repoadmission.New(db, backend, rules.Evaluate, nil, repoadmission.WithClock(func() time.Time { return now }), repoadmission.WithHydration(true), repoadmission.WithHydrationStaging(filepath.Join(dir, "staging")))
+	lifecycle, err := repolifecycle.New("ws://local.example", false, func() time.Time { return now })
+	if err != nil {
+		t.Fatal(err)
+	}
+	admission = repoadmission.New(db, backend, rules.Evaluate, nil, repoadmission.WithClock(func() time.Time { return now }), repoadmission.WithHydration(true), repoadmission.WithHydrationStaging(filepath.Join(dir, "staging")), repoadmission.WithLifecycle(lifecycle, 90*24*time.Hour))
 	relay := khatru.NewRelay()
 	wireEmbeddedAdmission(ctx, relay, admission, "ws://local.example", cfg.GRASPCIEnabled)
 	add := func(key nostr.SecretKey, kind nostr.Kind, tags nostr.Tags) nostr.Event {
@@ -246,7 +251,7 @@ func TestCILiveOnlyAndEarlyJobAttribution(t *testing.T) {
 	old := status()
 	checkVisible(old, true)
 	now = now.Add(time.Minute)
-	checkVisible(old, false) // lifecycle off uses NIP-40
+	checkVisible(old, false) // Status expires via NIP-40 without a withdrawal.
 	current := status()
 	checkVisible(current, true)
 	publisher := graspci.Publisher{PublicKey: coordinator.Public(), Queue: ledger, Sign: func(ev *nostr.Event) error { return ev.Sign(coordinator) }}
@@ -258,7 +263,7 @@ func TestCILiveOnlyAndEarlyJobAttribution(t *testing.T) {
 		deletion.Tags.Find("e")[1] != current.ID.Hex() || deletion.Tags.Find("a")[1] != "39844:"+current.PubKey.Hex()+":"+coord.String() {
 		t.Fatal("invalid lifecycle deletion intent")
 	}
-	if err := admission.ApplyCIStatusWithdrawal(t.Context(), deletion); err != nil {
+	if _, err := relay.AddEvent(t.Context(), deletion); err != nil {
 		t.Fatal(err)
 	}
 	checkVisible(current, false)

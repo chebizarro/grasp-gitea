@@ -4,6 +4,26 @@ Breaking and behaviour-changing updates, newest first.
 
 ---
 
+## Embedded relay deletion advertisement corrected
+
+With `GRASP_LIFECYCLE_ENABLED` off, the relay still rejects kind 5 and kind 62
+and now advertises neither NIP-09 nor NIP-62. Older releases incorrectly
+advertised NIP-09 even though they rejected kind 5. A relay advertises these
+NIPs only while it enforces lifecycle requests, not in disrespector mode.
+
+Lifecycle requires guarded full-proxy ingress (`GITEA_FULL_PROXY_ENABLED=true`).
+Do not expose direct Gitea HTTP or API ingress to repository clients. Direct
+SSH access must be closed or routed through a path that honours parked state.
+The bridge cannot verify SSH exposure; this is an operator obligation.
+
+The deletion-request retention windows use the reference defaults as fixed
+values: 30 days served plus 180 days unserved for unused requests, and 270 days
+served plus 90 days unserved after last use for used requests. Unlike
+`ngit-grasp`, the four windows are not operator-configurable.
+`GRASP_HOLDING_RETENTION` only controls held payloads.
+
+---
+
 ## Legacy ContextVM CI publisher removed
 
 The bridge no longer publishes `ci/workflow-run` as a ContextVM intent. Those

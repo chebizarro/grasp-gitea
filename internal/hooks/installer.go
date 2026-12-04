@@ -4,6 +4,7 @@
 package hooks
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -19,9 +20,10 @@ import (
 // (e.g. PR tips under refs/nostr/*) directly by SHA.
 var uploadPackCapabilities = [][2]string{
 	{"uploadpack.allowFilter", "true"},
+	// Newer Git treats any=false as resetting the narrower capabilities.
+	{"uploadpack.allowAnySHA1InWant", "false"},
 	{"uploadpack.allowTipSHA1InWant", "true"},
 	{"uploadpack.allowReachableSHA1InWant", "true"},
-	{"uploadpack.allowAnySHA1InWant", "true"},
 }
 
 // safeShellValue matches values that are safe to embed in single-quoted
@@ -335,6 +337,17 @@ func (i *Installer) ConfigureUploadPack(orgName string, repoID string) error {
 
 func configureUploadPack(repoGitDir string) error {
 	configPath := filepath.Join(repoGitDir, "config")
+	// Rewrite these three entries in order even on already-provisioned
+	// repositories: replacing a config value alone preserves its old order.
+	for _, key := range []string{"uploadpack.allowAnySHA1InWant", "uploadpack.allowTipSHA1InWant", "uploadpack.allowReachableSHA1InWant"} {
+		out, err := exec.Command("git", "config", "--file", configPath, "--unset-all", key).CombinedOutput()
+		var exit *exec.ExitError
+		if err != nil && !(errors.As(err, &exit) && exit.ExitCode() == 5) && !os.IsNotExist(err) {
+			if _, statErr := os.Stat(configPath); !os.IsNotExist(statErr) {
+				return fmt.Errorf("git config unset %s: %s", key, strings.TrimSpace(string(out)))
+			}
+		}
+	}
 	for _, kv := range uploadPackCapabilities {
 		cmd := exec.Command("git", "config", "--file", configPath, kv[0], kv[1])
 		if out, err := cmd.CombinedOutput(); err != nil {

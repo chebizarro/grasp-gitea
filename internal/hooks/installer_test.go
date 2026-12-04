@@ -123,8 +123,12 @@ func TestInstallConfiguresUploadPackCapabilities(t *testing.T) {
 		if err != nil {
 			t.Fatalf("read %s: %v", key, err)
 		}
-		if got := strings.TrimSpace(string(out)); got != "true" {
-			t.Fatalf("expected %s=true, got %q", key, got)
+		want := "true"
+		if key == "uploadpack.allowAnySHA1InWant" {
+			want = "false"
+		}
+		if got := strings.TrimSpace(string(out)); got != want {
+			t.Fatalf("expected %s=%s, got %q", key, want, got)
 		}
 	}
 }

@@ -1067,6 +1067,9 @@ func main() {
 				return handleAcceptedGraspList(ctx, item, publisherSvc.HandleUserGraspListEvent)
 			})
 		}
+		if cfg.GRASPLifecycleEnabled {
+			consume("repository-lifecycle-broadcast", admission.BroadcastLifecycleTransition)
+		}
 		if profiles.submissions != nil {
 			admissionDone.Add(1)
 			go func() {

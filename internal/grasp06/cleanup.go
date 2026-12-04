@@ -84,7 +84,11 @@ func (s *Service) cleanup(ctx context.Context, startup bool) ([]store.Submission
 	}
 	stages := map[string]bool{}
 	live := map[scope]map[string]store.Submission{}
-	bound := map[string]string{}
+	type bindingKey struct {
+		scope
+		id string
+	}
+	bound := map[bindingKey]string{}
 	now := s.now()
 	logRow := func(id string, err error) {
 		if err != nil {
@@ -102,7 +106,7 @@ func (s *Service) cleanup(ctx context.Context, startup bool) ([]store.Submission
 		}
 		live[sc][r.ID] = r
 		if r.Phase == "active" || r.Phase == "expired" {
-			bound[r.ID] = r.Phase
+			bound[bindingKey{sc, r.ID}] = r.Phase
 		}
 		terminal := false
 		if r.Phase == "active" {
@@ -120,18 +124,11 @@ func (s *Service) cleanup(ctx context.Context, startup bool) ([]store.Submission
 			}
 			if expired {
 				r.Phase = "expired"
-				bound[r.ID] = r.Phase
+				bound[bindingKey{sc, r.ID}] = r.Phase
 			}
 		}
 		if r.Phase == "expired" {
-			// Only signed bindings have ever been allowed to own a served ref.
-			if r.Target != "" {
-				if e := s.removeRef(ctx, sc, r.ID, r.Commit); e != nil {
-					logRow(r.ID, e)
-					continue
-				}
-			}
-			if e := s.ledger.DeleteExpiredSubmission(ctx, r.ID); e != nil {
+			if e := s.removeExpiredBinding(ctx, r); e != nil {
 				logRow(r.ID, e)
 				continue
 			}
@@ -145,13 +142,18 @@ func (s *Service) cleanup(ctx context.Context, startup bool) ([]store.Submission
 			continue
 		}
 		stages[c.Key+".git"] = true
-		if !c.Expires.After(now) || bound[c.ID] == "active" || bound[c.ID] == "expired" {
-			// Removing an unmatched candidate never resolves its served path.
-			if e := os.RemoveAll(s.stage(c.Key)); e != nil {
+		denied := false
+		if s.stageSuppressed != nil {
+			var e error
+			denied, e = s.stageSuppressed(ctx, c.Submitter, c.ID)
+			if e != nil {
 				logRow(c.ID, e)
 				continue
 			}
-			if e := s.ledger.DeleteSubmissionCandidate(ctx, c.Key); e != nil {
+		}
+		phase := bound[bindingKey{scope{c.Submitter, c.Identifier}, c.ID}]
+		if denied || !c.Expires.After(now) || phase == "active" || phase == "expired" {
+			if e := s.removeCandidate(ctx, c); e != nil {
 				logRow(c.ID, e)
 				continue
 			}
@@ -169,6 +171,27 @@ func (s *Service) cleanup(ctx context.Context, startup bool) ([]store.Submission
 	return kept, nil
 }
 
+func (s *Service) removeExpiredBinding(ctx context.Context, r store.Submission) error {
+	// Only signed bindings have ever been allowed to own a served ref.
+	if r.Target != "" {
+		if err := s.removeRef(ctx, scope{r.Submitter, r.Identifier}, r.ID, r.Commit); err != nil {
+			return err
+		}
+	}
+	return s.ledger.DeleteExpiredSubmission(ctx, r.ID)
+}
+
+func (s *Service) removeCandidate(ctx context.Context, c store.SubmissionCandidate) error {
+	// An unmatched candidate never resolves a served repository path.
+	if !fullHex(c.Key, 64) {
+		return ErrBinding
+	}
+	if err := os.RemoveAll(s.stage(c.Key)); err != nil {
+		return err
+	}
+	return s.ledger.DeleteSubmissionCandidate(ctx, c.Key)
+}
+
 func (s *Service) terminalSubmission(ctx context.Context, id string, now time.Time) (bool, error) {
 	a, err := s.ledger.Admission(ctx, id)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -177,7 +200,7 @@ func (s *Service) terminalSubmission(ctx context.Context, id string, now time.Ti
 	if err != nil {
 		return false, err
 	}
-	if a.Phase == "expired" || a.Phase == "rejected" {
+	if a.Phase == "expired" || a.Phase == "rejected" || a.Phase == "holding" {
 		return true, nil
 	}
 	var ev nostr.Event

@@ -687,7 +687,10 @@ func Open(path string) (*SQLiteStore, error) {
 	return &SQLiteStore{db: db}, nil
 }
 
-func ensureSQLiteColumn(db *sql.DB, table, column, definition string) error {
+func ensureSQLiteColumn(db interface {
+	Query(string, ...any) (*sql.Rows, error)
+	Exec(string, ...any) (sql.Result, error)
+}, table, column, definition string) error {
 	rows, err := db.Query(`PRAGMA table_info(` + table + `)`)
 	if err != nil {
 		return err

@@ -81,7 +81,8 @@ func (s *Service) ReapParityRefs(ctx context.Context, root string) error {
 			if m.Migrating || m.GiteaRepoID != mapping.GiteaRepoID {
 				return nil
 			}
-			path := filepath.Join(root, m.Owner, m.RepoName+".git")
+			owner, repo := m.PhysicalRepositoryNames()
+			path := filepath.Join(root, owner, repo+".git")
 			git := func(args ...string) ([]byte, error) {
 				return exec.CommandContext(ctx, "git", append([]string{"--git-dir", path}, args...)...).Output()
 			}
@@ -90,6 +91,9 @@ func (s *Service) ReapParityRefs(ctx context.Context, root string) error {
 				return err
 			}
 			old := tracked[m.GiteaRepoID]
+			if old == nil {
+				old = make(map[string]store.PendingNostrRef)
+			}
 			for _, line := range strings.Split(strings.TrimRight(string(out), "\n"), "\n") {
 				parts := strings.SplitN(line, " ", 3)
 				if len(parts) != 3 || parts[2] != "" || !validHydrationOID(parts[1]) {
@@ -103,32 +107,47 @@ func (s *Service) ReapParityRefs(ctx context.Context, root string) error {
 					continue
 				}
 				r, exists := old[id]
-				delete(old, id)
+				admitted, err := s.ledger.Admission(ctx, id)
+				if err != nil && !errors.Is(err, sql.ErrNoRows) {
+					return err
+				}
+				var ev nostr.Event
+				matches := false
+				if err == nil && admitted.Coordinate == coordinate.String() && (admitted.Kind == int(nostr.KindGitPullRequest) || admitted.Kind == int(nostr.KindGitPullRequestUpdate)) {
+					if err := json.Unmarshal(admitted.Raw, &ev); err != nil {
+						return err
+					}
+					matches = refsnostr.EventIsAcceptedPRWithTip(&ev, id, parts[1])
+				}
 				if !exists || r.TipSHA != parts[1] {
+					contributor, err := s.ledger.IsContributorAdmission(ctx, id)
+					if err != nil {
+						return err
+					}
+					if contributor && !matches {
+						// Discovery cannot mint or overwrite a contributor receipt
+						// for a different coordinate or unsigned tip.
+						if _, err := git("update-ref", "--no-deref", "-d", parts[0], parts[1]); err != nil {
+							return err
+						}
+						continue
+					}
 					r = store.PendingNostrRef{EventID: id, TipSHA: parts[1], GiteaRepoID: m.GiteaRepoID, Owner: m.Owner, RepoName: m.RepoName, FirstSeenAt: s.now()}
 					if err := s.ledger.TrackParityRef(ctx, r); err != nil {
 						return err
 					}
 				}
-				admitted, err := s.ledger.Admission(ctx, id)
+				delete(old, id)
 				terminal := false
-				if err == nil && admitted.Coordinate == coordinate.String() && (admitted.Kind == int(nostr.KindGitPullRequest) || admitted.Kind == int(nostr.KindGitPullRequestUpdate)) {
-					var ev nostr.Event
-					if err := json.Unmarshal(admitted.Raw, &ev); err != nil {
+				if matches {
+					_, visible, err := s.Visible(ctx, ev)
+					if err != nil {
 						return err
 					}
-					if refsnostr.EventIsAcceptedPRWithTip(&ev, id, r.TipSHA) {
-						_, visible, err := s.Visible(ctx, ev)
-						if err != nil {
-							return err
-						}
-						if visible {
-							continue
-						}
-						terminal = expired(ev, s.now()) || admitted.Phase == "suppressed" || admitted.Phase == "expired"
+					if visible {
+						continue
 					}
-				} else if err != nil && !errors.Is(err, sql.ErrNoRows) {
-					return err
+					terminal = expired(ev, s.now()) || admitted.Phase == "suppressed" || admitted.Phase == "holding" || admitted.Phase == "expired"
 				}
 				if !terminal && r.FirstSeenAt.Add(refsnostr.DefaultAcceptanceTTL).After(s.now()) {
 					continue
@@ -136,13 +155,17 @@ func (s *Service) ReapParityRefs(ctx context.Context, root string) error {
 				if _, err := git("update-ref", "--no-deref", "-d", parts[0], r.TipSHA); err != nil {
 					return err
 				}
-				if err := s.ledger.ForgetParityRef(ctx, r); err != nil {
-					return err
-				}
+				old[id] = r
 			}
 			for _, r := range old {
-				if err := s.ledger.ForgetParityRef(ctx, r); err != nil {
+				keep, err := s.ledger.KeepContributorMirrorReceipt(ctx, r.EventID)
+				if err != nil {
 					return err
+				}
+				if !keep {
+					if err := s.ledger.ForgetParityRef(ctx, r); err != nil {
+						return err
+					}
 				}
 			}
 			return nil

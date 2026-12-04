@@ -62,7 +62,8 @@ CREATE TABLE IF NOT EXISTS repo_lifecycle (
     visibility TEXT NOT NULL CHECK (visibility IN ('pending','active','parked')),
     disposition TEXT NOT NULL CHECK (disposition IN ('','listed','maintainer','archive')),
     active_announcement_id TEXT,
-    active_state_id TEXT
+    active_state_id TEXT,
+    revival_cutoff BIGINT
 );
 CREATE TABLE IF NOT EXISTS repo_tombstones (
     type TEXT NOT NULL,

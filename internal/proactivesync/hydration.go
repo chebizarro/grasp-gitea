@@ -9,12 +9,14 @@ import (
 	"path/filepath"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"fiatjaf.com/nostr"
 	"github.com/sharegap/grasp-gitea/internal/nostrauthz"
 	"github.com/sharegap/grasp-gitea/internal/purgatory"
 	"github.com/sharegap/grasp-gitea/internal/repoadmission"
+	"github.com/sharegap/grasp-gitea/internal/repolifecycle"
 	"github.com/sharegap/grasp-gitea/internal/safefetch"
 	"github.com/sharegap/grasp-gitea/internal/store"
 )
@@ -282,9 +284,10 @@ func (h *Hydrator) process(ctx context.Context, job store.HydrationWork) (time.T
 	var stateSelected bool
 	var triedAnnouncement bool
 	type task struct {
-		input   repoadmission.GitDemand
-		sources []string
-		wants   []string
+		input        repoadmission.GitDemand
+		forceClosure bool
+		sources      []string
+		wants        []string
 	}
 	var tasks []task
 	for _, a := range rows {
@@ -330,11 +333,20 @@ func (h *Hydrator) process(ctx context.Context, job store.HydrationWork) (time.T
 		}
 		oids := purgatory.RequiredSHAs(&d.Event)
 		missing := h.missing(ctx, d.RepoPath, oids)
+		forceClosure := false
 		if len(missing) == 0 {
-			if err := h.release(ctx, d); err != nil && !errors.Is(err, repoadmission.ErrRejected) {
-				schedule(retry())
+			err := h.release(ctx, d)
+			if errors.Is(err, repolifecycle.ErrIncompleteState) && len(oids) != 0 {
+				// A present tip can have missing reachable objects. Fetch the
+				// signed wants into the ordinary empty scratch object store.
+				missing = oids
+				forceClosure = true
+			} else {
+				if err != nil && !errors.Is(err, repoadmission.ErrRejected) {
+					schedule(retry())
+				}
+				continue
 			}
-			continue
 		}
 		if d.Held {
 			due := repoadmission.HydrationDue(d.Origin, d.ReceivedAt)
@@ -343,7 +355,9 @@ func (h *Hydrator) process(ctx context.Context, job store.HydrationWork) (time.T
 				continue
 			}
 		}
-		tasks = append(tasks, task{input: d, wants: missing, sources: tagValues(d.Event.Tags, "clone")})
+		sources := tagValues(d.Event.Tags, "clone")
+		sources = append(sources, d.LifecycleSources...)
+		tasks = append(tasks, task{input: d, wants: missing, sources: sources, forceClosure: forceClosure})
 	}
 	for _, a := range announcements {
 		var ev nostr.Event
@@ -368,8 +382,9 @@ func (h *Hydrator) process(ctx context.Context, job store.HydrationWork) (time.T
 	// Build a source-ordered union of the wants. A PR contributes only to its
 	// own signed sources; a state additionally uses its current announcement.
 	type sourceDemand struct {
-		demands []repoadmission.GitDemand
-		wants   []string
+		demands      []repoadmission.GitDemand
+		forceClosure bool
+		wants        []string
 	}
 	bySource := map[string]*sourceDemand{}
 	var sources []string
@@ -387,6 +402,7 @@ func (h *Hydrator) process(ctx context.Context, job store.HydrationWork) (time.T
 			s := bySource[source]
 			s.demands = append(s.demands, task.input)
 			s.wants = append(s.wants, task.wants...)
+			s.forceClosure = s.forceClosure || task.forceClosure
 		}
 	}
 	base := tasks[0].input
@@ -396,8 +412,12 @@ func (h *Hydrator) process(ctx context.Context, job store.HydrationWork) (time.T
 		return next, job.Attempts + 1
 	}
 	defer unlock()
+	var closureFetched atomic.Bool
 	complete := func() bool {
 		for _, task := range tasks {
+			if task.forceClosure && !closureFetched.Load() {
+				return false
+			}
 			if len(h.missing(ctx, base.RepoPath, task.wants)) > 0 {
 				return false
 			}
@@ -408,7 +428,10 @@ func (h *Hydrator) process(ctx context.Context, job store.HydrationWork) (time.T
 		s := bySource[source]
 		wants := slices.Clone(s.wants)
 		slices.Sort(wants)
-		wants = h.missing(ctx, base.RepoPath, slices.Compact(wants))
+		wants = slices.Compact(wants)
+		if !s.forceClosure || closureFetched.Load() {
+			wants = h.missing(ctx, base.RepoPath, wants)
+		}
 		if len(wants) == 0 {
 			return
 		}
@@ -425,7 +448,7 @@ func (h *Hydrator) process(ctx context.Context, job store.HydrationWork) (time.T
 				if latest.RepoPath != base.RepoPath || latest.Generation != base.Generation {
 					return errors.New("hydration placement changed")
 				}
-				if slices.Contains(tagValues(latest.Event.Tags, "clone"), source) {
+				if slices.Contains(tagValues(latest.Event.Tags, "clone"), source) || slices.Contains(latest.LifecycleSources, source) {
 					continue
 				}
 				allowed := false
@@ -470,6 +493,9 @@ func (h *Hydrator) process(ctx context.Context, job store.HydrationWork) (time.T
 				return installJobObjects(ctx, objects, dir)
 			}); err != nil {
 				return err
+			}
+			if s.forceClosure {
+				closureFetched.Store(true)
 			}
 			h.admission.NotifySyncPrerequisiteChange()
 			for _, task := range tasks {
