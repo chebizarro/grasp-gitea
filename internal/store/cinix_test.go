@@ -164,7 +164,7 @@ func TestNixLedgerFencedReservationAndReadyEdges(t *testing.T) {
 	if ok, err := blocked.ledger.AcceptNixEvidence(ctx, current, evidence); err != nil || ok {
 		t.Fatalf("replayed terminal result: %v %v", ok, err)
 	}
-	if ok, err := reserve(blocked.ledger, blocked.lease, blocked.allocation); err != nil || !ok {
+	if ok, err := blocked.ledger.ReserveNixGroupAllocation(ctx, blocked.lease, blocked.allocation.Raw, blocked.allocation.Advertisement, (now + 120).Time(), (now + 150).Time(), "protected"); err != nil || !ok {
 		t.Fatalf("completion did not free capacity: %v %v", ok, err)
 	}
 	if ok, err := blocked.ledger.ResumeNixRun(ctx, current); err != nil || !ok {
@@ -220,5 +220,56 @@ func TestNixLedgerFencedReservationAndReadyEdges(t *testing.T) {
 	var reserved int
 	if err := db.db.QueryRowContext(ctx, `SELECT cancellation_state,capacity_reserved FROM ci_allocations WHERE allocation_id=?`, blocked.allocation.ID.Hex()).Scan(&mode, &reserved); err != nil || mode != "forced" || reserved != 1 {
 		t.Fatalf("cancellation intent falsely established cleanup: %s %d %v", mode, reserved, err)
+	}
+	lease, _, _, ok, err := blocked.ledger.RefreshLease(ctx, blocked.lease)
+	if err != nil || !ok {
+		t.Fatalf("cleanup refresh: %v %v", ok, err)
+	}
+	if ok, err := blocked.ledger.MarkNixTimeout(ctx, lease, "test", blocked.allocation.ID.Hex(), false); err != nil || !ok {
+		t.Fatalf("mark ambiguous: %v %v", ok, err)
+	}
+	if ok, err := blocked.ledger.Conclude(ctx, lease, "cancelled", nil); err != nil || !ok {
+		t.Fatalf("conclude ambiguous: %v %v", ok, err)
+	}
+	var groupOwner string
+	if err := db.db.QueryRowContext(ctx, `SELECT run_id FROM ci_groups WHERE group_name='protected'`).Scan(&groupOwner); err != nil || groupOwner != lease.RunID {
+		t.Fatalf("missing protected owner: %q %v", groupOwner, err)
+	}
+	var pendingAlloc nostr.Event
+	if err := json.Unmarshal(blocked.allocation.Raw, &pendingAlloc); err != nil {
+		t.Fatal(err)
+	}
+	var lateTags nostr.Tags
+	for _, tag := range pendingAlloc.Tags {
+		switch tag[0] {
+		case "a", "c", "w", "o", "r", "job":
+			lateTags = append(lateTags, tag)
+		case "q":
+			if strings.HasPrefix(tag[1], "39842:") {
+				lateTags = append(lateTags, tag)
+			}
+		}
+	}
+	lateTags = append(lateTags, nostr.Tag{"q", pendingAlloc.ID.Hex(), endpoint, coordinator.Hex(), "job-allocation"}, nostr.Tag{"conclusion", "cancelled"}, nostr.Tag{"started_at", fmt.Sprint(now)})
+	late := nostr.Event{Kind: wire.JobResult, CreatedAt: now, Tags: lateTags}
+	if err := late.Sign(provider); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := nixprovider.NewValidator().Validate(ctx, blocked.allocation, late, endpoint, now, nil); err != nil {
+		t.Fatal(err)
+	}
+	lateRaw, err := json.Marshal(late)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := blocked.ledger.AcceptLateNixResult(ctx, lease.RunID, CINixEvidence{Allocation: pendingAlloc.ID.Hex(), ID: late.ID.Hex(), Signer: late.PubKey.Hex(), Relay: endpoint, Raw: lateRaw, Terminal: true, Conclusion: "cancelled"}); err != nil || !ok {
+		t.Fatalf("accept late cleanup: %v %v", ok, err)
+	}
+	var count int
+	if err := db.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM ci_groups WHERE group_name='protected'`).Scan(&count); err != nil || count != 0 {
+		t.Fatalf("signed cleanup did not release group: %d %v", count, err)
+	}
+	if run, _, err := blocked.ledger.Run(ctx, lease.RunID); err != nil || run.State != "concluded" {
+		t.Fatalf("late result reopened concluded run: %v %v", run.State, err)
 	}
 }

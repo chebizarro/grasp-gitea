@@ -85,7 +85,7 @@ func (s *ParityCILedger) QueueWithStatus(ctx context.Context, run ParityCIRun, p
 // CIPlanEdge binds a consumer to one immutable prerequisite run/job/step.
 // Job and step are empty for a whole-workflow gate.
 type CIPlanEdge struct {
-	Job, Name, Run, PrerequisiteJob, Step string
+	Job, Name, Run, PrerequisiteJob, Step, Evidence string
 }
 
 func (s *ParityCILedger) QueueNixWithGraph(ctx context.Context, run ParityCIRun, publish []ParityCIPublish, status *CIStatusIntent, jobs []string, edges []CIPlanEdge) (bool, error) {
@@ -113,6 +113,15 @@ func (s *ParityCILedger) queueWithGraph(ctx context.Context, run ParityCIRun, pu
 	if err != nil || !inserted {
 		return false, err
 	}
+	if run.Backend == "nix" {
+		ok, err := s.nixPRSupersession(ctx, tx, run)
+		if err != nil || !ok {
+			return false, err
+		}
+		if err := s.nixReuseMatch(ctx, tx, run); err != nil {
+			return false, err
+		}
+	}
 	if err := s.insertPublications(ctx, tx, publish); err != nil {
 		return false, err
 	}
@@ -124,11 +133,26 @@ func (s *ParityCILedger) queueWithGraph(ctx context.Context, run ParityCIRun, pu
 			return false, err
 		}
 	}
+	if run.Backend == "nix" && len(publish) > 0 {
+		if err := s.setNixProgress(ctx, tx, run.RunID, publish); err != nil {
+			return false, err
+		}
+	}
+	if run.Backend == "nix" {
+		if err := s.retainNixJobs(ctx, tx, run); err != nil {
+			return false, err
+		}
+	}
 	if err := s.insertNixEdges(ctx, tx, run, jobs, edges); err != nil {
 		return false, err
 	}
 	if err := s.insertCITransitionStatus(ctx, tx, run.RunID, 0, status); err != nil {
 		return false, err
+	}
+	if run.Backend == "nix" {
+		if err := s.notifyNix(ctx, tx); err != nil {
+			return false, err
+		}
 	}
 	if err := tx.Commit(); err != nil {
 		return false, err
@@ -157,7 +181,7 @@ func (s *ParityCILedger) lease(ctx context.Context, runID string, revision int64
 	eligible := `state='queued' AND lease_owner IS NULL`
 	if recovery {
 		state = `state=CASE WHEN state='active' THEN 'interrupted' ELSE state END`
-		eligible = `((state IN ('active','cancelling','interrupted','finalizing') AND lease_until<=DB_NOW)
+		eligible = `((state IN ('active','cancelling','interrupted','finalizing') AND (lease_until<=DB_NOW OR (backend='nix' AND state='active' AND lease_until IS NULL)))
 		OR (state='cancelling' AND started_at IS NULL AND lease_owner IS NULL))`
 	}
 	c := s.claims
@@ -217,6 +241,9 @@ func (s *ParityCILedger) ConcludeWithStatus(ctx context.Context, lease ParityCIL
 		return false, err
 	}
 	if err := s.insertCITransitionStatus(ctx, tx, lease.RunID, lease.Revision+1, status); err != nil {
+		return false, err
+	}
+	if err := s.notifyNix(ctx, tx); err != nil {
 		return false, err
 	}
 	if err := tx.Commit(); err != nil {

@@ -77,6 +77,10 @@ func (d NixAttemptDriver) Drive(ctx context.Context, lease store.ParityCILease, 
 			if err != nil || state != "active" && state != "interrupted" {
 				return false, err
 			}
+			allowed, err := d.Ledger.NixAllocationMaySend(ctx, lease.RunID, row.ID)
+			if err != nil || !allowed {
+				return false, err
+			}
 			return d.Authorize(ctx, row)
 		},
 		Receipt: func(ctx context.Context, endpoint string, frame relay.Frame, err error) error {
@@ -157,7 +161,7 @@ func (d NixAttemptDriver) Cancel(ctx context.Context, lease store.ParityCILease,
 	if err != nil || !ok {
 		return false, err
 	}
-	if state != "cancelling" || row.AcceptedResult != "" {
+	if (state != "cancelling" && row.Cancellation != "requested") || row.AcceptedResult != "" {
 		return false, nil
 	}
 	var control struct {
@@ -165,6 +169,9 @@ func (d NixAttemptDriver) Cancel(ctx context.Context, lease store.ParityCILease,
 	}
 	if err := json.Unmarshal([]byte(binding), &control); err != nil {
 		return false, err
+	}
+	if state != "cancelling" && row.Cancellation == "requested" {
+		control.Kind = wire.WorkflowCancel
 	}
 	if control.Kind != wire.WorkflowCancel && control.Kind != wire.WorkflowForce {
 		return false, errors.New("missing durable Nix cancellation intent")

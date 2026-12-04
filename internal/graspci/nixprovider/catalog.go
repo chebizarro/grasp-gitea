@@ -216,7 +216,7 @@ func (c *Catalog) Candidates(now nostr.Timestamp, want Selection, reservations R
 		if o.created > now || o.ad.Expires <= now || o.Available == 0 || o.ad.Isolation != "hardware-vm" || !slices.Contains(o.ad.Selectors, "nix:"+want.System) || want.Excluded[o.ID] || want.Secrets && !c.secret[o.Provider] {
 			continue
 		}
-		if want.Environment != "" && (want.Environment != o.ad.EnvironmentDigest || o.manifest == nil) || !want.Requirements.Matches(o.values, o.manifest) {
+		if (o.ad.EnvironmentDigest != "" && o.manifest == nil) || (want.Environment != "" && want.Environment != o.ad.EnvironmentDigest) || !want.Requirements.Matches(o.values, o.manifest) {
 			continue
 		}
 		candidate := o.Candidate

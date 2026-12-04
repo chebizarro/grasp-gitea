@@ -64,6 +64,12 @@ func (s *ParityCILedger) insertNixEdges(ctx context.Context, tx *sql.Tx, run Par
 				return err
 			}
 		}
+		if edge.Evidence != "" {
+			if !foreign[edge.Run] {
+				return fmt.Errorf("cannot reuse evidence on a fresh Nix edge")
+			}
+			frozen = sql.NullString{String: edge.Evidence, Valid: true}
+		}
 		if _, err := tx.ExecContext(ctx, c.query(`INSERT INTO ci_edges(run_id,job_id,dependency_name,prerequisite_run_id,prerequisite_job_id,prerequisite_step_id,frozen_evidence) VALUES($1,$2,$3,$4,NULLIF($5,''),NULLIF($6,''),$7)`), run.RunID, edge.Job, edge.Name, edge.Run, edge.PrerequisiteJob, edge.Step, frozen); err != nil {
 			return err
 		}
@@ -103,6 +109,12 @@ func (s *ParityCILedger) ResumeNixRun(ctx context.Context, lease ParityCILease) 
 // ReserveNixAllocation grants one attempt only while the caller holds the
 // active fence. Capacity and immutable bytes commit in the same transaction.
 func (s *ParityCILedger) ReserveNixAllocation(ctx context.Context, lease ParityCILease, raw, advertisement []byte, completion, cleanup time.Time) (bool, error) {
+	return s.ReserveNixGroupAllocation(ctx, lease, raw, advertisement, completion, cleanup, "")
+}
+
+var ErrCINixGroupBusy = errors.New("Nix concurrency group is protected by an outstanding allocation")
+
+func (s *ParityCILedger) ReserveNixGroupAllocation(ctx context.Context, lease ParityCILease, raw, advertisement []byte, completion, cleanup time.Time, group string, request ...*ParityCIControl) (bool, error) {
 	var alloc, ad nostr.Event
 	if json.Unmarshal(raw, &alloc) != nil || json.Unmarshal(advertisement, &ad) != nil || alloc.PubKey.Hex() != s.coordinator || len(raw) > 256<<10 || len(advertisement) > 64<<10 {
 		return false, fmt.Errorf("invalid CI Nix allocation identity")
@@ -136,6 +148,26 @@ func (s *ParityCILedger) ReserveNixAllocation(ctx context.Context, lease ParityC
 	if err != nil || !ok {
 		return false, err
 	}
+	if len(request) > 0 {
+		var bindingDoc string
+		if err := tx.QueryRowContext(ctx, c.query(`SELECT binding_doc FROM ci_runs WHERE run_id=$1`), lease.RunID).Scan(&bindingDoc); err != nil {
+			return false, err
+		}
+		var doc map[string]json.RawMessage
+		if json.Unmarshal([]byte(bindingDoc), &doc) != nil || doc == nil {
+			return false, fmt.Errorf("invalid Nix run binding")
+		}
+		if _, exists := doc["nix_request"]; !exists {
+			doc["nix_request"], _ = json.Marshal(request[0])
+			raw, err := json.Marshal(doc)
+			if err != nil {
+				return false, err
+			}
+			if _, err := tx.ExecContext(ctx, c.query(`UPDATE ci_runs SET binding_doc=$1 WHERE run_id=$2`), string(raw), lease.RunID); err != nil {
+				return false, err
+			}
+		}
+	}
 	if binding.Workflow != "39842:"+s.coordinator+":"+lease.RunID {
 		return false, fmt.Errorf("allocation run does not match lease")
 	}
@@ -150,6 +182,15 @@ func (s *ParityCILedger) ReserveNixAllocation(ctx context.Context, lease ParityC
   AND NOT EXISTS(SELECT 1 FROM ci_edges e WHERE e.run_id=$1 AND e.job_id=$2 AND e.frozen_evidence IS NULL)`), lease.RunID, binding.Job))
 	if err != nil || !ok {
 		return false, err
+	}
+	if group != "" {
+		owned, err := ciChanged(tx.ExecContext(ctx, c.query(`INSERT INTO ci_groups(coordinator_pubkey,coordinate,group_name,run_id,job_id,owner_order) SELECT coordinator_pubkey,coordinate,$1,run_id,$2,queued_at FROM ci_runs WHERE run_id=$3 ON CONFLICT DO NOTHING`), group, binding.Job, lease.RunID))
+		if err != nil {
+			return false, err
+		}
+		if !owned {
+			return false, ErrCINixGroupBusy
+		}
 	}
 	count, err := s.countOfferingReservations(ctx, tx, binding.Provider, offer.Offering)
 	if err != nil {
@@ -236,7 +277,7 @@ func (s *ParityCILedger) QueueNixCancellation(ctx context.Context, lease ParityC
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, nil
 	}
-	if err != nil || state != "cancelling" {
+	if err != nil || (state != "cancelling" && prior != "requested") {
 		return false, err
 	}
 	var ad nostr.Event
@@ -309,7 +350,7 @@ func (s *ParityCILedger) NixAllocations(ctx context.Context, runID string) ([]CI
 // validation on restart, not a new live observation.
 func (s *ParityCILedger) LatestNixProgress(ctx context.Context, runID, allocation string) (raw []byte, endpoint string, err error) {
 	c := s.claims
-	timestamp := `CAST(json_extract(CAST(e.raw_event AS TEXT),'$.created_at') AS INTEGER)`
+	timestamp := `CAST(json_extract(CAST(e.raw_event AS TEXT),char(36)||'.created_at') AS INTEGER)`
 	if !c.sqlite {
 		timestamp = `CAST(convert_from(e.raw_event,'UTF8')::jsonb->>'created_at' AS BIGINT)`
 	}
@@ -379,6 +420,24 @@ func (s *ParityCILedger) AcceptNixEvidence(ctx context.Context, lease ParityCILe
 		}
 	}
 	if e.Terminal {
+		var liveAttempt int64
+		var liveState string
+		var cancelState string
+		if err := tx.QueryRowContext(ctx, c.query(`SELECT j.state,a.cancellation_state,(SELECT MAX(attempt) FROM ci_allocations WHERE run_id=$1 AND job_id=$2) FROM ci_jobs j JOIN ci_allocations a ON a.allocation_id=$3 WHERE j.run_id=$1 AND j.job_id=$2`), lease.RunID, job, e.Allocation).Scan(&liveState, &cancelState, &liveAttempt); err != nil {
+			return false, err
+		}
+		if attempt != liveAttempt || liveState == "pending" {
+			if _, err := tx.ExecContext(ctx, c.query(`UPDATE ci_allocations SET accepted_result_id=$1,observed_relay=$2,capacity_reserved=0 WHERE allocation_id=$3`), e.ID, e.Relay, e.Allocation); err != nil {
+				return false, err
+			}
+			return true, tx.Commit()
+		}
+		if cancelState != "none" {
+			e.Retry = false
+		}
+		if _, err = tx.ExecContext(ctx, c.query(`DELETE FROM ci_groups WHERE coordinator_pubkey=$1 AND run_id=$2 AND job_id=$3 AND NOT EXISTS (SELECT 1 FROM ci_allocations WHERE run_id=$2 AND job_id=$3 AND attempt>$4)`), s.coordinator, lease.RunID, job, attempt); err != nil {
+			return false, err
+		}
 		if _, err = tx.ExecContext(ctx, c.query(`UPDATE ci_allocations SET accepted_result_id=$1,observed_relay=$2,capacity_reserved=0 WHERE allocation_id=$3`), e.ID, e.Relay, e.Allocation); err != nil {
 			return false, err
 		}
@@ -404,6 +463,11 @@ func (s *ParityCILedger) AcceptNixEvidence(ctx context.Context, lease ParityCILe
 		}
 	} else if _, err = tx.ExecContext(ctx, c.query(`UPDATE ci_jobs SET state='running' WHERE run_id=$1 AND job_id=$2 AND state='allocated'`), lease.RunID, job); err != nil {
 		return false, err
+	}
+	if e.Terminal || len(e.ReadySteps) > 0 {
+		if err := s.notifyNix(ctx, tx); err != nil {
+			return false, err
+		}
 	}
 	if err := tx.Commit(); err != nil {
 		return false, err

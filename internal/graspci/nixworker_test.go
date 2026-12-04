@@ -1,0 +1,516 @@
+package graspci
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"fiatjaf.com/nostr"
+	"github.com/coder/websocket"
+	"github.com/sharegap/grasp-gitea/internal/graspci/nixprovider"
+	"github.com/sharegap/grasp-gitea/internal/graspci/wire"
+	"github.com/sharegap/grasp-gitea/internal/graspci/workflow"
+	"github.com/sharegap/grasp-gitea/internal/nostrauthz"
+	"github.com/sharegap/grasp-gitea/internal/relay"
+	"github.com/sharegap/grasp-gitea/internal/store"
+)
+
+func TestNixSchedulerScriptedProvider(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 12*time.Second)
+	defer cancel()
+	coord, provider, recipient := nostr.Generate(), nostr.Generate(), nostr.Generate()
+	repository := nostrauthz.RepositoryCoordinate{OwnerPubkey: coord.Public().Hex(), RepoID: "fixture"}
+	var mu sync.Mutex
+	type subscriber struct {
+		ws     *websocket.Conn
+		filter nostr.Filter
+		id     string
+	}
+	readers := map[*websocket.Conn]subscriber{}
+	events := make(chan nostr.Event, 8)
+	var builds atomic.Int32
+	var hold atomic.Bool
+	held := make(chan nostr.Event, 1)
+	watchStarted := make(chan struct{})
+	var watchOnce sync.Once
+	send := func(ws *websocket.Conn, msg ...any) error {
+		raw, err := json.Marshal(msg)
+		if err != nil {
+			return err
+		}
+		return ws.Write(ctx, websocket.MessageText, raw)
+	}
+	broadcast := func(event nostr.Event) {
+		mu.Lock()
+		defer mu.Unlock()
+		for _, sub := range readers {
+			if sub.filter.Matches(event) {
+				_ = send(sub.ws, "EVENT", sub.id, event)
+			}
+		}
+	}
+	var endpoint string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Accept") == "application/nostr+json" {
+			_, _ = w.Write([]byte(`{"supported_nips":[1]}`))
+			return
+		}
+		ws, err := websocket.Accept(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer ws.CloseNow()
+		defer func() { mu.Lock(); delete(readers, ws); mu.Unlock() }()
+		for {
+			_, raw, err := ws.Read(ctx)
+			if err != nil {
+				return
+			}
+			var frame []json.RawMessage
+			if json.Unmarshal(raw, &frame) != nil || len(frame) < 2 {
+				return
+			}
+			switch string(frame[0]) {
+			case `"REQ"`:
+				var sub subscriber
+				sub.ws = ws
+				if len(frame) != 3 || json.Unmarshal(frame[1], &sub.id) != nil || json.Unmarshal(frame[2], &sub.filter) != nil {
+					return
+				}
+				mu.Lock()
+				readers[ws] = sub
+				err = send(ws, "EOSE", sub.id)
+				mu.Unlock()
+				if err != nil {
+					return
+				}
+			case `"EVENT"`:
+				var a nostr.Event
+				if json.Unmarshal(frame[1], &a) != nil || a.Kind != wire.Allocation {
+					return
+				}
+				if err := send(ws, "OK", a.ID.Hex(), true, ""); err != nil {
+					return
+				}
+				select {
+				case events <- a:
+				case <-ctx.Done():
+					return
+				}
+				var tags nostr.Tags
+				for _, tag := range a.Tags {
+					switch tag[0] {
+					case "a", "c", "w", "o", "r", "job", "E", "K", "P", "e", "k":
+						tags = append(tags, tag)
+					case "p":
+						if len(tag) < 4 || tag[3] != "job-provider" {
+							tags = append(tags, tag)
+						}
+					case "q":
+						if strings.HasPrefix(tag[1], "39842:") {
+							tags = append(tags, tag)
+						}
+					}
+				}
+				conclusion := "success"
+				if tagValue(a, "job") == "build" && builds.Add(1) == 1 {
+					conclusion = "failure"
+				}
+				tags = append(tags, nostr.Tag{"q", a.ID.Hex(), endpoint, coord.Public().Hex(), "job-allocation"}, nostr.Tag{"conclusion", conclusion}, nostr.Tag{"started_at", fmt.Sprint(a.CreatedAt)})
+				if tagValue(a, "job") == "test" {
+					tags = append(tags, nostr.Tag{"step", "unit", "Unit", "0", "10", "success", "artifacts-ready"}, nostr.Tag{"artifact", "https://blob.example/" + strings.Repeat("a", 64), "report.txt", "report", "unit"}, nostr.Tag{"output", "status", "passed"})
+				}
+				result := nostr.Event{Kind: wire.JobResult, CreatedAt: nostr.Now(), Tags: tags}
+				if err := result.Sign(provider); err != nil {
+					t.Error(err)
+					return
+				}
+				if tagValue(a, "job") == "watch" {
+					watchOnce.Do(func() { close(watchStarted) })
+				}
+				if tagValue(a, "job") == "test" {
+					var pt nostr.Tags
+					for _, tag := range result.Tags {
+						if tag[0] != "conclusion" && tag[0] != "output" {
+							pt = append(pt, tag)
+						}
+					}
+					at := nostr.Now()
+					progress := nostr.Event{Kind: wire.JobProgress, CreatedAt: at, Tags: append(pt, nostr.Tag{"d", a.ID.Hex()}, nostr.Tag{"expiration", fmt.Sprint(at + 1800)})}
+					if err := progress.Sign(provider); err != nil {
+						t.Error(err)
+						return
+					}
+					broadcast(progress)
+					select {
+					case <-ctx.Done():
+						return
+					case <-watchStarted:
+					}
+				}
+				if hold.CompareAndSwap(true, false) {
+					select {
+					case held <- result:
+					case <-ctx.Done():
+						return
+					}
+					continue
+				}
+				forged := result
+				forged.Tags = append(nostr.Tags{}, result.Tags...)
+				for i, tag := range forged.Tags {
+					if tag[0] == "job" {
+						forged.Tags[i] = nostr.Tag{"job", "wrong-job"}
+					}
+				}
+				if err := forged.Sign(provider); err != nil {
+					t.Error(err)
+					return
+				}
+				mu.Lock()
+				for _, sub := range readers {
+					if sub.filter.Matches(result) {
+						_ = send(sub.ws, "EVENT", sub.id, forged)
+						_ = send(sub.ws, "EVENT", sub.id, result)
+					}
+				}
+				mu.Unlock()
+			case `"CLOSE"`:
+				return
+			}
+		}
+	}))
+	defer server.Close()
+	endpoint = "ws" + strings.TrimPrefix(server.URL, "http") + "/"
+	client, err := relay.NewClientForEndpoint(endpoint, server.Client().Transport, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	db, err := store.Open(filepath.Join(t.TempDir(), "ci.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	ledger, err := db.ParityCILedger(coord.Public().Hex())
+	if err != nil {
+		t.Fatal(err)
+	}
+	catalog, err := nixprovider.NewCatalog([]nostr.PubKey{provider.Public()}, []nostr.PubKey{provider.Public()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := nostr.Now()
+	ad := nostr.Event{Kind: wire.ProviderOffering, CreatedAt: now - 1, Tags: nostr.Tags{{"d", "vm"}, {"W", "nix"}, {"S", "nix:x86_64-linux"}, {"allocation-key", "nip44-v2", recipient.Public().Hex(), endpoint}, {"isolation", "hardware-vm"}, {"capacity", "2", "2"}, {"expiration", fmt.Sprint(now + 1799)}}}
+	if err := ad.Sign(provider); err != nil {
+		t.Fatal(err)
+	}
+	if changed, err := catalog.Observe(ctx, ad, endpoint, now); err != nil || !changed {
+		t.Fatalf("initial ad: %v %v", changed, err)
+	}
+	dir := t.TempDir()
+	git := func(args ...string) string {
+		t.Helper()
+		cmd := exec.CommandContext(ctx, "git", append([]string{"-C", dir}, args...)...)
+		b, e := cmd.CombinedOutput()
+		if e != nil {
+			t.Fatalf("git %v: %s: %v", args, b, e)
+		}
+		return strings.TrimSpace(string(b))
+	}
+	git("init", "-q")
+	git("config", "user.name", "fixture")
+	git("config", "user.email", "fixture@example.test")
+	rel := ".grasp/nix/workflows/ci.yaml"
+	if err := os.MkdirAll(filepath.Dir(filepath.Join(dir, rel)), 0700); err != nil {
+		t.Fatal(err)
+	}
+	data := `version: 1
+system: x86_64-linux
+on: push
+jobs:
+  build: {build: packages.x86_64-linux.default}
+  test:
+    needs: [build]
+    steps:
+      - unit: {artifacts: {report: report.txt}}
+    public-outputs: {status: status.txt}
+    secrets: [TOKEN]
+  watch:
+    needs: [test#unit]
+    inputs: {test#unit: {artifacts: {report: required}}}
+  finish:
+    concurrency: {group: finishing}
+    needs: [test, test#unit]
+    inputs:
+      test: {outputs: {status: required}}
+      test#unit: {artifacts: {report: required}}
+`
+	for name, content := range map[string]string{rel: data, ".grasp/nix/workflows/pr.yaml": "version: 1\non: pull_request\njobs:\n  contributor: {build: packages.x86_64-linux.default}\n", "flake.nix": "{}\n", "flake.lock": "{}\n"} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(content), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	git("add", "--all")
+	git("-c", "core.hooksPath=/dev/null", "commit", "-qm", "fixture")
+	commit := git("rev-parse", "HEAD")
+	p := NixPlanner{Coordinator: coord.Public(), Ledger: ledger, Resolve: func(_ context.Context, t Trigger) ([]NixSource, error) {
+		kind := workflow.Push
+		var thread nostr.Tags
+		activity := ""
+		if t.Manual != nil {
+			kind = workflow.Manual
+		}
+		if t.Event.Kind == 1618 {
+			kind = workflow.PullRequest
+			activity = "opened"
+			thread = nostr.Tags{{"E", t.Event.ID.Hex()}, {"K", "1618"}, {"P", t.Event.PubKey.Hex()}, {"e", t.Event.ID.Hex()}, {"k", "1618"}, {"p", t.Event.PubKey.Hex()}}
+		}
+		return []NixSource{{GitDir: filepath.Join(dir, ".git"), Commit: commit, Trigger: workflow.Trigger{Kind: kind, Ref: "refs/heads/main", Activity: activity}, Thread: thread, Clones: []string{"https://git.example/repo.git"}, ResultRelays: []string{endpoint}}}, nil
+	}}
+	signer := NixWorkflowPublisher{Key: coord.Public(), Sign: func(ev *nostr.Event) error { return ev.Sign(coord) }}
+	checked := make(chan struct{}, 1)
+	worker := &NixWorker{Ledger: ledger, Catalog: catalog, Dialer: client, Publisher: signer, Prefix: "test", Authorize: func(ctx context.Context, b NixPlanBinding) (NixAuthorization, error) {
+		if b.Trigger.Manual != nil {
+			return NixAuthorization{Allowed: true}, nil
+		}
+		req, found, err := StandingRequest(ctx, ledger, repository.String(), map[string]bool{coord.Public().Hex(): true}, nil)
+		if !found {
+			select {
+			case checked <- struct{}{}:
+			default:
+			}
+			return NixAuthorization{}, err
+		}
+		return NixAuthorization{Allowed: true, CacheWrite: true, Request: &req}, err
+	}, Secrets: func(context.Context, NixPlanBinding, []string) (map[string][]byte, error) {
+		return map[string][]byte{"TOKEN": []byte("scheduler-fixture-secret")}, nil
+	}, Report: func(err error) { t.Log(err) }}
+	intake := Coordinator{PublicKey: coord.Public(), Ledger: ledger, Plan: p.Plan, PlanRestart: p.PlanRestart, PrepareQueued: signer.PrepareQueued, WakeBackend: worker.Wake, StatusPrefix: "test", ResolveScope: func(context.Context, nostrauthz.RepositoryCoordinate) (Scope, error) {
+		return Scope{Eligible: true, Maintainers: map[string]bool{coord.Public().Hex(): true}}, nil
+	}}
+	trigger := nostr.Event{Kind: 30618, CreatedAt: now, Tags: nostr.Tags{{"d", "fixture"}, {"refs/heads/main", commit}}}
+	if err := trigger.Sign(coord); err != nil {
+		t.Fatal(err)
+	}
+	source := Trigger{Event: trigger, Coordinate: repository}
+	plans, err := p.Plan(ctx, source)
+	if err != nil || len(plans) != 1 {
+		t.Fatalf("plan: %v %v", len(plans), err)
+	}
+	run := WorkflowRunID(coord.Public(), source, plans[0])
+	if err := intake.HandleAccepted(ctx, trigger, repository, Provenance{}); err != nil {
+		t.Fatal(err)
+	}
+	control := func(kind nostr.Kind, when nostr.Timestamp) nostr.Event {
+		event := nostr.Event{Kind: kind, CreatedAt: when, Tags: nostr.Tags{{"a", repository.String()}, {"p", coord.Public().Hex()}}}
+		if err := event.Sign(coord); err != nil {
+			t.Fatal(err)
+		}
+		if err := intake.HandleControl(ctx, event, endpoint); err != nil {
+			t.Fatal(err)
+		}
+		return event
+	}
+	control(wire.ServiceRequest, now-2)
+	control(wire.ServiceStop, now-1)
+	finished := make(chan error, 1)
+	go func() { finished <- worker.Run(ctx) }()
+	defer func() { cancel(); <-finished }()
+	select {
+	case <-checked:
+	case <-ctx.Done():
+		t.Fatal("scheduler did not evaluate stopped request")
+	}
+	select {
+	case event := <-events:
+		t.Fatalf("stopped service dispatched allocation %v", event.ID)
+	default:
+	}
+	request := control(wire.ServiceRequest, now)
+	for index, expect := range []string{"build", "build", "test", "watch", "finish"} {
+		select {
+		case <-ctx.Done():
+			t.Fatalf("did not dispatch %s", expect)
+		case a := <-events:
+			if tagValue(a, "job") != expect {
+				t.Fatalf("expected %s, got %s", expect, tagValue(a, "job"))
+			}
+			if index == 0 {
+				rotated := ad
+				rotated.CreatedAt = now
+				if err := rotated.Sign(provider); err != nil {
+					t.Fatal(err)
+				}
+				if changed, err := catalog.Observe(ctx, rotated, endpoint, nostr.Now()); err != nil || !changed {
+					t.Fatalf("rotate: %v %v", changed, err)
+				}
+			}
+			if expect == "test" && (a.Content == "" || strings.Contains(a.Content, "scheduler-fixture-secret") || tagValue(a, "recipient") != recipient.Public().Hex()) {
+				t.Fatal("secret-bearing allocation was not encrypted to the approved recipient")
+			}
+			if expect == "watch" {
+				found := false
+				for _, tag := range a.Tags {
+					if len(tag) >= 6 && tag[0] == "input" && strings.HasPrefix(tag[1], "39846:") {
+						found = true
+					}
+				}
+				if !found {
+					t.Fatal("step-gated job was not released by exact progress evidence")
+				}
+			}
+			if expect == "finish" {
+				inputs := 0
+				for _, tag := range a.Tags {
+					if tag[0] == "input" {
+						inputs++
+					}
+				}
+				if inputs != 2 {
+					t.Fatalf("not all frozen input references were dispatched: %v", a.Tags)
+				}
+			}
+		}
+	}
+	for {
+		wake := worker.changedChannel()
+		r, ok, err := ledger.Run(ctx, run)
+		if err != nil || !ok {
+			t.Fatalf("run missing: %v", err)
+		}
+		if r.State == "concluded" {
+			break
+		}
+		select {
+		case <-ctx.Done():
+			t.Fatal("run did not finalize")
+		case <-wake:
+		}
+	}
+	out, err := ledger.DueRelayDeliveries(ctx, 128)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var aggregate nostr.Event
+	for _, item := range out {
+		var ev nostr.Event
+		if json.Unmarshal(item.Payload, &ev) == nil && ev.Kind == wire.WorkflowResult {
+			r, err := wire.ParseWorkflow(&ev, nostr.Now())
+			if err != nil || r.Conclusion != "success" || len(r.Jobs) != 4 || r.ServiceRequestID != request.ID.Hex() {
+				t.Fatalf("wrong signed aggregate: %+v %v", r, err)
+			}
+			aggregate = ev
+		}
+	}
+	if aggregate.ID == (nostr.ID{}) {
+		t.Fatal("missing durable signed aggregate")
+	}
+	manual := nostr.Event{Kind: wire.ManualTrigger, CreatedAt: nostr.Now(), Tags: nostr.Tags{{"a", repository.String()}, {"p", coord.Public().Hex()}, {"c", commit}, {"w", plans[0].Path, plans[0].SHA256}, {"r", "refs/heads/main"}, {"U", aggregate.ID.Hex(), "finish"}}}
+	if err := manual.Sign(coord); err != nil {
+		t.Fatal(err)
+	}
+	hold.Store(true)
+	if err := intake.HandleControl(ctx, manual, endpoint); err != nil {
+		t.Fatal(err)
+	}
+	var restartedID string
+	select {
+	case <-ctx.Done():
+		t.Fatal("bound restart did not dispatch")
+	case allocation := <-events:
+		if tagValue(allocation, "job") != "finish" || tagValue(allocation, "o") != "manual" {
+			t.Fatalf("restart replayed wrong job or context: %v", allocation.Tags)
+		}
+		for _, tag := range allocation.Tags {
+			if len(tag) > 1 && tag[0] == "q" && strings.HasPrefix(tag[1], "39842:") {
+				restartedID = strings.TrimPrefix(tag[1], "39842:"+coord.Public().Hex()+":")
+			}
+		}
+	}
+	var late nostr.Event
+	select {
+	case <-ctx.Done():
+		t.Fatal("fixture did not reserve the effectful restart")
+	case late = <-held:
+	}
+	for _, kind := range []nostr.Kind{wire.WorkflowCancel, wire.WorkflowForce} {
+		ev := nostr.Event{Kind: kind, CreatedAt: nostr.Now(), Tags: nostr.Tags{{"a", repository.String()}, {"p", coord.Public().Hex()}, {"r", restartedID}}}
+		if err := ev.Sign(coord); err != nil {
+			t.Fatal(err)
+		}
+		if err := intake.HandleControl(ctx, ev, endpoint); err != nil {
+			t.Fatal(err)
+		}
+		want := wire.AllocationCancel
+		if kind == wire.WorkflowForce {
+			want = wire.AllocationForce
+		}
+		for {
+			wake := worker.changedChannel()
+			out, err := ledger.DueRelayDeliveries(ctx, 128)
+			if err != nil {
+				t.Fatal(err)
+			}
+			signed := false
+			for _, item := range out {
+				var e nostr.Event
+				if json.Unmarshal(item.Payload, &e) == nil && e.Kind == want && e.Content != "" {
+					signed = true
+					break
+				}
+			}
+			if signed {
+				break
+			}
+			select {
+			case <-ctx.Done():
+				t.Fatalf("allocation cancellation %v not queued", want)
+			case <-wake:
+			}
+		}
+	}
+	if r, _, err := ledger.Run(ctx, restartedID); err != nil || r.State != "cancelling" {
+		t.Fatalf("cancellation was treated as cleanup: %v %v", r.State, err)
+	}
+	broadcast(late)
+	for {
+		wake := worker.changedChannel()
+		r, _, err := ledger.Run(ctx, restartedID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if r.State == "concluded" {
+			break
+		}
+		select {
+		case <-ctx.Done():
+			t.Fatal("late signed evidence did not settle cancelled run")
+		case <-wake:
+		}
+	}
+	pr := nostr.Event{Kind: 1618, CreatedAt: nostr.Now(), Tags: nostr.Tags{{"a", repository.String()}, {"c", commit}}}
+	if err := pr.Sign(nostr.Generate()); err != nil {
+		t.Fatal(err)
+	}
+	if err := intake.HandleAccepted(ctx, pr, repository, Provenance{Relay: endpoint}); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-ctx.Done():
+		t.Fatal("contributor PR did not dispatch")
+	case a := <-events:
+		if tagValue(a, "job") != "contributor" || tagValue(a, "o") != "pull_request" || a.Content != "" || tagValue(a, "cache-write") != "none" || tagValue(a, "secret") != "" {
+			t.Fatalf("invalid PR allocation policy: %v", a.Tags)
+		}
+	}
+}

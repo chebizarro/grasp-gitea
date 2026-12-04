@@ -47,6 +47,42 @@ func PeelCommit(ctx context.Context, gitDir string, objects []string) (string, e
 	return commit, nil
 }
 
+// ChangedFiles compares two exact admitted object IDs. A missing predecessor
+// leaves the diff unknown (nil), rather than misreporting an empty diff.
+func ChangedFiles(ctx context.Context, gitDir, before, after string, mergeBase bool) ([]string, error) {
+	if before == "" {
+		return nil, nil
+	}
+	base, err := PeelCommit(ctx, gitDir, []string{before})
+	if err != nil {
+		return nil, err
+	}
+	head, err := PeelCommit(ctx, gitDir, []string{after})
+	if err != nil {
+		return nil, err
+	}
+	ref := head
+	if mergeBase {
+		ref = base + "..." + head
+	}
+	args := []string{"diff", "--no-ext-diff", "--no-textconv", "--no-renames", "--name-only", "-z"}
+	if !mergeBase {
+		args = append(args, base)
+	}
+	args = append(args, ref, "--")
+	raw, err := gitOutput(ctx, gitDir, 2<<20, args...)
+	if err != nil {
+		return nil, err
+	}
+	files := []string{}
+	for n := range bytes.SplitSeq(raw, []byte{0}) {
+		if len(n) != 0 {
+			files = append(files, string(n))
+		}
+	}
+	return files, nil
+}
+
 // Discover reads immediate workflow files from one immutable Git tree. A
 // preferred tree with no workflows still suppresses the legacy tree.
 func Discover(ctx context.Context, gitDir, commit string) ([]File, error) {

@@ -11,9 +11,11 @@ import (
 
 	"fiatjaf.com/nostr"
 	"github.com/sharegap/grasp-gitea/internal/graspci/nixprovider"
+	"github.com/sharegap/grasp-gitea/internal/graspci/wire"
 	"github.com/sharegap/grasp-gitea/internal/graspci/workflow"
 	"github.com/sharegap/grasp-gitea/internal/relay"
 	"github.com/sharegap/grasp-gitea/internal/store"
+	"strings"
 )
 
 // NixSource is returned by an admission-backed resolver. It carries immutable
@@ -22,6 +24,7 @@ type NixSource struct {
 	GitDir, Commit string
 	Commits        []string
 	Trigger        workflow.Trigger
+	Trusted        bool
 	PRBound        bool
 	// Thread holds verified PR bindings, or the signed issue/release context
 	// tags derived from the accepted activity and repository binding.
@@ -30,23 +33,28 @@ type NixSource struct {
 }
 
 type NixPlanBinding struct {
-	Version      int        `json:"schema_version"`
-	Trigger      Trigger    `json:"trigger"`
-	Common       nostr.Tags `json:"common"`
-	Clones       []string   `json:"clones"`
-	ResultRelays []string   `json:"result_relays"`
-	PRBound      bool       `json:"pr_bound"`
+	Version        int        `json:"schema_version"`
+	Trigger        Trigger    `json:"trigger"`
+	Common         nostr.Tags `json:"common"`
+	Clones         []string   `json:"clones"`
+	ResultRelays   []string   `json:"result_relays"`
+	PRBound        bool       `json:"pr_bound"`
+	PRRoot         string     `json:"pr_root,omitempty"`
+	ReleaseAddress string     `json:"release_address,omitempty"`
 }
 
 type NixPlanDocument struct {
-	Version   int                      `json:"schema_version"`
-	Jobs      map[string]*workflow.Job `json:"jobs"`
-	Reuse     string                   `json:"reuse"`
-	Supersede bool                     `json:"supersede_pr"`
+	Version      int                      `json:"schema_version"`
+	Jobs         map[string]*workflow.Job `json:"jobs"`
+	Reuse        string                   `json:"reuse"`
+	RestartRun   string                   `json:"restart_run,omitempty"`
+	RetainedJobs map[string]string        `json:"retained_jobs,omitempty"`
+	Supersede    bool                     `json:"supersede_pr"`
 }
 
 type NixPlanner struct {
 	Coordinator nostr.PubKey
+	Ledger      *store.ParityCILedger
 	Resolve     func(context.Context, Trigger) ([]NixSource, error)
 }
 
@@ -73,6 +81,125 @@ func (p NixPlanner) Plan(ctx context.Context, t Trigger) ([]WorkflowIntent, erro
 		}
 	}
 	return plans, nil
+}
+
+// PlanRestart verifies the retained signed aggregate and exact committed bytes
+// again; it never falls back to a fresh invocation after a bad U request.
+func (p NixPlanner) PlanRestart(ctx context.Context, t Trigger, signed nostr.Event) ([]WorkflowIntent, error) {
+	if p.Ledger == nil || p.Resolve == nil || t.Manual == nil || t.Manual.RestartResult != signed.ID.Hex() || signed.PubKey != p.Coordinator {
+		return nil, nil
+	}
+	result, err := wire.ParseWorkflow(&signed, nostr.Now())
+	if err != nil || signed.Kind != wire.WorkflowResult || len(result.Repositories) < 1 || result.Repositories[0] != t.Coordinate.String() {
+		return nil, nil
+	}
+	old, ok, err := p.Ledger.Run(ctx, result.RunID)
+	if err != nil || !ok {
+		return nil, err
+	}
+	if old.State != "concluded" || old.Backend != "nix" || old.Commit != result.Commits[0] || old.WorkflowPath != result.Path || old.WorkflowSHA256 != result.SHA256 {
+		return nil, nil
+	}
+	sources, err := p.Resolve(ctx, t)
+	if err != nil {
+		return nil, err
+	}
+	if len(sources) != 1 || sources[0].Commit != old.Commit {
+		return nil, nil
+	}
+	source := sources[0]
+	files, err := workflow.Discover(ctx, source.GitDir, old.Commit)
+	if err != nil {
+		return nil, err
+	}
+	if !slices.ContainsFunc(files, func(f workflow.File) bool { return f.Path == old.WorkflowPath && f.SHA256 == old.WorkflowSHA256 }) {
+		return nil, nil
+	}
+	var b NixPlanBinding
+	var plan NixPlanDocument
+	reader := json.NewDecoder(strings.NewReader(old.Plan))
+	reader.UseNumber()
+	if json.Unmarshal([]byte(old.Binding), &b) != nil || reader.Decode(&plan) != nil || plan.Version != 1 || b.Version != 1 {
+		return nil, errors.New("invalid retained Nix plan")
+	}
+	if b.PRBound != source.PRBound {
+		return nil, nil
+	}
+	requested, err := NixRestartJobs(plan.Jobs, t.Manual.RestartJob)
+	if err != nil {
+		return nil, nil
+	}
+	selected := map[string]*workflow.Job{}
+	for _, id := range requested {
+		selected[id] = plan.Jobs[id]
+	}
+	if err := applyNixManualOverrides(t.Event.Tags, selected); err != nil {
+		return nil, nil
+	}
+	jobs, err := p.Ledger.NixJobs(ctx, old.RunID)
+	if err != nil {
+		return nil, err
+	}
+	byID := map[string]wire.JobQuote{}
+	for _, q := range result.Jobs {
+		byID[q.Job] = q
+	}
+	plan.RestartRun = old.RunID
+	plan.RetainedJobs = map[string]string{}
+	for _, job := range jobs {
+		if selected[job.ID] != nil {
+			continue
+		}
+		quote, ok := byID[job.ID]
+		if !ok || quote.EventID != job.ResultID {
+			return nil, nil
+		}
+		proof, err := p.Ledger.NixProof(ctx, job.ResultID)
+		if err != nil {
+			return nil, err
+		}
+		var ev nostr.Event
+		if json.Unmarshal(proof.Raw, &ev) != nil || wire.VerifyJobQuote(quote, &ev) != nil {
+			return nil, nil
+		}
+		plan.RetainedJobs[job.ID] = job.ResultID
+	}
+	edges, err := p.Ledger.NixRestartEdges(ctx, old.RunID)
+	if err != nil {
+		return nil, err
+	}
+	var replayEdges []store.CIPlanEdge
+	for _, e := range edges {
+		if selected[e.Job] == nil {
+			continue
+		}
+		if e.Run == old.RunID && selected[e.PrerequisiteJob] != nil {
+			e.Run = ""
+			e.Evidence = ""
+		} else if e.Evidence == "" {
+			return nil, nil
+		}
+		replayEdges = append(replayEdges, e)
+	}
+	b.Trigger = t
+	b.ReleaseAddress = ""
+	b.PRRoot = "" // explicit maintainers' manual restarts are never superseded
+	b.Clones = source.Clones
+	b.ResultRelays = source.ResultRelays
+	for i, tag := range b.Common {
+		if len(tag) > 0 && tag[0] == "o" {
+			b.Common[i] = nostr.Tag{"o", "manual"}
+		}
+	}
+	doc, err := json.Marshal(plan)
+	if err != nil {
+		return nil, err
+	}
+	raw, err := json.Marshal(b)
+	if err != nil {
+		return nil, err
+	}
+	return []WorkflowIntent{{Commit: old.Commit, Path: old.WorkflowPath, SHA256: old.WorkflowSHA256, Family: "nix", Backend: "nix", Binding: raw, Plan: doc, RestartSource: signed.ID.Hex(), TriggerBinding: signed.ID.Hex() + ":" + t.Manual.RestartJob, Jobs: slices.Sorted(maps.Keys(plan.Jobs)), Edges: replayEdges}}, nil
 }
 
 func (p NixPlanner) planSource(ctx context.Context, t Trigger, s NixSource) ([]WorkflowIntent, error) {
@@ -164,7 +291,24 @@ func (p NixPlanner) planSource(ctx context.Context, t Trigger, s NixSource) ([]W
 				return nil, err
 			}
 		}
-		binding, err := json.Marshal(NixPlanBinding{Version: 1, Trigger: t, Common: common, Clones: s.Clones, ResultRelays: destinations, PRBound: s.PRBound || s.Trigger.Kind == workflow.PullRequest || t.Manual != nil && t.Manual.PRRoot != ""})
+		prRoot := ""
+		if s.Trigger.Kind == workflow.PullRequest {
+			for _, tag := range s.Thread {
+				if len(tag) > 1 && tag[0] == "E" {
+					prRoot = tag[1]
+					break
+				}
+			}
+		}
+		releaseAddress := ""
+		if s.Trigger.Kind == workflow.Release {
+			for _, tag := range s.Thread {
+				if len(tag) > 1 && tag[0] == "a" && strings.HasPrefix(tag[1], "30063:") {
+					releaseAddress = tag[1]
+				}
+			}
+		}
+		binding, err := json.Marshal(NixPlanBinding{PRRoot: prRoot, ReleaseAddress: releaseAddress, Version: 1, Trigger: t, Common: common, Clones: s.Clones, ResultRelays: destinations, PRBound: s.PRBound || s.Trigger.Kind == workflow.PullRequest || t.Manual != nil && t.Manual.PRRoot != ""})
 		if err != nil {
 			return nil, err
 		}
@@ -172,7 +316,20 @@ func (p NixPlanner) planSource(ctx context.Context, t Trigger, s NixSource) ([]W
 		if err != nil {
 			return nil, err
 		}
-		intent := WorkflowIntent{Commit: s.Commit, Path: f.Path, SHA256: f.SHA256, Family: "nix", Backend: "nix", Binding: binding, Plan: spec, TriggerBinding: string(triggerKey), Jobs: slices.Sorted(maps.Keys(jobs))}
+		reuseKey := ""
+		if t.Manual == nil && w.Reuse != "never" && (w.Reuse != "oid" || len(s.Commits) <= 2) {
+			oid := s.Commit
+			if w.Reuse == "oid" && len(s.Commits) == 2 {
+				oid = s.Commits[1]
+			}
+			var contextTags nostr.Tags
+			if s.Trigger.Kind != workflow.Push {
+				contextTags = s.Thread
+			}
+			reuse, _ := json.Marshal([]any{t.Coordinate.String(), f.Path, f.SHA256, w.Reuse, oid, s.Trusted, s.PRBound || s.Trigger.Kind == workflow.PullRequest, jobs, contextTags})
+			reuseKey = string(reuse)
+		}
+		intent := WorkflowIntent{NixReuse: reuseKey, Commit: s.Commit, Path: f.Path, SHA256: f.SHA256, Family: "nix", Backend: "nix", Binding: binding, Plan: spec, TriggerBinding: string(triggerKey), Jobs: slices.Sorted(maps.Keys(jobs))}
 		intents[name] = intent
 		runIDs[name] = WorkflowRunID(p.Coordinator, t, intent)
 	}
