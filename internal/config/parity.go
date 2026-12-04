@@ -43,6 +43,7 @@ type ParityConfig struct {
 	GRASPCISecretStorageKeyFile, GRASPCIOperatorSecretsFile                             string
 
 	prsRootExplicit, bootstrapRelaysExplicit, ciRelaysExplicit bool
+	admissionOwnerKeys                                         []nostr.PubKey
 }
 
 func (c *Config) loadParity() error {
@@ -377,8 +378,14 @@ func parityActSelector(raw string) (string, bool) {
 	return raw, ok && parityIdentifier.MatchString(label) && label == strings.ToLower(label)
 }
 
+// AdmissionOwnerKeys returns only public identities; no signer is opened or retained.
+func (p ParityConfig) AdmissionOwnerKeys() []nostr.PubKey {
+	return append([]nostr.PubKey(nil), p.admissionOwnerKeys...)
+}
+
 func (c *Config) validateParityCredentials() error {
 	p := &c.ParityConfig
+	p.admissionOwnerKeys = nil
 	if p.GRASPServiceSignerFile == "" && p.GRASPCICoordinatorSignerFile == "" && p.GRASPCIActSignerFile == "" &&
 		p.GRASPBlossomKeeperSignerFile == "" && p.GRASPCISecretStorageKeyFile == "" && p.GRASPCIOperatorSecretsFile == "" {
 		return nil
@@ -448,6 +455,10 @@ func (c *Config) validateParityCredentials() error {
 			return fmt.Errorf("%s must not reuse the %s signer", x.key, previous)
 		}
 		pubkeys[pub] = x.key
+		switch x.key {
+		case "GRASP_SERVICE_SIGNER_FILE", "GRASP_CI_COORDINATOR_SIGNER_FILE", "GRASP_CI_ACT_SIGNER_FILE":
+			p.admissionOwnerKeys = append(p.admissionOwnerKeys, pub)
+		}
 	}
 	return nil
 }

@@ -10,9 +10,12 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"path"
+	"strconv"
 	"strings"
 
 	"github.com/sharegap/grasp-gitea/internal/giteaproxy"
+	"github.com/sharegap/grasp-gitea/internal/nostrauthz"
 )
 
 const (
@@ -48,10 +51,51 @@ func (s *Server) rootHandler(w http.ResponseWriter, r *http.Request) {
 
 	// Full-proxy mode: the bridge fronts all of Gitea.
 	if s.giteaProxy != nil && s.giteaProxy.FullProxyEnabled() {
+		if !s.allowPhysicalRepository(w, r) {
+			return
+		}
 		s.giteaProxy.ServeHTTP(w, r)
 		return
 	}
 	http.NotFound(w, r)
+}
+
+// Check both conventional Git/browser aliases and repository REST paths
+// before the generic Gitea proxy can reach the backend.
+func (s *Server) allowPhysicalRepository(w http.ResponseWriter, r *http.Request) bool {
+	if s.store == nil {
+		return true
+	}
+	parts := strings.Split(strings.TrimPrefix(path.Clean(r.URL.Path), "/"), "/")
+	var owner, repo string
+	var id int64
+	if len(parts) >= 5 && parts[0] == "api" && parts[1] == "v1" && parts[2] == "repos" {
+		owner, repo = parts[3], parts[4]
+	} else if len(parts) >= 4 && parts[0] == "api" && parts[1] == "v1" && parts[2] == "repositories" {
+		id, _ = strconv.ParseInt(parts[3], 10, 64)
+	} else if len(parts) >= 2 {
+		owner, repo = parts[0], parts[1]
+	}
+	if (owner == "" || repo == "") && id <= 0 {
+		return true
+	}
+	visible, err := s.store.PhysicalRepositoryVisible(r.Context(), owner, repo, id)
+	if err == nil && visible && strings.HasSuffix(strings.ToLower(repo), ".git") {
+		visible, err = s.store.PhysicalRepositoryVisible(r.Context(), owner, repo[:len(repo)-4], id)
+	}
+	if err == nil && visible && strings.HasSuffix(strings.ToLower(repo), ".wiki.git") {
+		// Gitea serves the wiki Git database under the parent repository.
+		visible, err = s.store.PhysicalRepositoryVisible(r.Context(), owner, repo[:len(repo)-len(".wiki.git")], id)
+	}
+	if err != nil {
+		http.Error(w, "repository visibility unavailable", http.StatusServiceUnavailable)
+		return false
+	}
+	if !visible {
+		http.NotFound(w, r)
+		return false
+	}
+	return true
 }
 
 // isRelayRootRequest reports whether a request to "/" is relay traffic.
@@ -109,6 +153,18 @@ func (s *Server) gitHTTPNpubProxy(w http.ResponseWriter, r *http.Request, npub, 
 	}
 
 	mapping, err := s.store.GetMapping(r.Context(), npub, repoID)
+	if err == nil {
+		coordinate := nostrauthz.RepositoryCoordinate{OwnerPubkey: mapping.Pubkey, RepoID: mapping.RepoID}
+		_, visible, visibilityErr := s.store.RepositoryVisibility(r.Context(), coordinate.String())
+		if visibilityErr != nil {
+			http.Error(w, "repository visibility unavailable", http.StatusServiceUnavailable)
+			return
+		}
+		if !visible {
+			http.NotFound(w, r)
+			return
+		}
+	}
 	if err == nil && mapping.Migrating && mappedRequestWrites(r, gitSubpath) {
 		if s.logger != nil {
 			s.logger.Info("refusing write while repository migration is in progress", "npub", npub, "repo_id", repoID)

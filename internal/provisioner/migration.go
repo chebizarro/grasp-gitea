@@ -106,7 +106,7 @@ func (s *Service) migrateExistingLocked(ctx context.Context, tenant store.Manage
 		return store.Mapping{}, err
 	}
 
-	if err := s.store.SetMappingMigrating(ctx, mapping.Npub, mapping.RepoID, true); err != nil {
+	if err := s.setMappingMigrating(ctx, mapping.Npub, mapping.RepoID, true); err != nil {
 		return store.Mapping{}, fmt.Errorf("quiesce mapping: %w", err)
 	}
 	// Gitea's archived state is the outer write barrier: it rejects new direct
@@ -190,7 +190,7 @@ func (s *Service) migrateExistingLocked(ctx context.Context, tenant store.Manage
 	if err := s.installer.UnquiesceAt(tenant.OrgName, newName); err != nil {
 		return store.Mapping{}, fmt.Errorf("unquiesce migrated repository: %w", err)
 	}
-	if err := s.store.SetMappingMigrating(ctx, mapping.Npub, mapping.RepoID, false); err != nil {
+	if err := s.setMappingMigrating(ctx, mapping.Npub, mapping.RepoID, false); err != nil {
 		return store.Mapping{}, fmt.Errorf("unquiesce migrated mapping: %w", err)
 	}
 	if err := s.authStore.DeleteRepoMigration(ctx, mapping.Npub, mapping.RepoID); err != nil {
@@ -268,7 +268,7 @@ func (s *Service) rollbackMigrationLocked(ctx context.Context, journal store.Rep
 	if repo, err := s.requireMigrationRepoState(ctx, owner, name, journal.GiteaRepoID); err != nil || !repo.Archived {
 		return fmt.Errorf("verify recovery archive barrier: archived=%v err=%v", repo.Archived, err)
 	}
-	if err := s.store.SetMappingMigrating(ctx, journal.Npub, journal.RepoID, true); err != nil {
+	if err := s.setMappingMigrating(ctx, journal.Npub, journal.RepoID, true); err != nil {
 		return fmt.Errorf("restore mapping quiesce barrier: %w", err)
 	}
 	if err := s.requireMigrationRepo(ctx, owner, name, journal.GiteaRepoID); err != nil {
@@ -348,7 +348,7 @@ func (s *Service) rollbackMigrationLocked(ctx context.Context, journal store.Rep
 	if ready, err := s.requireMigrationRepoState(ctx, journal.OldOwner, journal.OldRepoName, journal.GiteaRepoID); err != nil || ready.Archived {
 		return s.reestablishMigrationBarriers(ctx, journal, fmt.Errorf("verify cleared Gitea write barrier: archived=%v err=%v", ready.Archived, err))
 	}
-	if err := s.store.SetMappingMigrating(ctx, journal.Npub, journal.RepoID, false); err != nil {
+	if err := s.setMappingMigrating(ctx, journal.Npub, journal.RepoID, false); err != nil {
 		return s.reestablishMigrationBarriers(ctx, journal, fmt.Errorf("clear mapping quiesce: %w", err))
 	}
 	if err := s.authStore.DeleteRepoMigration(ctx, journal.Npub, journal.RepoID); err != nil {
@@ -427,7 +427,7 @@ func (s *Service) verifyMigrationRestore(ctx context.Context, journal store.Repo
 func (s *Service) reestablishMigrationBarriers(ctx context.Context, journal store.RepoMigration, cause error) error {
 	var errs []error
 	errs = append(errs, cause)
-	if err := s.store.SetMappingMigrating(ctx, journal.Npub, journal.RepoID, true); err != nil {
+	if err := s.setMappingMigrating(ctx, journal.Npub, journal.RepoID, true); err != nil {
 		errs = append(errs, fmt.Errorf("re-establish mapping quiesce: %w", err))
 	}
 	if err := s.requireMigrationRepo(ctx, journal.OldOwner, journal.OldRepoName, journal.GiteaRepoID); err != nil {

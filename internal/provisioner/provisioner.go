@@ -53,6 +53,10 @@ type Service struct {
 	// races when multiple events for the same repo arrive simultaneously.
 	repoMu    sync.Mutex
 	repoLocks map[string]*sync.Mutex
+
+	// Admission and migration share bounded, coordinate-keyed local locks.
+	// They do not hold this gate across remote Gitea or relay calls.
+	placementLocks [256]sync.Mutex
 }
 
 // SetPolicyStore makes repository admission consult live policy snapshots.
@@ -93,6 +97,31 @@ func (s *Service) lockRepo(npub, _ string) *sync.Mutex {
 	s.repoMu.Unlock()
 	mu.Lock()
 	return mu
+}
+
+// WithRepositoryPlacement shares the placement fence with tenant moves.
+// Admission may check local objects or commit refs here, but must not do relay I/O.
+func (s *Service) WithRepositoryPlacement(owner nostr.PubKey, repoID string, fn func() error) error {
+	return s.withPlacementKey(nip19.EncodeNpub(owner), repoID, fn)
+}
+
+func (s *Service) withPlacementKey(npub, repoID string, fn func() error) error {
+	key := sha256.Sum256([]byte(npub + "\x00" + repoID))
+	mu := &s.placementLocks[key[0]]
+	mu.Lock()
+	defer mu.Unlock()
+	return fn()
+}
+
+func (s *Service) setMappingMigrating(ctx context.Context, npub, repoID string, active bool) error {
+	return s.withPlacementKey(npub, repoID, func() error { return s.store.SetMappingMigrating(ctx, npub, repoID, active) })
+}
+
+// IsListedAnnouncement applies the same listed rule used by provisioning.
+func (s *Service) IsListedAnnouncement(ev nostr.Event) bool {
+	repoID := ev.Tags.GetD()
+	cloneURL, ok := findCloneForService(ev.Tags, s.cfg.GraspPublicURL, s.cfg.ClonePrefix, nip19.EncodeNpub(ev.PubKey), repoID)
+	return repoID != "" && ok && cloneMatchesRepoID(cloneURL, repoID) && hasRelayForService(ev.Tags, s.serviceRelayURL())
 }
 
 // linkedOwner returns the organization explicitly linked to this Nostr
@@ -384,7 +413,7 @@ func (s *Service) provisionFromAnnouncement(ctx context.Context, npub string, pu
 		SourceEvent:       sourceEvent,
 		HookInstalled:     false,
 	}
-	if err := s.store.UpsertMapping(ctx, mapping); err != nil {
+	if err := s.withPlacementKey(mapping.Npub, mapping.RepoID, func() error { return s.store.UpsertMapping(ctx, mapping) }); err != nil {
 		return fmt.Errorf("save mapping: %w", err)
 	}
 	if tenantPlaced {

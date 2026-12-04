@@ -182,8 +182,22 @@ func (r *Runner) Enabled() bool {
 	return r != nil && r.enabled
 }
 
-// HandleEvent consumes NIP-34 repository state (push) and PR/patch events.
+// HandleEvent consumes legacy NIP-34 state and PR/patch events from a subscriber.
 func (r *Runner) HandleEvent(ctx context.Context, ev *nostr.Event) error {
+	return r.handleEvent(ctx, ev, nil)
+}
+
+// HandleAcceptedEvent routes an admission-feed event by its resolved owner
+// coordinate. Signed p/a hints and the signer cannot select another mapping;
+// execution still uses the existing workflow authorizer and claim gates.
+func (r *Runner) HandleAcceptedEvent(ctx context.Context, ev *nostr.Event, coordinate nostrauthz.RepositoryCoordinate) error {
+	if coordinate.OwnerPubkey == "" || coordinate.RepoID == "" {
+		return nil
+	}
+	return r.handleEvent(ctx, ev, &coordinate)
+}
+
+func (r *Runner) handleEvent(ctx context.Context, ev *nostr.Event, coordinate *nostrauthz.RepositoryCoordinate) error {
 	if !r.Enabled() || ev == nil {
 		return nil
 	}
@@ -193,36 +207,44 @@ func (r *Runner) HandleEvent(ctx context.Context, ev *nostr.Event) error {
 	}
 	ctx = telemetry.ContextWithTraceTags(ctx, tagValue(ev.Tags, "traceparent"), tagValue(ev.Tags, "tracestate"))
 	switch ev.Kind {
-	case relay.KindRepositoryState:
-		return r.handleRepositoryState(ctx, ev)
-	case relay.KindPatch, relay.KindPROpen, relay.KindPRUpdate:
-		return r.handlePullRequestEvent(ctx, ev)
+	case relay.KindRepositoryState, relay.KindPatch, relay.KindPROpen, relay.KindPRUpdate:
 	default:
 		return nil
 	}
-}
-
-func (r *Runner) handleRepositoryState(ctx context.Context, ev *nostr.Event) error {
-	repoID := tagValue(ev.Tags, "d")
-	if repoID == "" {
-		return nil
-	}
-	mapping, ok, err := r.mappingForState(ctx, ev, repoID)
-	if err != nil || !ok {
-		return err
-	}
-	for _, tip := range branchTips(ev.Tags) {
-		if err := r.runForCommit(ctx, mapping, ev, "push", tip.Branch, tip.Commit); err != nil {
+	var mapping store.Mapping
+	var ok bool
+	var err error
+	if coordinate != nil {
+		// Placement can change after acceptance. Look it up now, on this
+		// coordinate only; keep the feed item pending during a move.
+		mapping, err = r.store.GetProvisionedMappingByRepoAddr(ctx, coordinate.OwnerPubkey, coordinate.RepoID)
+		if err != nil {
+			return fmt.Errorf("load admitted HiveCI repository %s: %w", coordinate, err)
+		}
+		if mapping.Pubkey != coordinate.OwnerPubkey || mapping.RepoID != coordinate.RepoID {
+			return fmt.Errorf("HiveCI mapping does not match admitted repository %s", coordinate)
+		}
+	} else {
+		if ev.Kind == relay.KindRepositoryState {
+			repoID := tagValue(ev.Tags, "d")
+			if repoID == "" {
+				return nil
+			}
+			mapping, ok, err = r.mappingForState(ctx, ev, repoID)
+		} else {
+			mapping, ok, err = r.mappingForAddress(ctx, ev)
+		}
+		if err != nil || !ok {
 			return err
 		}
 	}
-	return nil
-}
-
-func (r *Runner) handlePullRequestEvent(ctx context.Context, ev *nostr.Event) error {
-	mapping, ok, err := r.mappingForAddress(ctx, ev)
-	if err != nil || !ok {
-		return err
+	if ev.Kind == relay.KindRepositoryState {
+		for _, tip := range branchTips(ev.Tags) {
+			if err := r.runForCommit(ctx, mapping, ev, "push", tip.Branch, tip.Commit); err != nil {
+				return err
+			}
+		}
+		return nil
 	}
 	commit := strings.TrimSpace(tagValue(ev.Tags, "c"))
 	if !validCommitSHA.MatchString(commit) {
