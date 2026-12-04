@@ -380,6 +380,11 @@ func main() {
 		logger.Info("shared Postgres auth store enabled")
 	}
 
+	if err := bindCIStartup(context.Background(), cfg.ParityConfig, st, postgresStore); err != nil {
+		logger.Error("failed to bind parity CI ledger", "error", err)
+		os.Exit(1)
+	}
+
 	giteaClient := gitea.NewClient(cfg.GiteaURL, cfg.GiteaAdminToken).WithAdminUser(cfg.GiteaAdminUser)
 	hookInstaller := hooks.NewInstaller(cfg.GiteaRepositoriesDir, cfg.HookBinaryPath, cfg.HookRelayURL)
 	hookInstaller.SetPolicyStore(policies)

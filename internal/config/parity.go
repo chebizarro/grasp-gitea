@@ -44,6 +44,7 @@ type ParityConfig struct {
 
 	prsRootExplicit, bootstrapRelaysExplicit, ciRelaysExplicit bool
 	admissionOwnerKeys                                         []nostr.PubKey
+	ciCoordinatorPub, ciActPub, servicePub                     nostr.PubKey
 }
 
 func (c *Config) loadParity() error {
@@ -383,9 +384,15 @@ func (p ParityConfig) AdmissionOwnerKeys() []nostr.PubKey {
 	return append([]nostr.PubKey(nil), p.admissionOwnerKeys...)
 }
 
+// CIActorKeys returns the public signer identities validated at boot.
+func (p ParityConfig) CIActorKeys() (coordinator, actPublisher, service nostr.PubKey) {
+	return p.ciCoordinatorPub, p.ciActPub, p.servicePub
+}
+
 func (c *Config) validateParityCredentials() error {
 	p := &c.ParityConfig
 	p.admissionOwnerKeys = nil
+	p.ciCoordinatorPub, p.ciActPub, p.servicePub = nostr.PubKey{}, nostr.PubKey{}, nostr.PubKey{}
 	if p.GRASPServiceSignerFile == "" && p.GRASPCICoordinatorSignerFile == "" && p.GRASPCIActSignerFile == "" &&
 		p.GRASPBlossomKeeperSignerFile == "" && p.GRASPCISecretStorageKeyFile == "" && p.GRASPCIOperatorSecretsFile == "" {
 		return nil
@@ -437,9 +444,16 @@ func (c *Config) validateParityCredentials() error {
 		}
 		pubkeys[pub] = x.key
 		switch x.key {
-		case "GRASP_SERVICE_SIGNER_FILE", "GRASP_CI_COORDINATOR_SIGNER_FILE", "GRASP_CI_ACT_SIGNER_FILE":
-			p.admissionOwnerKeys = append(p.admissionOwnerKeys, pub)
+		case "GRASP_SERVICE_SIGNER_FILE":
+			p.servicePub = pub
+		case "GRASP_CI_COORDINATOR_SIGNER_FILE":
+			p.ciCoordinatorPub = pub
+		case "GRASP_CI_ACT_SIGNER_FILE":
+			p.ciActPub = pub
+		default:
+			continue
 		}
+		p.admissionOwnerKeys = append(p.admissionOwnerKeys, pub)
 	}
 	return nil
 }
