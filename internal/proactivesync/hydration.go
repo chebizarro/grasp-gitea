@@ -2,12 +2,14 @@ package proactivesync
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"net/http"
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -105,11 +107,100 @@ func (h *Hydrator) ObserveLocalPush(ctx context.Context, m store.Mapping, oid st
 	return nil
 }
 
+// CompleteMappedReceive rechecks locally satisfied holds before the
+// canonical Git response is sent. This never fetches from other services.
+func (h *Hydrator) CompleteMappedReceive(ctx context.Context, m store.Mapping, refs ...string) error {
+	ctx, cancel := context.WithTimeout(ctx, maxHydrationJobTime)
+	defer cancel()
+	c := nostrauthz.RepositoryCoordinate{OwnerPubkey: m.Pubkey, RepoID: m.RepoID}
+	current, err := h.ledger.GetProvisionedMappingByRepoAddr(ctx, c.OwnerPubkey, c.RepoID)
+	if err != nil {
+		return err
+	}
+	if current.Migrating || current.GiteaRepoID != m.GiteaRepoID || current.Owner != m.Owner || current.RepoName != m.RepoName {
+		return repoadmission.ErrRejected
+	}
+	// Ref status comes from the completed receive-pack report. Look up PRs
+	// by exact event ID rather than inspecting every row in the repository.
+	var stateTouched, mismatch bool
+	seen := make(map[string]bool)
+	for _, ref := range refs {
+		stateTouched = stateTouched || strings.HasPrefix(ref, "refs/heads/") || strings.HasPrefix(ref, "refs/tags/")
+		id, ok := strings.CutPrefix(ref, "refs/nostr/")
+		if !ok || seen[id] {
+			continue
+		}
+		seen[id] = true
+		if _, err := nostr.IDFromHex(id); err != nil {
+			continue
+		}
+		row, err := h.ledger.Admission(ctx, id)
+		if errors.Is(err, sql.ErrNoRows) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		if row.Coordinate != c.String() || (row.Kind != int(nostr.KindGitPullRequest) && row.Kind != int(nostr.KindGitPullRequestUpdate)) {
+			continue
+		}
+		contributor, err := h.ledger.IsContributorAdmission(ctx, id)
+		if err != nil {
+			return err
+		}
+		if contributor {
+			continue
+		}
+		d, err := h.admission.CurrentGitDemand(ctx, row)
+		if errors.Is(err, repoadmission.ErrRejected) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		removed, err := h.admission.CheckReceivedPR(ctx, d)
+		if errors.Is(err, repoadmission.ErrRejected) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		mismatch = mismatch || removed
+		if len(h.missing(ctx, d.RepoPath, purgatory.RequiredSHAs(&d.Event))) == 0 {
+			if err := h.releaseReceived(ctx, c, d.Event); err != nil && !errors.Is(err, repoadmission.ErrRejected) {
+				return err
+			}
+		}
+	}
+	if stateTouched {
+		ev, err := h.admission.GitPushState(ctx, c)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return err
+		}
+		if ev != nil {
+			if err := h.releaseReceived(ctx, c, *ev); err != nil && !errors.Is(err, repoadmission.ErrRejected) {
+				return err
+			}
+		}
+	}
+	if mismatch {
+		return errors.New("received a PR ref that conflicts with its signed tip")
+	}
+	return nil
+}
+
+func (h *Hydrator) releaseReceived(ctx context.Context, c nostrauthz.RepositoryCoordinate, ev nostr.Event) error {
+	if err := h.admission.PromoteGitDemand(ctx, ev.ID.Hex()); err != nil {
+		return err
+	}
+	return h.sync.ApplyGitFeed(ctx, h.admission, repoadmission.FeedItem{Event: ev, EventID: ev.ID.Hex(), Coordinate: c, Visible: true})
+}
+
 func (h *Hydrator) Accept(ctx context.Context, item repoadmission.FeedItem) error {
 	if !item.Visible || item.Contributor || item.Coordinate.OwnerPubkey == "" {
 		return nil
 	}
-	if h.archive != nil && item.Event.Kind == nostr.KindRepositoryAnnouncement {
+	if h.archive != nil && item.Event.Kind == nostr.KindRepositoryAnnouncement && item.Disposition != "maintainer" {
 		if err := h.archive.ReleaseListedArchive(ctx, item.Coordinate.String()); err != nil {
 			return err
 		}
@@ -312,6 +403,17 @@ func (h *Hydrator) process(ctx context.Context, job store.HydrationWork) (time.T
 			continue
 		}
 		d, err := h.admission.CurrentGitDemand(ctx, a)
+		if errors.Is(err, repoadmission.ErrInertState) {
+			if a.Phase == "held" {
+				expires := time.UnixMilli(a.Received).Add(purgatory.DefaultTTL)
+				if expires.After(now) {
+					schedule(expires)
+				} else if err := h.ledger.ExpireHydrationHold(ctx, a.ID, expires); err != nil {
+					schedule(retry())
+				}
+			}
+			continue
+		}
 		if err != nil {
 			if !errors.Is(err, repoadmission.ErrRejected) {
 				schedule(retry())

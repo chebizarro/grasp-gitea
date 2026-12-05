@@ -2,6 +2,7 @@ package api
 
 import (
 	"bytes"
+	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -33,9 +34,18 @@ const (
 // at the service root, canonical npub git paths, and — in full-proxy mode —
 // every remaining Gitea request.
 func (s *Server) rootHandler(w http.ResponseWriter, r *http.Request) {
-	if r.URL.Path == "/" && s.rootRelayHandler != nil && s.isRelayRootRequest(r) {
-		s.rootRelayHandler.ServeHTTP(w, r)
-		return
+	if r.URL.Path == "/" && s.rootRelayHandler != nil {
+		w.Header().Set("Access-Control-Allow-Origin", gitHTTPCORSAllowOrigin)
+		w.Header().Set("Access-Control-Allow-Methods", gitHTTPCORSAllowMethods)
+		w.Header().Set("Access-Control-Allow-Headers", "Content-Type")
+		if r.Method == http.MethodOptions {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		if s.isRelayRootRequest(r) {
+			s.rootRelayHandler.ServeHTTP(w, r)
+			return
+		}
 	}
 
 	npub, repoID, gitSubpath, ok, err := parseNpubGitHTTPPath(r)
@@ -268,12 +278,11 @@ func (s *Server) gitHTTPNpubProxy(w http.ResponseWriter, r *http.Request, npub, 
 		http.Error(w, "git backend unavailable", http.StatusBadGateway)
 		return
 	}
-	s.giteaProxy.ServeMappedGit(w, r, giteaproxy.MappedRepo{
-		Owner:         mapping.Owner,
-		Name:          mapping.RepoName,
-		ExpectedID:    mapping.GiteaRepoID,
-		PrivateMember: s.private != nil,
-	}, gitSubpath)
+	mapped := giteaproxy.MappedRepo{Owner: mapping.Owner, Name: mapping.RepoName, ExpectedID: mapping.GiteaRepoID, PrivateMember: s.private != nil}
+	if s.completeGitReceive != nil {
+		mapped.ReceiveComplete = func(ctx context.Context, refs ...string) error { return s.completeGitReceive(ctx, mapping, refs...) }
+	}
+	s.giteaProxy.ServeMappedGit(w, r, mapped, gitSubpath)
 }
 
 func mappedRequestWrites(r *http.Request, gitSubpath string) bool {

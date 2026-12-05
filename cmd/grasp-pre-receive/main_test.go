@@ -1,8 +1,10 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -12,7 +14,80 @@ import (
 
 	"fiatjaf.com/nostr"
 	"fiatjaf.com/nostr/nip34"
+	"github.com/sharegap/grasp-gitea/internal/auth"
 )
+
+func TestHeldPRTipCheck(t *testing.T) {
+	token := t.TempDir() + "/token"
+	if err := os.WriteFile(token, []byte("hook-token\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("GRASP_HOOK_ADMIN_TOKEN_FILE", token)
+	owner, id, tip := strings.Repeat("a", 64), strings.Repeat("b", 64), strings.Repeat("c", 40)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		q := r.URL.Query()
+		if r.URL.Path != "/repository-state/held-pr-tip" || r.Header.Get("Authorization") != "Bearer "+auth.HeldPRHookToken("hook-token") || q.Get("pubkey") != owner || q.Get("repo_id") != "demo" {
+			http.Error(w, "wrong request", http.StatusUnauthorized)
+			return
+		}
+		switch q.Get("id") {
+		case id:
+			_ = json.NewEncoder(w).Encode(map[string]string{"commit": tip})
+		case strings.Repeat("e", 64):
+			_ = json.NewEncoder(w).Encode(map[string]string{"commit": ""})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+	t.Setenv("GRASP_HOOK_STATE_URL", server.URL)
+	if err := checkHeldPRTip(t.Context(), owner, "demo", id, tip); err != nil {
+		t.Fatalf("matching signed tip refused: %v", err)
+	}
+	if err := checkHeldPRTip(t.Context(), owner, "demo", id, strings.Repeat("d", 40)); err == nil || !strings.Contains(err.Error(), "declared tip") {
+		t.Fatalf("mismatched held tip: %v", err)
+	}
+	if err := checkHeldPRTip(t.Context(), owner, "demo", strings.Repeat("e", 64), tip); err != nil {
+		t.Fatalf("unclaimed PR ref refused: %v", err)
+	}
+	if err := checkHeldPRTip(t.Context(), owner, "demo", strings.Repeat("f", 64), tip); err == nil {
+		t.Fatal("missing hook route treated as an authenticated no-match")
+	}
+}
+
+func TestGitHookAuthorityUsesPrivateSocket(t *testing.T) {
+	dir, err := os.MkdirTemp("", "g-ha-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	socket := dir + "/s"
+	listener, err := net.Listen("unix", socket)
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer "+auth.HeldPRHookToken("secret") {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		_, _ = w.Write([]byte(`{"commit":""}`))
+	})}
+	go func() { _ = server.Serve(listener) }()
+	defer server.Close()
+	token := dir + "/token"
+	if err := os.WriteFile(token, []byte("secret"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("GRASP_HOOK_ADMIN_TOKEN_FILE", token)
+	t.Setenv("GRASP_GIT_HOOK_SOCKET", socket)
+	t.Setenv("GRASP_HOOK_STATE_URL", "http://127.0.0.1:1")
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	if err := checkHeldPRTip(ctx, strings.Repeat("a", 64), "demo", strings.Repeat("b", 64), strings.Repeat("c", 40)); err != nil {
+		t.Fatal(err)
+	}
+}
 
 func TestFetchProposedRepositoryState(t *testing.T) {
 	key := nostr.Generate()
@@ -50,6 +125,43 @@ func TestFetchProposedRepositoryState(t *testing.T) {
 	}
 	if state.Branches["main"] != "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" {
 		t.Fatalf("unexpected state: %#v", state)
+	}
+}
+
+func TestProposedStateHookValidatesCoordinateAndFullID(t *testing.T) {
+	owner, signer := nostr.Generate(), nostr.Generate()
+	tokenFile := t.TempDir() + "/token"
+	if err := os.WriteFile(tokenFile, []byte("secret"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("GRASP_HOOK_ADMIN_TOKEN_FILE", tokenFile)
+	t.Setenv("GRASP_HOOK_HELD_PR_LOOKUP", "1")
+	t.Setenv("GRASP_GIT_HOOK_SOCKET", "")
+	for _, tc := range []struct {
+		name, coordinate, oid string
+		want                  bool
+	}{
+		{"authorized", "30617:" + owner.Public().Hex() + ":repo", strings.Repeat("a", 40), true},
+		{"wrong identifier", "30617:" + owner.Public().Hex() + ":another", strings.Repeat("a", 40), false},
+		{"wrong owner with same identifier", "30617:" + signer.Public().Hex() + ":repo", strings.Repeat("a", 40), false},
+		{"owner-only legacy", "", strings.Repeat("a", 40), false},
+		{"inert", "30617:" + owner.Public().Hex() + ":repo", "abc123", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ev := nostr.Event{Kind: nostr.KindRepositoryState, Tags: nostr.Tags{{"d", "repo"}, {"refs/heads/main", tc.oid}}}
+			if err := ev.Sign(signer); err != nil {
+				t.Fatal(err)
+			}
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				_ = json.NewEncoder(w).Encode(map[string]any{"event": ev, "coordinate": tc.coordinate})
+			}))
+			defer server.Close()
+			t.Setenv("GRASP_HOOK_STATE_URL", server.URL)
+			state, err := fetchProposedRepositoryState(t.Context(), owner.Public().Hex(), "repo")
+			if tc.want && (err != nil || state.Branches["main"] != tc.oid) || !tc.want && err == nil {
+				t.Fatalf("wanted authorization %v, got %v %v", tc.want, state, err)
+			}
+		})
 	}
 }
 

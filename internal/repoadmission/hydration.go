@@ -14,6 +14,7 @@ import (
 	"fiatjaf.com/nostr"
 	"fiatjaf.com/nostr/nip40"
 	"github.com/sharegap/grasp-gitea/internal/nostrauthz"
+	"github.com/sharegap/grasp-gitea/internal/nostrstate"
 	"github.com/sharegap/grasp-gitea/internal/nostrverify"
 	"github.com/sharegap/grasp-gitea/internal/purgatory"
 	"github.com/sharegap/grasp-gitea/internal/store"
@@ -56,6 +57,31 @@ func (s *Service) HeldStateScopes(ctx context.Context) ([]HeldStateScope, error)
 		out = append(out, HeldStateScope{ev, final})
 	}
 	return out, nil
+}
+
+// HeldListedAnnouncements feeds only the internal Git authority and discovery
+// paths. It must not be used for relay reads, membership, or CI.
+func (s *Service) HeldListedAnnouncements(ctx context.Context, identifier string, listed func(nostr.Event) bool) ([]nostr.Event, error) {
+	holds, err := s.ledger.HeldAnnouncementCandidates(ctx, s.now(), "", identifier)
+	if err != nil {
+		return nil, err
+	}
+	var roots []nostr.Event
+	for _, h := range holds {
+		var root nostr.Event
+		if h.SoftExpired || !h.Expires.After(s.now()) || json.Unmarshal(h.Raw, &root) != nil || root.Tags.GetD() != identifier || !listed(root) {
+			continue
+		}
+		ev, err := s.checkHeldAnnouncement(ctx, h)
+		if errors.Is(err, ErrRejected) {
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		roots = append(roots, ev)
+	}
+	return roots, nil
 }
 
 // CurrentHeldAnnouncement requires the row to be the current eligible
@@ -143,6 +169,16 @@ func validateHydrationAnnouncement(ev nostr.Event) error {
 // PendingGitRead permits an empty transport view, not repository or event
 // visibility. Unlike receive-pack this needs no signed state yet.
 func (s *Service) PendingGitRead(ctx context.Context, coordinate nostrauthz.RepositoryCoordinate) (bool, error) {
+	return s.pendingGitView(ctx, coordinate, false)
+}
+
+// PendingGitReceiveDenial allows Git to report a ref-level refusal for an
+// otherwise writable pending path. A read-only archive does not offer writes.
+func (s *Service) PendingGitReceiveDenial(ctx context.Context, coordinate nostrauthz.RepositoryCoordinate) (bool, error) {
+	return s.pendingGitView(ctx, coordinate, true)
+}
+
+func (s *Service) pendingGitView(ctx context.Context, coordinate nostrauthz.RepositoryCoordinate, listedOnly bool) (bool, error) {
 	coord := key(coordinate)
 	if coord == "" || !s.hydration || s.ledger.RepositoryBlacklisted(coord) {
 		return false, nil
@@ -164,11 +200,18 @@ func (s *Service) PendingGitRead(ctx context.Context, coordinate nostrauthz.Repo
 		if hold.SoftExpired || !hold.Expires.After(now) {
 			continue
 		}
-		_, err := s.checkHeldAnnouncement(ctx, hold)
+		ev, err := s.checkHeldAnnouncement(ctx, hold)
 		if errors.Is(err, ErrRejected) {
 			continue
 		}
-		return err == nil, err
+		if err != nil || !listedOnly {
+			return err == nil, err
+		}
+		d, err := s.policy(ctx, Input{Event: ev, Origin: Origin(hold.Origin), SourceRelay: hold.Source, ReceivedAt: time.UnixMilli(hold.Received)})
+		if errors.Is(err, ErrRejected) {
+			continue
+		}
+		return d.Disposition == "listed" && err == nil, err
 	}
 	return false, nil
 }
@@ -318,6 +361,66 @@ type GitDemand struct {
 	PendingAnnouncement string
 }
 
+// ProposedState returns a Git-capable held proposal for the exact hosted
+// coordinate. CurrentGitDemand revalidates the accepted-state resolver,
+// including signer membership and the current physical mapping.
+func (s *Service) ProposedState(ctx context.Context, c nostrauthz.RepositoryCoordinate) (*nostr.Event, error) {
+	return s.gitPushState(ctx, c, true)
+}
+
+// GitPushState selects both accepted and held state from one coordinate journal.
+func (s *Service) GitPushState(ctx context.Context, c nostrauthz.RepositoryCoordinate) (*nostr.Event, error) {
+	return s.gitPushState(ctx, c, false)
+}
+
+func (s *Service) gitPushState(ctx context.Context, c nostrauthz.RepositoryCoordinate, heldOnly bool) (*nostr.Event, error) {
+	rows, err := s.ledger.GitStateRecords(ctx, c.String())
+	if err != nil {
+		return nil, err
+	}
+	for _, row := range rows {
+		if row.Kind != int(nostr.KindRepositoryState) || row.Origin == lifecycleRevivalOrigin {
+			continue
+		}
+		d, err := s.CurrentGitDemand(ctx, row)
+		if errors.Is(err, ErrRejected) {
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		if d.Coordinate != c || d.PendingAnnouncement != "" || d.RepoPath == "" {
+			continue
+		}
+		if err := s.lifecycleGate(ctx, d.Event, false); errors.Is(err, ErrRejected) {
+			continue
+		} else if err != nil {
+			return nil, err
+		}
+		// Rows are newest first; never let an older proposal supersede a
+		// currently authorized accepted state.
+		if heldOnly && !d.Held {
+			return nil, sql.ErrNoRows
+		}
+		return &d.Event, nil
+	}
+	return nil, sql.ErrNoRows
+}
+
+var ErrInertState = errors.Join(ErrRejected, errors.New("state names an abbreviated object ID"))
+
+func inertState(ev nostr.Event) bool {
+	if ev.Kind != nostr.KindRepositoryState {
+		return false
+	}
+	_, _, err := nostrstate.ParseParitySignedRefs(ev)
+	if err == nil {
+		return false
+	}
+	_, _, err = nostrstate.ParseHoldableParitySignedRefs(ev)
+	return err == nil
+}
+
 // CurrentGitDemand authorizes acquisition using only authenticated journal
 // entries, rechecking the signature, policy and current coordinate. This is
 // not a publication decision or permission to install at the returned path.
@@ -335,6 +438,14 @@ func (s *Service) CurrentGitDemand(ctx context.Context, a store.AdmissionRecord)
 	}
 	if ev.ID.Hex() != a.ID {
 		return GitDemand{}, errors.New("hydration record ID mismatch")
+	}
+	if s.hydration && ev.Kind == nostr.KindRepositoryState {
+		if _, _, err := nostrstate.ParseParitySignedRefs(ev); err != nil {
+			if inertState(ev) {
+				return GitDemand{}, ErrInertState
+			}
+			return GitDemand{}, rejected("state does not name usable full object IDs")
+		}
 	}
 	held := a.Phase == "held"
 	received := time.UnixMilli(a.Received)

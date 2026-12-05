@@ -434,6 +434,7 @@ func main() {
 	bindArchiveAccess(cfg, policies, st)
 	hookInstaller.SetArchiveAccess(cfg.GRASP05Enabled)
 	hookInstaller.SetPrivateMode(cfg.GRASP08Enabled)
+	hookInstaller.SetHeldPRLookup(cfg.GRASP02Enabled)
 	nip05Resolver := nip05resolve.NewResolver(5 * time.Minute)
 	tenantSvc := tenant.New(sharedStore, giteaClient, cfg.TenantReconciliationEnabled, logger).WithDomainAffiliationMaxAge(cfg.DomainAffiliationMaxAge)
 	provisionerSvc := provisioner.New(cfg, st, sharedStore, tenantSvc, giteaClient, hookInstaller, nip05Resolver, logger)
@@ -729,6 +730,9 @@ func main() {
 	if hydrator != nil {
 		apiServer.SetPendingGit(hydrator.ServePendingGit)
 		apiServer.SetPendingGitLanding(hydrator.PendingLanding)
+		apiServer.SetGitReceiveCompletion(hydrator.CompleteMappedReceive)
+		apiServer.SetStateProposal(admission.GitPushState)
+		apiServer.SetHeldPRTip(admission.HeldPRTip)
 	}
 	apiServer.SetPolicyStore(policies)
 	apiServer.SetAffiliationStore(sharedStore)
@@ -1260,6 +1264,22 @@ func main() {
 		}
 	}
 
+	var hookServer *http.Server
+	if hydrator != nil {
+		listener, err := listenGitHooks(os.Getenv("GRASP_GIT_HOOK_SOCKET"), os.Getenv("GRASP_GIT_HOOK_LISTEN"))
+		if err != nil {
+			logger.Error("cannot bind internal Git hook listener", "error", err)
+			os.Exit(1)
+		}
+		hookServer = &http.Server{Handler: apiServer.GitHookHandler(), ReadHeaderTimeout: 5 * time.Second}
+		go func() {
+			if err := hookServer.Serve(listener); err != nil && !errors.Is(err, http.ErrServerClosed) {
+				logger.Error("internal Git hook listener failed", "error", err)
+				cancel()
+			}
+		}()
+	}
+
 	httpServer := &http.Server{
 		Addr:              cfg.Listen,
 		Handler:           apiServer.Handler(),
@@ -1279,6 +1299,9 @@ func main() {
 	shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), cfg.ShutdownGrace)
 	defer shutdownCancel()
 	_ = httpServer.Shutdown(shutdownCtx)
+	if hookServer != nil {
+		_ = hookServer.Shutdown(shutdownCtx)
+	}
 	<-subscriberDone
 	<-configSubscriberDone
 	admissionDone.Wait()

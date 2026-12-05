@@ -148,6 +148,49 @@ func TestEmbeddedStateResolvesCanonicalTenantNotSigner(t *testing.T) {
 	}
 }
 
+func TestGitStateResolverUsesOnlyReciprocalHeldLinks(t *testing.T) {
+	ctx, st := t.Context(), embeddedPolicyStore(t)
+	owner, mid, leaf := nostr.SecretKey{31: 1}, nostr.SecretKey{31: 2}, nostr.SecretKey{31: 3}
+	pk := owner.Public()
+	if err := st.UpsertMapping(ctx, store.Mapping{Npub: nip19.EncodeNpub(pk), Pubkey: pk.Hex(), RepoID: "repo", Owner: "org", RepoName: "repo"}); err != nil {
+		t.Fatal(err)
+	}
+	ann := func(key nostr.SecretKey, members ...nostr.PubKey) nostr.Event {
+		t.Helper()
+		tag := nostr.Tag{"maintainers"}
+		for _, member := range members {
+			tag = append(tag, member.Hex())
+		}
+		ev := nostr.Event{Kind: nostr.KindRepositoryAnnouncement, CreatedAt: 1, Tags: nostr.Tags{{"d", "repo"}, tag}}
+		if err := ev.Sign(key); err != nil {
+			t.Fatal(err)
+		}
+		return ev
+	}
+	ownerAnn, leafAnn := ann(owner, mid.Public()), ann(leaf, mid.Public())
+	visible := []nostr.Event{ownerAnn, leafAnn}
+	held := []nostr.Event{ann(mid, leaf.Public())}
+	resolve := makeStateEventResolver(st, func(context.Context, string) ([]nostr.Event, error) {
+		return visible, nil
+	}, "", true, func(context.Context, string) ([]nostr.Event, error) { return held, nil })
+	ev := nostr.Event{Kind: nostr.KindRepositoryState, CreatedAt: 2, Tags: nostr.Tags{{"d", "repo"}}}
+	if err := ev.Sign(leaf); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := resolve(ctx, &ev); err == nil {
+		t.Fatal("one-way held link conferred Git authority")
+	}
+	held = []nostr.Event{ann(mid, leaf.Public(), pk)}
+	if m, err := resolve(ctx, &ev); err != nil || m.Pubkey != pk.Hex() {
+		t.Fatalf("reciprocal held link lost the hosted owner: %+v %v", m, err)
+	}
+	visible = []nostr.Event{leafAnn}
+	held = append(held, ownerAnn)
+	if _, err := resolve(ctx, &ev); err == nil {
+		t.Fatal("held owner was used in place of a visible owner anchor")
+	}
+}
+
 func TestEmbeddedRelayNIP11AdvertisesGRASPFields(t *testing.T) {
 	rl := khatru.NewRelay()
 	rl.Info.Name = "test relay"

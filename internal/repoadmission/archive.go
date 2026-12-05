@@ -7,6 +7,7 @@ import (
 	"net/url"
 	"os/exec"
 	"slices"
+	"strconv"
 
 	"fiatjaf.com/nostr"
 	"fiatjaf.com/nostr/nip19"
@@ -59,10 +60,16 @@ func (p Rules) announcementDisposition(ctx context.Context, ev nostr.Event, c no
 	if p.Listed != nil && p.Listed(ev) {
 		return "listed", nil
 	}
-	if p.Config.GRASP05Enabled {
-		if p.listedMaintainer(ctx, ev) {
+	if !p.Config.GRASP08Enabled && (p.Config.GRASP02Enabled || p.Config.GRASP05Enabled) {
+		member, err := p.listedMaintainer(ctx, ev)
+		if err != nil {
+			return "", err
+		}
+		if member {
 			return "maintainer", nil
 		}
+	}
+	if p.Config.GRASP05Enabled {
 		lists := p.archiveLists()
 		if p.Config.GRASPArchiveAll || matchesCoordinate(lists.Whitelist, c) || len(archiveServiceSources(ev, lists.Services)) != 0 {
 			return "archive", nil
@@ -74,30 +81,105 @@ func (p Rules) announcementDisposition(ctx context.Context, ev nostr.Event, c no
 	return "", rejected("blocked: announcement does not list this service")
 }
 
-// Only another current, visible, service-listed announcement can grant the
-// exception. An archive or a self-signed replacement cannot upgrade itself.
-func (p Rules) listedMaintainer(ctx context.Context, ev nostr.Event) bool {
-	if p.Query == nil || p.Listed == nil {
-		return false
+// A same-identifier announcement can grant discovery, not hosting. A
+// hosted owner's de-list cannot use discovery to retain its old placement.
+func (p Rules) listedMaintainer(ctx context.Context, ev nostr.Event) (bool, error) {
+	if p.Query == nil || p.Listed == nil || p.currentListed(ctx, ev) {
+		return false, nil
 	}
-	if p.currentListed(ctx, ev) {
-		return false
+	if p.Ledger != nil {
+		if disposition, err := p.Ledger.ArchiveDisposition(ctx, coordinate(ev.PubKey, ev.Tags.GetD()).String()); err != nil || disposition == "archive" {
+			return false, err
+		}
 	}
+	// A saved discovery is only a link in the graph, never an anchor.
+	// Traverse from currently eligible listed announcements so revoking the
+	// last invitation stops both self-replacement and downstream invitations.
 	f := nostr.Filter{Kinds: []nostr.Kind{nostr.KindRepositoryAnnouncement}, Tags: nostr.TagMap{"d": {ev.Tags.GetD()}}}
+	links := make(map[string][]string)
+	var queue []string
 	for root := range p.Query(ctx, f, 500) {
-		if root.PubKey == ev.PubKey || !f.Matches(root) || !p.Listed(root) || nostrverify.ValidateEventIDAndSignature(&root) != nil {
+		if !f.Matches(root) || nostrverify.ValidateEventIDAndSignature(&root) != nil || p.restrict(coordinate(root.PubKey, root.Tags.GetD())) != nil {
 			continue
 		}
-		if p.restrict(coordinate(root.PubKey, root.Tags.GetD())) != nil {
+		if p.Listed(root) {
+			queue = append(queue, discoveryKeys(root)...)
 			continue
 		}
-		for _, tag := range root.Tags {
-			if len(tag) > 1 && tag[0] == "maintainers" && slices.Contains(tag[1:], ev.PubKey.Hex()) {
-				return true
+		if !p.Config.GRASP02Enabled || p.Ledger == nil {
+			continue
+		}
+		_, visible, err := p.Ledger.AdmissionVisibility(ctx, root.ID.Hex())
+		if err != nil {
+			return false, err
+		}
+		if visible && root.PubKey != ev.PubKey {
+			links[root.PubKey.Hex()] = discoveryKeys(root)
+		}
+	}
+	if p.Config.GRASP02Enabled && p.HeldDiscovery != nil {
+		holds, err := p.HeldDiscovery(ctx, ev.Tags.GetD(), p.Listed)
+		if err != nil {
+			return false, err
+		}
+		for _, root := range holds {
+			if root.PubKey != ev.PubKey {
+				queue = append(queue, discoveryKeys(root)...)
 			}
 		}
 	}
-	return false
+	target := ev.PubKey.Hex()
+	seen := make(map[string]bool)
+	for len(queue) != 0 {
+		key := queue[0]
+		queue = queue[1:]
+		if key == target {
+			return true, nil
+		}
+		if !seen[key] {
+			seen[key] = true
+			queue = append(queue, links[key]...)
+		}
+	}
+	return false, nil
+}
+
+// Indexed roles suppress the legacy fallback.
+func discoveryKeys(ev nostr.Event) []string {
+	hasRoles := false
+	var roles, legacy []string
+	for _, tag := range ev.Tags {
+		if len(tag) == 0 {
+			continue
+		}
+		switch tag[0] {
+		case "maintainers":
+			legacy = append(legacy, tag[1:]...)
+		case "M", "m", "o":
+			hasRoles = true
+			if tag[0] == "o" || len(tag) < 2 || len(tag)%2 == 0 && len(tag) != 2 {
+				continue
+			}
+			pk, err := nostr.PubKeyFromHex(tag[1])
+			if err != nil {
+				continue
+			}
+			valid := true
+			for _, boundary := range tag[2:] {
+				if _, err := strconv.ParseUint(boundary, 10, 64); err != nil {
+					valid = false
+					break
+				}
+			}
+			if valid {
+				roles = append(roles, pk.Hex())
+			}
+		}
+	}
+	if hasRoles {
+		return roles
+	}
+	return legacy
 }
 
 func (p Rules) currentListed(ctx context.Context, ev nostr.Event) bool {

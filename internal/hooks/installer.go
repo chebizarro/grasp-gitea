@@ -32,6 +32,7 @@ var safeShellValue = regexp.MustCompile(`^[a-zA-Z0-9:/_.\-]+$`)
 
 const migrationMarker = "grasp-migrating"
 const archiveHookExport = "export GRASP_HOOK_ARCHIVE_ACCESS=1\n"
+const heldPRHookExport = "export GRASP_HOOK_HELD_PR_LOOKUP=1\n"
 
 type Installer struct {
 	repositoriesPath string
@@ -40,6 +41,7 @@ type Installer struct {
 	policy           *policy.Store
 	archiveAccess    bool
 	privateMode      bool
+	heldPRLookup     bool
 }
 
 func (i *Installer) SetPolicyStore(store *policy.Store) { i.policy = store }
@@ -47,6 +49,8 @@ func (i *Installer) SetPolicyStore(store *policy.Store) { i.policy = store }
 func (i *Installer) SetArchiveAccess(enabled bool) { i.archiveAccess = enabled }
 
 func (i *Installer) SetPrivateMode(enabled bool) { i.privateMode = enabled }
+
+func (i *Installer) SetHeldPRLookup(enabled bool) { i.heldPRLookup = enabled }
 
 func (i *Installer) relayURL() string {
 	if snapshot := i.policy.Current(); snapshot != nil && snapshot.HookRelayURL != "" {
@@ -95,9 +99,9 @@ func (i *Installer) InstallAt(orgName, repoName, npub, repoID string) error {
 }
 
 // RefreshArchiveAccess updates managed receive hooks after a boot-mode change.
-// When disabled, leave pre-W5 hooks untouched unless they carry our archive guard.
+// Leave earlier hooks alone when neither managed extension applies.
 func (i *Installer) RefreshArchiveAccess(orgName, repoName, npub, repoID string) error {
-	if !i.archiveAccess {
+	if !i.archiveAccess && !i.heldPRLookup {
 		body, err := os.ReadFile(filepath.Join(i.repositoriesPath, orgName, repoName+".git", "hooks", "pre-receive"))
 		if os.IsNotExist(err) {
 			return nil
@@ -105,7 +109,7 @@ func (i *Installer) RefreshArchiveAccess(orgName, repoName, npub, repoID string)
 		if err != nil {
 			return err
 		}
-		if !strings.Contains(string(body), archiveHookExport) {
+		if !strings.Contains(string(body), archiveHookExport) && !strings.Contains(string(body), heldPRHookExport) {
 			return nil
 		}
 	}
@@ -128,6 +132,9 @@ func (i *Installer) renderHook(npub, repoID string, migrationAware bool) (string
 	}
 	if i.privateMode {
 		guard += "export GRASP_HOOK_PRIVATE_MODE=1\n"
+	}
+	if i.heldPRLookup {
+		guard += heldPRHookExport
 	}
 	return fmt.Sprintf("#!/bin/sh\n%sexport GRASP_HOOK_RELAY_URL='%s'\nexport GRASP_REPO_NPUB='%s'\nexport GRASP_REPO_ID='%s'\nexec '%s' \"$@\"\n", guard, hookRelayURL, npub, repoID, i.hookBinaryPath), nil
 }

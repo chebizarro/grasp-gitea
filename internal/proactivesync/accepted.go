@@ -25,30 +25,17 @@ func (s *Service) ApplyGitFeed(ctx context.Context, admission *repoadmission.Ser
 			if err != nil {
 				return err
 			}
-			return s.applyAdmittedState(ctx, path, item.Event, func(ref string) bool {
+			return s.applyAdmittedState(ctx, path, item.Event, nostrstate.ParseParitySignedRefs, func(ref string) bool {
 				branch, ok := strings.CutPrefix(ref, "refs/heads/")
 				return heads[ref] || (ok && nostrstate.IsReflectedBranch(branch))
 			})
 		})
 	case nostr.KindGitPullRequest, nostr.KindGitPullRequestUpdate:
 		return admission.WithCurrentPR(ctx, item, func(path, oid string) error {
-			ref := "refs/nostr/" + item.Event.ID.Hex()
-			current, err := exec.CommandContext(ctx, "git", "--git-dir", path, "for-each-ref", "--format=%(objectname) %(symref)", ref).Output()
-			if err != nil {
+			if err := admission.TrackPRRef(ctx, item.Coordinate, item.Event.ID.Hex(), oid); err != nil {
 				return err
 			}
-			if len(current) == 0 || string(current) == oid+" \n" {
-				if err := admission.TrackPRRef(ctx, item.Coordinate, item.Event.ID.Hex(), oid); err != nil {
-					return err
-				}
-			}
-			if string(current) == oid+" \n" {
-				return nil
-			}
-			if len(current) != 0 {
-				return fmt.Errorf("ref %s already exists with a different tip", ref)
-			}
-			return exec.CommandContext(ctx, "git", "--git-dir", path, "update-ref", "--no-deref", ref, oid, strings.Repeat("0", len(oid))).Run()
+			return repoadmission.RepairAdmittedPRRef(ctx, path, item.Event.ID, oid)
 		})
 	}
 	return nil
@@ -59,11 +46,11 @@ func (s *Service) ApplyGitFeed(ctx context.Context, admission *repoadmission.Ser
 // placement and while holding the repository-placement gate. No relay or
 // network operation belongs here.
 func (s *Service) ApplyAdmittedState(ctx context.Context, path string, ev nostr.Event) error {
-	return s.applyAdmittedState(ctx, path, ev, func(string) bool { return false })
+	return s.applyAdmittedState(ctx, path, ev, nostrstate.ParseLegacySignedRefs, func(string) bool { return false })
 }
 
-func (s *Service) applyAdmittedState(ctx context.Context, path string, ev nostr.Event, ownedByReflector func(string) bool) error {
-	desired, head, err := nostrstate.ParseLegacySignedRefs(ev)
+func (s *Service) applyAdmittedState(ctx context.Context, path string, ev nostr.Event, parse func(nostr.Event) (map[string]string, string, error), ownedByReflector func(string) bool) error {
+	desired, head, err := parse(ev)
 	if err != nil {
 		return err
 	}

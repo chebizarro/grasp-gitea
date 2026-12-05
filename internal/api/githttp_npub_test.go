@@ -511,6 +511,44 @@ func TestGitHTTPNpubLandingPageForKnownAndUnknownRepos(t *testing.T) {
 	}
 }
 
+func TestPublicRootCORS(t *testing.T) {
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte("forge"))
+	}))
+	defer backend.Close()
+	for _, full := range []bool{false, true} {
+		srv := newGitProxyTestServer(t, config.Config{GiteaURL: backend.URL, FullProxyEnabled: full}, nil, nil)
+		srv.SetRootRelayHandler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = w.Write([]byte("relay"))
+		}))
+		for _, method := range []string{http.MethodGet, http.MethodOptions} {
+			req := httptest.NewRequest(method, "/", nil)
+			req.Header.Set("Origin", "https://example.invalid")
+			if method == http.MethodOptions {
+				req.Header.Set("Access-Control-Request-Method", http.MethodPost)
+			}
+			w := httptest.NewRecorder()
+			srv.Handler().ServeHTTP(w, req)
+			if h := w.Result().Header; h.Get("Access-Control-Allow-Origin") != "*" || h.Get("Access-Control-Allow-Methods") != "GET, POST" || h.Get("Access-Control-Allow-Headers") != "Content-Type" {
+				t.Fatalf("full proxy=%v %s: wrong CORS headers: %v", full, method, h)
+			}
+			if method == http.MethodOptions {
+				if w.Code != http.StatusNoContent || w.Body.Len() != 0 {
+					t.Fatalf("full proxy=%v: preflight got %d %q", full, w.Code, w.Body.String())
+				}
+				continue
+			}
+			want := "relay"
+			if full {
+				want = "forge"
+			}
+			if w.Code != http.StatusOK || w.Body.String() != want {
+				t.Fatalf("full proxy=%v: root routing got %d %q, want %q", full, w.Code, w.Body.String(), want)
+			}
+		}
+	}
+}
+
 func TestRootPathServesRelayHandlerWhenConfigured(t *testing.T) {
 	srv := New(config.Config{GiteaURL: "http://gitea:3000"}, nil, nil, nil, testLogger())
 	srv.SetRootRelayHandler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

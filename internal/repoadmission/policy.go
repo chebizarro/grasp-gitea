@@ -20,6 +20,7 @@ import (
 )
 
 type Rules struct {
+	HeldDiscovery   func(context.Context, string, func(nostr.Event) bool) ([]nostr.Event, error)
 	PrivateMember   func(nostr.PubKey) bool
 	Contributor     *ContributorPolicy
 	Config          config.ParityConfig
@@ -162,7 +163,7 @@ func (p Rules) Evaluate(ctx context.Context, in Input) (d Decision, err error) {
 				d.SuspendsListing = len(d.ArchiveSources) > 0 && p.currentListed(ctx, ev)
 			}
 		}
-		if p.Config.GRASP02Enabled && parity && key(d.Coordinate) != "" {
+		if p.Config.GRASP02Enabled && parity && d.Disposition != "maintainer" && key(d.Coordinate) != "" {
 			m, err := p.mapping(ctx, d.Coordinate)
 			if err != nil && !errors.Is(err, sql.ErrNoRows) {
 				return d, err
@@ -177,7 +178,7 @@ func (p Rules) Evaluate(ctx context.Context, in Input) (d Decision, err error) {
 		if in.Origin != historical {
 			parse := nostrstate.ParseSignedRefs
 			if parity && p.Config.GRASP02Enabled {
-				parse = nostrstate.ParseParitySignedRefs
+				parse = nostrstate.ParseHoldableParitySignedRefs
 			}
 			if !parity {
 				parse = nostrstate.ParseLegacySignedRefs

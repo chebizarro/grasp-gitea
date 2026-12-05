@@ -41,7 +41,7 @@ func (s *Service) createParityRepository(ctx context.Context, owner, name, coord
 // ApplyArchiveTransition runs after the relay journal intent and before its
 // visibility transaction. The operation is safe to replay during recovery.
 func (s *Service) ApplyArchiveTransition(ctx context.Context, a store.AdmissionRecord) error {
-	if !s.cfg.GRASP05Enabled || a.Coordinate == "" {
+	if !s.cfg.GRASP05Enabled || a.Coordinate == "" || a.Disposition == "maintainer" {
 		return nil
 	}
 	prior, err := s.store.ArchiveDisposition(ctx, a.Coordinate)

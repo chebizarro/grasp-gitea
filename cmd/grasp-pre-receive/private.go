@@ -13,6 +13,7 @@ import (
 
 	"fiatjaf.com/nostr"
 	"fiatjaf.com/nostr/nip34"
+	"github.com/sharegap/grasp-gitea/internal/nostrstate"
 	"github.com/sharegap/grasp-gitea/internal/nostrverify"
 )
 
@@ -62,6 +63,9 @@ func privateHookState(ctx context.Context, origin, route, owner, repo string) (*
 	}
 	if ev == nil || ev.Kind != nostr.KindRepositoryState || ev.Tags.GetD() != repo || (route == "/repository-state/proposed" && ev.PubKey.Hex() != owner) {
 		return nil, errors.New("private hook state not available")
+	}
+	if _, _, err := nostrstate.ParseParitySignedRefs(*ev); err != nil {
+		return nil, errors.New("private hook state does not name usable full object IDs")
 	}
 	state := nip34.ParseRepositoryState(*ev)
 	return &state, nil

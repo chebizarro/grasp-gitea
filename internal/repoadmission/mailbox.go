@@ -81,11 +81,8 @@ func (p Rules) MailboxRepositoryEligible(ctx context.Context, c nostrauthz.Repos
 	if key(c) == "" || p.restrict(c) != nil {
 		return false
 	}
-	if !p.Config.GRASP05Enabled {
-		return true
-	}
 	if p.Ledger == nil {
-		return false
+		return !p.Config.GRASP05Enabled && !p.Config.GRASP03Enabled
 	}
 	_, visible, err := p.Ledger.RepositoryVisibility(ctx, c.String())
 	return err == nil && visible

@@ -5,6 +5,7 @@ package proactivesync
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"iter"
 	"net/http"
@@ -27,6 +28,7 @@ import (
 	"github.com/sharegap/grasp-gitea/internal/api"
 	"github.com/sharegap/grasp-gitea/internal/config"
 	"github.com/sharegap/grasp-gitea/internal/gitea"
+	"github.com/sharegap/grasp-gitea/internal/hooks"
 	"github.com/sharegap/grasp-gitea/internal/nostrauthz"
 	"github.com/sharegap/grasp-gitea/internal/provisioner"
 	"github.com/sharegap/grasp-gitea/internal/relay"
@@ -62,7 +64,20 @@ func (b stalledReceive) Read([]byte) (int, error) {
 	return 0, io.ErrUnexpectedEOF
 }
 
+type unexpectedPackReader struct{ t *testing.T }
+
+func (r unexpectedPackReader) Read([]byte) (int, error) {
+	r.t.Error("denied receive read a pack byte")
+	return 0, io.EOF
+}
+
 func TestGRASP02PendingFirstPush(t *testing.T) {
+	t.Run("visible on successful receive", func(t *testing.T) { testPendingFirstPush(t, false) })
+	t.Run("durable recovery after provision failure", func(t *testing.T) { testPendingFirstPush(t, true) })
+}
+
+func testPendingFirstPush(t *testing.T, failProvision bool) {
+	t.Helper()
 	ctx := t.Context()
 	dir := t.TempDir()
 	db, err := store.Open(filepath.Join(dir, "test.sqlite"))
@@ -112,9 +127,8 @@ func TestGRASP02PendingFirstPush(t *testing.T) {
 		w.Header().Set("Content-Type", "application/json")
 		switch r.URL.Path {
 		case "/api/v1/orgs":
-			if giteaAttempts.Add(1) == 1 {
-				now.Add((10 * time.Second).Milliseconds())
-				http.Error(w, "fixture failure", 503)
+			if giteaAttempts.Add(1) == 1 && failProvision {
+				http.Error(w, "fixture failure", http.StatusServiceUnavailable)
 				return
 			}
 			_, _ = w.Write([]byte(`{}`))
@@ -163,7 +177,7 @@ func TestGRASP02PendingFirstPush(t *testing.T) {
 		want int
 	}{
 		{clone, 200},
-		{clone + "/info/refs?service=git-receive-pack", 404},
+		{clone + "/info/refs?service=git-receive-pack", 200},
 		{server.URL + "/" + mapping.Npub + "/unknown.git/info/refs?service=git-upload-pack", 404},
 	} {
 		resp, err := server.Client().Get(tc.url)
@@ -180,7 +194,41 @@ func TestGRASP02PendingFirstPush(t *testing.T) {
 		return fixtureGit(t, local, "rev-parse", "HEAD")
 	}
 	wrong, oid := commit("wrong initial target"), commit("signed initial target")
-	state := hydrationEvent(t, nostr.KindRepositoryState, clock(), nostr.Tag{"d", "repo"}, nostr.Tag{"refs/heads/main", oid})
+	unsigned := exec.CommandContext(ctx, "git", "push", clone, "HEAD:refs/heads/main")
+	unsigned.Dir = local
+	if out, err := unsigned.CombinedOutput(); err == nil || !strings.Contains(string(out), "[remote rejected]") || !strings.Contains(string(out), "signed repository state") {
+		t.Fatalf("unsigned pending push did not give a Git ref rejection: %v %s", err, out)
+	}
+	if _, err := os.Stat(admission.HydrationStage(ann.ID)); !os.IsNotExist(err) {
+		t.Fatalf("unsigned pending push created staging: %v", err)
+	}
+	t.Run("unsigned preamble never spools", func(t *testing.T) {
+		t.Setenv("TMPDIR", filepath.Join(dir, "no-such-spool-directory"))
+		command := strings.Repeat("0", 40) + " " + oid + " refs/heads/main\x00report-status"
+		preamble := strings.NewReader(fmt.Sprintf("%04x%s0000", 4+len(command), command))
+		pack := unexpectedPackReader{t}
+		r := httptest.NewRequest(http.MethodPost, clone+"/git-receive-pack", io.MultiReader(preamble, pack))
+		r.Header.Set("Content-Type", "application/x-git-receive-pack-request")
+		w := httptest.NewRecorder()
+		if !h.ServePendingGit(w, r, mapping.Npub, "repo", "git-receive-pack") || w.Code != http.StatusOK || !strings.Contains(w.Body.String(), "ng refs/heads/main") {
+			t.Fatalf("unsigned receive did not reject from memory: %d %s", w.Code, w.Body.String())
+		}
+	})
+	partial := hydrationEvent(t, nostr.KindRepositoryState, clock(), nostr.Tag{"d", "repo"}, nostr.Tag{"refs/heads/main", oid}, nostr.Tag{"refs/heads/missing", strings.Repeat("a", 40)})
+	if ok, err := admission.Submit(ctx, repoadmission.Input{Event: partial}); ok || err != nil {
+		t.Fatalf("partial state should be held: %v %v", ok, err)
+	}
+	pushPartial := exec.CommandContext(ctx, "git", "push", clone, "HEAD:refs/heads/main")
+	pushPartial.Dir = local
+	if out, err := pushPartial.CombinedOutput(); err == nil || !strings.Contains(string(out), "[remote rejected]") {
+		t.Fatalf("receiver acknowledged an incomplete state: %v %s", err, out)
+	}
+	if got := fixtureGit(t, local, "ls-remote", clone); got != "" {
+		t.Fatalf("partial receive published ref(s): %s", got)
+	}
+	now.Add(time.Second.Milliseconds())
+	const signedHead = "refs/heads/release" // not the default branch advertised by the pending repo
+	state := hydrationEvent(t, nostr.KindRepositoryState, clock(), nostr.Tag{"d", "repo"}, nostr.Tag{"HEAD", signedHead}, nostr.Tag{signedHead, oid})
 	if accepted, err := admission.Submit(ctx, repoadmission.Input{Event: state}); accepted || err != nil {
 		t.Fatalf("expected state hold: %v %v", accepted, err)
 	}
@@ -259,7 +307,7 @@ func TestGRASP02PendingFirstPush(t *testing.T) {
 			}
 		}
 	})
-	bad := exec.CommandContext(ctx, "git", "push", clone, wrong+":refs/heads/main")
+	bad := exec.CommandContext(ctx, "git", "push", clone, wrong+":"+signedHead)
 	bad.Dir = local
 	if out, err := bad.CombinedOutput(); err == nil || !strings.Contains(string(out), "does not match the held signed repository state") {
 		t.Fatalf("wrong push: %v %s", err, out)
@@ -276,29 +324,32 @@ func TestGRASP02PendingFirstPush(t *testing.T) {
 	if relayReads.Load() != 0 || giteaAttempts.Load() != 0 {
 		t.Fatal("unsafe loopback clone or premature provisioning")
 	}
-	fixtureGit(t, local, "push", clone, "HEAD:refs/heads/main")
-	if got := fixtureGit(t, local, "ls-remote", clone); got != "" {
-		t.Fatalf("pending view leaked staged refs: %s", got)
-	}
-	for pass := range 4 {
-		rows, e := db.HydrationQueue(ctx, 1)
-		if e != nil {
-			t.Fatal(e)
+	wantAttempts := int64(1)
+	if failProvision {
+		wantAttempts++
+		push := exec.CommandContext(ctx, "git", "push", clone, "HEAD:"+signedHead)
+		push.Dir = local
+		if out, err := push.CombinedOutput(); err == nil || !strings.Contains(string(out), "409") {
+			t.Fatalf("push acknowledged before successful provisioning: %v %s", err, out)
 		}
-		if len(rows) == 0 {
-			break
+		if got := fixtureGit(t, local, "ls-remote", clone); got != "" {
+			t.Fatalf("pending view leaked staged refs: %s", got)
 		}
-		when, attempts := h.process(ctx, rows[0])
-		if pass == 0 {
-			if !when.Equal(clock().Add(hydrationBackoff(rows[0].Attempts))) {
-				t.Fatalf("retry %v not measured from completion %v", when, clock())
+		for range 2 { // install and admit the announcement, then its state
+			rows, err := db.HydrationQueue(ctx, 1)
+			if err != nil || len(rows) != 1 {
+				t.Fatalf("missing durable recovery job: %v %v", rows, err)
 			}
-			now.Store(when.UnixMilli())
+			when, attempts := h.process(ctx, rows[0])
+			if err := db.FinishHydration(ctx, rows[0], when, attempts); err != nil {
+				t.Fatal(err)
+			}
 		}
-		if e = db.FinishHydration(ctx, rows[0], when, attempts); e != nil {
-			t.Fatal(e)
-		}
+	} else {
+		fixtureGit(t, local, "push", clone, "HEAD:"+signedHead)
 	}
+	// No hydration worker is running. A successful push must have already
+	// admitted both events and installed the advertised branch and HEAD.
 	if _, visible, err := admission.Visible(ctx, ann); err != nil || !visible {
 		t.Fatalf("initial push didn't admit announcement: %v %v", visible, err)
 	}
@@ -308,19 +359,144 @@ func TestGRASP02PendingFirstPush(t *testing.T) {
 	if _, err := os.Stat(admission.HydrationStage(ann.ID)); !os.IsNotExist(err) {
 		t.Fatalf("placeholder not removed: %v", err)
 	}
-	if err := h.sync.ApplyGitFeed(ctx, admission, repoadmission.FeedItem{Event: state, Coordinate: nostrauthz.RepositoryCoordinate{OwnerPubkey: author.Hex(), RepoID: "repo"}, Visible: true}); err != nil {
-		t.Fatal(err)
+	if failProvision {
+		if err := h.sync.ApplyGitFeed(ctx, admission, repoadmission.FeedItem{Event: state, Coordinate: nostrauthz.RepositoryCoordinate{OwnerPubkey: author.Hex(), RepoID: "repo"}, Visible: true}); err != nil {
+			t.Fatal(err)
+		}
 	}
-	if got := fixtureGit(t, dir, "--git-dir", path, "rev-parse", "refs/heads/main"); got != oid {
+	if got := fixtureGit(t, dir, "--git-dir", path, "rev-parse", signedHead); got != oid {
 		t.Fatalf("pushed tip = %s", got)
 	}
+	if got := fixtureGit(t, dir, "--git-dir", path, "symbolic-ref", "HEAD"); got != signedHead {
+		t.Fatalf("pushed bare HEAD = %s, want %s", got, signedHead)
+	}
 	final := filepath.Join(dir, "verified-clone")
-	fixtureGit(t, dir, "clone", "--branch", "main", "file://"+path, final)
+	fixtureGit(t, dir, "clone", "file://"+path, final)
 	if got := fixtureGit(t, final, "rev-parse", "HEAD"); got != oid {
 		t.Fatalf("verified clone tip: %s", got)
 	}
-	if relayReads.Load() != 0 || giteaAttempts.Load() != 2 {
-		t.Fatalf("due provisioning made relay calls or skipped recovery: relay=%d provision=%d", relayReads.Load(), giteaAttempts.Load())
+	if relayReads.Load() != 0 || giteaAttempts.Load() != wantAttempts {
+		t.Fatalf("pending push did not use local provisioning: relay=%d provision=%d", relayReads.Load(), giteaAttempts.Load())
+	}
+	coord := nostrauthz.RepositoryCoordinate{OwnerPubkey: author.Hex(), RepoID: "repo"}
+	if !failProvision {
+		t.Run("same bare HEAD state through installed hook and hydration replay", func(t *testing.T) {
+			const token = "test-hook-token"
+			hookAPI := api.New(config.Config{AdminAPIToken: token}, nil, nil, db, h.sync.logger)
+			var proofs atomic.Int64
+			hookAPI.SetStateProposal(func(ctx context.Context, c nostrauthz.RepositoryCoordinate) (*nostr.Event, error) {
+				ev, err := admission.GitPushState(ctx, c)
+				if err == nil && c == coord && ev != nil && ev.ID == state.ID {
+					proofs.Add(1)
+				}
+				return ev, err
+			})
+			proof := httptest.NewServer(hookAPI.GitHookHandler())
+			defer proof.Close()
+			tokenPath := filepath.Join(t.TempDir(), "token")
+			if err := os.WriteFile(tokenPath, []byte(token), 0600); err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv("GRASP_HOOK_ADMIN_TOKEN_FILE", tokenPath)
+			t.Setenv("GRASP_HOOK_STATE_URL", proof.URL)
+			t.Setenv("GRASP_GIT_HOOK_SOCKET", "")
+			hookPath := filepath.Join(t.TempDir(), "grasp-pre-receive")
+			buildCtx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+			defer cancel()
+			if out, err := exec.CommandContext(buildCtx, "go", "build", "-o", hookPath, "../../cmd/grasp-pre-receive").CombinedOutput(); err != nil {
+				t.Fatalf("build hook: %v: %s", err, out)
+			}
+			installer := hooks.NewInstaller(dir, hookPath, "ws"+strings.TrimPrefix(server.URL, "http"))
+			installer.SetHeldPRLookup(true)
+			if err := installer.InstallAt(mapping.Owner, mapping.RepoName, mapping.Npub, mapping.RepoID); err != nil {
+				t.Fatal(err)
+			}
+			// Remove the installed ref so this push must actually run the hook.
+			fixtureGit(t, path, "update-ref", "-d", signedHead)
+			fixtureGit(t, local, "push", path, oid+":"+signedHead)
+			if got := proofs.Load(); got != 1 {
+				t.Fatalf("hosted hook used the original signed state %d times, want 1", got)
+			}
+			// Simulate an unapplied placement and replay the queued hydration
+			// job. The original bare-HEAD event must restore both parts.
+			fixtureGit(t, path, "symbolic-ref", "HEAD", "refs/heads/main")
+			fixtureGit(t, path, "update-ref", "-d", signedHead)
+			jobs, err := db.HydrationQueue(t.Context(), 1)
+			if err != nil || len(jobs) != 1 || jobs[0].Coordinate != coord.String() {
+				t.Fatalf("missing hydration job for bare HEAD: %+v, %v", jobs, err)
+			}
+			h.process(t.Context(), jobs[0])
+			if got := fixtureGit(t, path, "symbolic-ref", "HEAD"); got != signedHead {
+				t.Fatalf("hydrated bare HEAD = %s, want %s", got, signedHead)
+			}
+			if got := fixtureGit(t, path, "rev-parse", signedHead); got != oid {
+				t.Fatalf("hydrated tip = %s, want %s", got, oid)
+			}
+		})
+	}
+	prOID := commit("signed PR arriving after the event")
+	pr := hydrationEvent(t, nostr.KindGitPullRequest, clock(), nostr.Tag{"a", coord.String()}, nostr.Tag{"c", prOID})
+	ref := "refs/nostr/" + pr.ID.Hex()
+	fixtureGit(t, path, "update-ref", ref, oid)
+	if accepted, err := admission.Submit(ctx, repoadmission.Input{Event: pr}); accepted || err != nil {
+		t.Fatalf("PR expected a hidden hold: %v %v", accepted, err)
+	}
+	if tip, err := admission.HeldPRTip(ctx, coord, pr.ID); err != nil || tip != prOID {
+		t.Fatalf("PR hook did not get the held signed tip: %q %v", tip, err)
+	}
+	other := nostrauthz.RepositoryCoordinate{OwnerPubkey: coord.OwnerPubkey, RepoID: "other"}
+	if tip, err := admission.HeldPRTip(ctx, other, pr.ID); err != nil || tip != "" {
+		t.Fatalf("PR hook leaked a tip across coordinates: %q %v", tip, err)
+	}
+	if got := fixtureGit(t, path, "for-each-ref", "--format=%(objectname)", ref); got != "" {
+		t.Fatalf("mismatched provisional PR ref remains: %s", got)
+	}
+	if got := fixtureGit(t, path, "rev-parse", signedHead); got != oid {
+		t.Fatalf("mismatch cleanup changed the hosted branch: %s", got)
+	}
+	mapping, err = db.GetMapping(ctx, mapping.Npub, mapping.RepoID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Model the ref transaction winning a race after event admission.
+	fixtureGit(t, path, "update-ref", ref, oid)
+	if err := h.CompleteMappedReceive(ctx, mapping, ref); err == nil || !strings.Contains(err.Error(), "conflicts with its signed tip") {
+		t.Fatalf("late mismatched ref acknowledged: %v", err)
+	}
+	if got := fixtureGit(t, path, "for-each-ref", "--format=%(objectname)", ref); got != "" {
+		t.Fatalf("late mismatched PR ref remains: %s", got)
+	}
+	fixtureGit(t, path, "fetch", local, prOID)
+	if err := h.CompleteMappedReceive(ctx, mapping, ref); err != nil {
+		t.Fatal(err)
+	}
+	if _, visible, err := admission.Visible(ctx, pr); err != nil || !visible {
+		t.Fatalf("completed mapped receive did not release PR: %v %v", visible, err)
+	}
+	// Native Git committed a wrong tip but its receive request was canceled
+	// before completion. Durable Git feed replay, not the request, repairs it.
+	fixtureGit(t, path, "update-ref", ref, oid, prOID)
+	interrupted, cancel := context.WithCancel(ctx)
+	cancel()
+	if err := h.CompleteMappedReceive(interrupted, mapping, ref); err == nil {
+		t.Fatal("canceled receive unexpectedly completed")
+	}
+	if err := h.sync.ApplyGitFeed(ctx, admission, repoadmission.FeedItem{Event: pr, Coordinate: coord, Visible: true}); err != nil {
+		t.Fatal(err)
+	}
+	if got := fixtureGit(t, path, "rev-parse", ref); got != prOID {
+		t.Fatalf("released PR ref at %s, want %s", got, prOID)
+	}
+	now.Add(time.Second.Milliseconds())
+	develop := hydrationEvent(t, nostr.KindRepositoryState, clock(), nostr.Tag{"d", "repo"}, nostr.Tag{"HEAD", "refs/heads/develop"}, nostr.Tag{"refs/heads/develop", oid})
+	if ok, err := admission.Submit(ctx, repoadmission.Input{Event: develop}); err != nil || !ok {
+		t.Fatalf("bare HEAD state not admitted: %v %v", ok, err)
+	}
+	if err := h.sync.ApplyGitFeed(ctx, admission, repoadmission.FeedItem{Event: develop, Coordinate: coord, Visible: true}); err != nil {
+		t.Fatal(err)
+	}
+	if got := fixtureGit(t, path, "symbolic-ref", "HEAD"); got != "refs/heads/develop" {
+		t.Fatalf("bare signed HEAD was not applied: %s", got)
 	}
 }
 
@@ -398,6 +574,40 @@ func TestHydrationReadinessFollowsRealInstallVolume(t *testing.T) {
 	tick()
 	tick()
 	ready(false)
+	// A mapping may outlive its physical Git view when lifecycle unserves
+	// it. Missing objects at a non-served coordinate are not a service fault.
+	coord := "30617:" + strings.Repeat("a", 64) + ":repo"
+	if err := db.WriteAdmission(ctx, store.AdmissionRecord{ID: strings.Repeat("b", 64), Kind: 30617, Coordinate: coord, Phase: "held", Disposition: "listed", Raw: []byte(`{}`), Parents: `[]`}, &store.PurgatoryEvent{Pubkey: strings.Repeat("a", 64), DTag: "repo", AcceptedAt: h.now()}, nil, h.now()); err != nil {
+		t.Fatal(err)
+	}
+	tick()
+	ready(true)
+}
+
+func TestDiscoveryDoesNotSeedHostedRelayCoverage(t *testing.T) {
+	ctx := t.Context()
+	db, err := store.Open(filepath.Join(t.TempDir(), "test.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	coord := "30617:" + strings.Repeat("a", 64) + ":repo"
+	row := store.AdmissionRecord{ID: strings.Repeat("b", 64), Kind: 30617, Coordinate: coord, Phase: "intent", Disposition: "maintainer", Raw: []byte(`{}`), Parents: `[]`}
+	if err := db.WriteAdmission(ctx, row, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.FinishAdmission(ctx, row, false); err != nil {
+		t.Fatal(err)
+	}
+	p := subscriptionPlanner{admission: repoadmission.New(db, nil, nil, nil)}
+	base := map[string]acceptedTarget{"discovery": {coordinate: coord}, "normal": {coordinate: "30617:" + strings.Repeat("c", 64) + ":repo"}}
+	mailbox := map[string]acceptedTarget{"discovery": {coordinate: coord}}
+	if err := p.excludeDiscoveryOnly(ctx, base, mailbox); err != nil {
+		t.Fatal(err)
+	}
+	if len(base) != 1 || base["normal"].coordinate == "" || len(mailbox) != 0 {
+		t.Fatalf("discovery remained in hosted coverage: %v %v", base, mailbox)
+	}
 }
 
 func TestHeldPlannerClosesAtFinalExpiry(t *testing.T) {

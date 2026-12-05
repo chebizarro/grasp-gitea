@@ -39,6 +39,7 @@ type Service struct {
 	now              func() time.Time
 	visible          func(context.Context, nostr.Event) (string, bool, error)
 	stageSuppressed  func(context.Context, string, string) (bool, error)
+	promoteReceived  func(context.Context, nostr.Event, time.Time) error
 	slots            proactivesync.ReceiveSourceSlots
 	// Serialize scratch state and quota reservations. Never invoke admission
 	// or hosted placement while holding mu; both can call back into Prepare.
@@ -164,10 +165,11 @@ func (s *Service) Policy() *repoadmission.ContributorPolicy {
 	return &repoadmission.ContributorPolicy{Match: s.Match, Ready: s.Ready, Prepare: s.Prepare, Notify: s.Wake}
 }
 
-// BindAdmission installs the shared relay visibility predicate before serving.
+// BindAdmission installs the shared visibility and receipt-time admission gates before serving.
 func (s *Service) BindAdmission(admission *repoadmission.Service) {
 	s.visible = admission.Visible
 	s.stageSuppressed = admission.ContributorStageSuppressed
+	s.promoteReceived = admission.PromoteContributor
 }
 
 func (s *Service) submissionVisible(ctx context.Context, row store.Submission) (bool, error) {
@@ -284,27 +286,29 @@ func (s *Service) sweep(ctx context.Context, promote func(context.Context, nostr
 	}
 	var failures error
 	for _, r := range rows {
-		a, e := s.ledger.Admission(ctx, r.ID)
-		if errors.Is(e, sql.ErrNoRows) {
-			continue
+		if err := s.promoteCandidate(ctx, r.ID, r.Submitter, r.Identifier, r.Commit, promote); err != nil {
+			failures = errors.Join(failures, err)
 		}
-		if e != nil {
-			failures = errors.Join(failures, e)
-			continue
-		}
-		if a.Phase != "held" {
-			continue
-		}
-		var ev nostr.Event
-		if e = json.Unmarshal(a.Raw, &ev); e == nil {
-			c, claimed, matchErr := s.Match(ev)
-			if matchErr == nil && claimed && r.Submitter == ev.PubKey.Hex() && r.Identifier == c.RepoID && r.Commit == commitOf(ev) {
-				e = promote(ctx, ev, time.UnixMilli(a.Received))
-			}
-		}
-		failures = errors.Join(failures, e)
 	}
 	return failures
+}
+
+func (s *Service) promoteCandidate(ctx context.Context, id, author, identifier, tip string, promote func(context.Context, nostr.Event, time.Time) error) error {
+	a, err := s.ledger.Admission(ctx, id)
+	if errors.Is(err, sql.ErrNoRows) || (err == nil && a.Phase != "held") {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	var ev nostr.Event
+	if err := json.Unmarshal(a.Raw, &ev); err != nil {
+		return err
+	}
+	if c, claimed, err := s.Match(ev); err == nil && claimed && ev.ID.Hex() == id && author == ev.PubKey.Hex() && identifier == c.RepoID && tip == commitOf(ev) {
+		return promote(ctx, ev, time.UnixMilli(a.Received))
+	}
+	return nil
 }
 
 func (s *Service) spool(ctx context.Context, r io.Reader, limit int64) (*os.File, error) {

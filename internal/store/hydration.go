@@ -92,9 +92,17 @@ func (s *SQLiteStore) FinishHydration(ctx context.Context, w HydrationWork, next
 // HydrationRecords returns a coordinate's latest-first candidate records. It
 // never treats a held row as visible or infers authority from a saved path.
 func (s *SQLiteStore) HydrationRecords(ctx context.Context, coordinate string) ([]AdmissionRecord, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT `+admissionFields+` FROM repo_admission AS a WHERE coordinate=? AND kind IN (30617,30618,1618,1619)
+	return s.gitDemandRecords(ctx, coordinate, `kind IN (30617,30618,1618,1619)`, -1)
+}
+
+func (s *SQLiteStore) GitStateRecords(ctx context.Context, coordinate string) ([]AdmissionRecord, error) {
+	return s.gitDemandRecords(ctx, coordinate, `kind=30618`, 128)
+}
+
+func (s *SQLiteStore) gitDemandRecords(ctx context.Context, coordinate, scope string, limit int) ([]AdmissionRecord, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT `+admissionFields+` FROM repo_admission AS a WHERE coordinate=? AND `+scope+`
  AND NOT EXISTS (SELECT 1 FROM grasp06_admissions p WHERE p.event_id=a.event_id)
- AND (phase='held' OR (phase='active' AND EXISTS (SELECT 1 FROM repo_event_index i WHERE i.event_id=a.event_id AND i.coordinate=a.coordinate AND i.visible))) ORDER BY created_at DESC,event_id`, coordinate)
+ AND (phase='held' OR (phase='active' AND EXISTS (SELECT 1 FROM repo_event_index i WHERE i.event_id=a.event_id AND i.coordinate=a.coordinate AND i.visible))) ORDER BY created_at DESC,event_id LIMIT ?`, coordinate, limit)
 	if err != nil {
 		return nil, err
 	}

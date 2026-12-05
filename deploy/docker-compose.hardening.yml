@@ -27,6 +27,7 @@ services:
       EMBEDDED_RELAY_PORT: "3334"
       HOOK_RELAY_URL: ws://grasp-bridge:3334
       HOOK_BINARY_PATH: /opt/grasp/grasp-pre-receive
+      GRASP_GIT_HOOK_SOCKET: /run/grasp-git-hook/authority.sock
       ADMIN_API_TOKEN: ""
     healthcheck:
       test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8090/ready"]
@@ -39,6 +40,7 @@ services:
     volumes:
       - grasp-hook-bin:/opt/grasp:ro
       - gitea-data:/gitea-data
+      - grasp-git-hook:/run/grasp-git-hook
 
   gitea:
     image: ${GITEA_IMAGE:-gitea/gitea:1.24.6}
@@ -54,6 +56,7 @@ services:
       "GITEA__git.config__receive.maxInputSize": "268435456"
       GRASP_HOOK_RELAY_URL: ws://grasp-bridge:3334
       GRASP_HOOK_ADMIN_URL: http://grasp-bridge:8090
+      GRASP_GIT_HOOK_SOCKET: /run/grasp-git-hook/authority.sock
       GRASP_HOOK_ADMIN_TOKEN_FILE: /run/secrets/grasp-admin-api-token
       GRASP_HOOK_TIMEOUT: 15s
       GRASP_HOOK_MAX_NOSTR_UPDATES: "16"
@@ -66,6 +69,7 @@ services:
       - grasp-admin-api-token
     volumes:
       - grasp-hook-bin:/opt/grasp:ro
+      - grasp-git-hook:/run/grasp-git-hook:ro
       - ./gitea/custom/public:/data/gitea/public:ro
       - ./gitea/custom/templates:/data/gitea/templates:ro
 
@@ -75,5 +79,6 @@ secrets:
 
 volumes:
   grasp-hook-bin:
+  grasp-git-hook:
   gitea-data:
     external: true

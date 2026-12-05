@@ -211,6 +211,30 @@ func (s *Service) RunSubscriptionsWithMailbox(ctx context.Context, client PeerTr
 	return p.run(ctx, self)
 }
 
+func (p *subscriptionPlanner) excludeDiscoveryOnly(ctx context.Context, snapshots ...map[string]acceptedTarget) error {
+	seen := make(map[string]bool)
+	for _, snapshot := range snapshots {
+		for id, target := range snapshot {
+			if target.coordinate == "" {
+				continue
+			}
+			discovery, ok := seen[target.coordinate]
+			if !ok {
+				var err error
+				discovery, err = p.admission.DiscoveryOnly(ctx, target.coordinate)
+				if err != nil {
+					return err
+				}
+				seen[target.coordinate] = discovery
+			}
+			if discovery {
+				delete(snapshot, id)
+			}
+		}
+	}
+	return nil
+}
+
 func (p *subscriptionPlanner) run(ctx context.Context, self []string) error {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -333,6 +357,9 @@ func (p *subscriptionPlanner) run(ctx context.Context, self []string) error {
 			mailboxSnapshot = maps.Clone(mailboxIndex)
 		}
 		mu.Unlock()
+		if err := p.excludeDiscoveryOnly(ctx, baseSnapshot, mailboxSnapshot); err != nil {
+			return err
+		}
 		desired := planSubscriptions(baseSnapshot, excluded, p.admission.RepositoryBlacklisted)
 		var mailboxTargets map[string]filtersByKey
 		var mailboxExpiry time.Time

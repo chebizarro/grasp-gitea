@@ -4,6 +4,7 @@
 package api
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -12,9 +13,48 @@ import (
 	"time"
 
 	"fiatjaf.com/nostr"
+	"github.com/sharegap/grasp-gitea/internal/auth"
 	"github.com/sharegap/grasp-gitea/internal/config"
+	"github.com/sharegap/grasp-gitea/internal/nostrauthz"
 	"github.com/sharegap/grasp-gitea/internal/store"
 )
+
+func TestHeldPRTipRequiresHookCredential(t *testing.T) {
+	server := New(config.Config{AdminAPIToken: "secret"}, nil, nil, nil, nil)
+	owner, id, tip := nostr.Generate().Public().Hex(), strings.Repeat("b", 64), strings.Repeat("c", 40)
+	calls := 0
+	server.SetHeldPRTip(func(_ context.Context, c nostrauthz.RepositoryCoordinate, eventID nostr.ID) (string, error) {
+		calls++
+		if c.OwnerPubkey != owner || c.RepoID != "demo" || eventID.Hex() != id {
+			t.Fatal("admission lookup was not scoped to the hook coordinate and event")
+		}
+		return tip, nil
+	})
+	h := server.GitHookHandler()
+	public := httptest.NewRecorder()
+	publicReq := httptest.NewRequest(http.MethodGet, "/repository-state/held-pr-tip", nil)
+	publicReq.Header.Set("Authorization", "Bearer "+auth.HeldPRHookToken("secret"))
+	server.Handler().ServeHTTP(public, publicReq)
+	if public.Code != http.StatusNotFound || calls != 0 {
+		t.Fatal("public ingress routed the hook lookup")
+	}
+	scoped := auth.HeldPRHookToken("secret")
+	for _, token := range []string{"", "secret", scoped} {
+		r := httptest.NewRequest(http.MethodGet, "/repository-state/held-pr-tip?pubkey="+owner+"&repo_id=demo&id="+id, nil)
+		if token != "" {
+			r.Header.Set("Authorization", "Bearer "+token)
+		}
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, r)
+		if token != scoped {
+			if w.Code != http.StatusUnauthorized || calls != 0 || strings.Contains(w.Body.String(), tip) {
+				t.Fatalf("public PR proof leakage: %d %q, calls=%d", w.Code, w.Body.String(), calls)
+			}
+		} else if w.Code != http.StatusOK || calls != 1 || !strings.Contains(w.Body.String(), tip) || w.Header().Get("Cache-Control") != "no-store" {
+			t.Fatalf("hook asked for PR proof: %d %q, calls=%d", w.Code, w.Body.String(), calls)
+		}
+	}
+}
 
 func TestProposedRepositoryStateReturnsAuthenticatedHeldEvent(t *testing.T) {
 	st, err := store.Open(t.TempDir() + "/test.db")

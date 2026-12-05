@@ -2,18 +2,18 @@
 # Run the public GRASP audit against an isolated full bridge and disposable Gitea.
 set -euo pipefail
 
-usage() { echo "Usage: $0 NGIT_GRASP_CHECKOUT [02,03,05,06|off] [PORT_BASE]" >&2; exit 2; }
+usage() { echo "Usage: $0 NGIT_GRASP_CHECKOUT [02,03,05,06,lifecycle|off] [PORT_BASE]" >&2; exit 2; }
 [[ $# -ge 1 && $# -le 3 ]] || usage
 reference=$(cd "$1" && pwd -P)
 profiles=${2:-02,06}
 base=${3:-24120}
-[[ $base =~ ^[0-9]{4,5}$ && $base -ge 1024 && $base -le 65533 ]] || usage
+[[ $base =~ ^[0-9]{4,5}$ && $base -ge 1024 && $base -le 65532 ]] || usage
 case "$profiles" in
  off) ;;
- *) [[ $profiles =~ ^(02|03|05|06)(,(02|03|05|06))*$ ]] || usage ;;
+ *) [[ $profiles =~ ^(02|03|05|06|lifecycle)(,(02|03|05|06|lifecycle))*$ ]] || usage ;;
 esac
 has() { [[ ",$profiles," == *",$1,"* ]]; }
-if (has 03 || has 05 || has 06) && ! has 02; then usage; fi
+if (has 03 || has 05 || has 06 || has lifecycle) && ! has 02; then usage; fi
 [[ -f "$reference/grasp-audit/Cargo.toml" ]] || usage
 repo=$(cd "$(dirname "$0")/.." && pwd -P)
 if [[ -d "$HOME/Library/Caches" ]]; then parent="$HOME/Library/Caches"; else parent="$HOME"; fi
@@ -95,22 +95,34 @@ managed docker run --rm --name "$builder" --label "$label" --network none \
  -e GOMODCACHE=/gomod -e GOPROXY=off -e GOSUMDB=off -w /src golang:1.26-trixie \
  go build -tags netgo -ldflags '-linkmode external -extldflags -static' -o /out/hook ./cmd/grasp-pre-receive >&2
 
-public=$((base+1)); embedded=$((base+2)); origin="http://127.0.0.1:$public"
-python3 - "$base" "$public" "$embedded" <<'PY'
+public=$((base+1)); embedded=$((base+2)); hook_port=$((base+3)); origin="http://127.0.0.1:$public"
+python3 - "$base" "$public" "$embedded" "$hook_port" <<'PY'
 import socket, sys
-for address, port in zip(('127.0.0.1', '127.0.0.1', '0.0.0.0'), sys.argv[1:]):
+for address, port in zip(('127.0.0.1', '127.0.0.1', '0.0.0.0', '127.0.0.1'), sys.argv[1:]):
     with socket.socket() as s:
         s.bind((address, int(port)))
 PY
 mkdir -p "$run/gitea/git/repositories" "$run/state"
+forge_password="Audit-$(openssl rand -hex 20)"
+forge_flags=()
+flags=()
+if has 02; then
+ # Hosted pushes use the same hidden credential and authenticated hook
+ # lookup as the guarded deployment. This token is scoped to this run.
+ hook_token=$(openssl rand -hex 32)
+ printf '%s\n' "$hook_token" >"$run/hook-token"
+ chmod 644 "$run/hook-token" # Gitea's unprivileged hook user; parent is 0700.
+ forge_flags=(-v "$run/hook-token:/run/secrets/grasp-admin-api-token:ro" -e "GRASP_HOOK_ADMIN_URL=http://host.docker.internal:$public" -e "GRASP_HOOK_STATE_URL=http://host.docker.internal:$hook_port")
+ flags=("GIT_BACKEND_USER=auditadmin" "GIT_BACKEND_PASSWORD=$forge_password" "ADMIN_API_TOKEN=$hook_token" "GRASP_GIT_HOOK_LISTEN=127.0.0.1:$hook_port")
+fi
 managed docker run --rm -d --name "$forge" --label "$label" --add-host host.docker.internal:host-gateway \
  -p "127.0.0.1:$base:3000" -v "$run/gitea:/data" -v "$run/hook:/usr/local/bin/grasp-pre-receive:ro" \
  -e GITEA__repository__ROOT=/data/git/repositories -e GITEA__database__DB_TYPE=sqlite3 \
  -e GITEA__database__PATH=/data/gitea/gitea.db -e GITEA__security__INSTALL_LOCK=true \
- -e "GITEA__server__ROOT_URL=$origin/" -e GITEA__server__DISABLE_SSH=true gitea/gitea:1.24.6 >&2
+ -e "GITEA__server__ROOT_URL=$origin/" -e GITEA__server__DISABLE_SSH=true ${forge_flags[@]+"${forge_flags[@]}"} gitea/gitea:1.24.6 >&2
 managed curl --retry 15 --retry-all-errors --retry-delay 1 --max-time 3 -fsS "http://127.0.0.1:$base/api/v1/version" >&2
 managed docker exec -u git "$forge" gitea admin user create --username auditadmin \
- --password "Audit-$(openssl rand -hex 20)" --email audit@example.test --admin --must-change-password=false >&2
+ --password "$forge_password" --email audit@example.test --admin --must-change-password=false >&2
 token=$(docker exec -u git "$forge" gitea admin user generate-access-token --username auditadmin --token-name local-audit --scopes all --raw)
 cat >"$run/key.go" <<'GO'
 package main
@@ -120,13 +132,13 @@ GO
 umask 077
 managed go run "$run/key.go" >"$run/service-key"
 openssl rand -hex 32 >"$run/audit-key"
-flags=()
 for p in 02 03 05 06; do
  enabled=false
  if has "$p"; then enabled=true; fi
  flags+=("GRASP${p}_ENABLED=$enabled")
 done
 if has 02; then flags+=("GRASP_SERVICE_SIGNER_FILE=$run/service-key"); fi
+if has lifecycle; then flags+=(GRASP_LIFECYCLE_ENABLED=true GITEA_FULL_PROXY_ENABLED=true); fi
 # The empty environment prevents loading operator credentials, relay URLs,
 # policy files or features other than those enabled above.
 python3 "$run/child.py" env -i PATH="$PATH" HOME="$run" TMPDIR="$run/tmp" \
@@ -143,7 +155,7 @@ fi
 python3 - "$run/nip11.json" "$profiles" <<'PY'
 import json, sys
 advertised = set(json.load(open(sys.argv[1])).get('supported_grasps', []))
-expected = {'GRASP-01'} | ({'GRASP-'+p for p in sys.argv[2].split(',')} if sys.argv[2] != 'off' else set())
+expected = {'GRASP-01'} | ({'GRASP-'+p for p in sys.argv[2].split(',') if p != 'lifecycle'} if sys.argv[2] != 'off' else set())
 if advertised != expected:
     raise SystemExit('unexpected advertised profiles: %s (expected %s)' % (sorted(advertised), sorted(expected)))
 PY
@@ -152,6 +164,9 @@ printf '%q ' "${cmd[@]}" >&2; echo >&2
 rc=0
 managed "${cmd[@]}" >"$run/audit.json" || rc=$?
 cat "$run/audit.json"
+if (( rc != 0 )); then
+ grep '"level":"ERROR"' "$run/bridge.log" | tail -15 >&2 || :
+fi
 python3 - "$run/audit.json" "$rc" >&2 <<'PY' || :
 import json, sys
 print('audit exit:', sys.argv[2])

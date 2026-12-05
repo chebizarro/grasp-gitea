@@ -157,6 +157,16 @@ func (s *Service) receive(ctx context.Context, w http.ResponseWriter, r *http.Re
 		http.Error(w, "submission could not be staged", status)
 		return
 	}
+	// Complete a signed submission that was waiting on this receive. The
+	// scratch lock is released: admission can call Prepare to pin the staged
+	// candidate. Git-first receipt and interrupted promotion stay durable.
+	if s.promoteReceived != nil {
+		for id, tip := range refs {
+			if err := s.promoteCandidate(ctx, id, sc.owner, sc.identifier, tip, s.promoteReceived); err != nil && ctx.Err() == nil {
+				s.logger.Warn("GRASP-06 receipt promotion deferred", "event_id", id, "error", err)
+			}
+		}
+	}
 	writeReceiveReport(w, cmd, "")
 }
 

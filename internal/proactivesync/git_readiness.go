@@ -64,13 +64,27 @@ func (h *Hydrator) probeGitReadiness(ctx context.Context) error {
 			return err
 		}
 		if m.HookInstalled && !m.Migrating {
+			coord := "30617:" + m.Pubkey + ":" + m.RepoID
+			_, visible, err := h.ledger.RepositoryVisibility(ctx, coord)
+			if err != nil {
+				return err
+			}
+			if !visible {
+				continue // a parked placement is not a Git installation target
+			}
 			objects := filepath.Join(repoPathForMapping(h.sync.repositoriesDir, m), "objects")
 			probe := filepath.Join(objects, "pack")
 			if _, err := os.Stat(probe); os.IsNotExist(err) {
 				probe = objects
 			}
 			if err := probeGitInstall(probe); err != nil {
-				return err
+				_, stillVisible, lookupErr := h.ledger.RepositoryVisibility(ctx, coord)
+				if lookupErr != nil {
+					return lookupErr
+				}
+				if stillVisible {
+					return err
+				}
 			}
 		}
 	}

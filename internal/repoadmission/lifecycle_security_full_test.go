@@ -83,6 +83,58 @@ func TestLifecycleVanishSuppressesPendingArchiveIntent(t *testing.T) {
 	}
 }
 
+func TestArchiveTransitionDoesNotHoldRelayWriter(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	ledger, backend := openAdmission(t, t.TempDir())
+	announcement := signed(t, 30617, 1, 1, nostr.Tag{"d", "repo"})
+	coord := coordinate(announcement.PubKey, "repo")
+	if err := ledger.UpsertMapping(ctx, store.Mapping{Npub: nip19.EncodeNpub(announcement.PubKey), Pubkey: announcement.PubKey.Hex(), RepoID: "repo", Owner: "tenant", RepoName: "repo", GiteaRepoID: 101, HookInstalled: true}); err != nil {
+		t.Fatal(err)
+	}
+	entered, finish := make(chan struct{}), make(chan struct{})
+	s := New(ledger, backend, func(_ context.Context, in Input) (Decision, error) {
+		if in.Event.ID == announcement.ID {
+			return Decision{Coordinate: coord, Disposition: "archive"}, nil
+		}
+		return Decision{}, nil
+	}, nil, WithArchiveTransition(func(ctx context.Context, _ store.AdmissionRecord) error {
+		close(entered)
+		select {
+		case <-finish:
+			return nil
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}))
+	archive := make(chan error, 1)
+	go func() { _, err := s.Submit(ctx, Input{Event: announcement}); archive <- err }()
+	select {
+	case <-entered:
+	case err := <-archive:
+		t.Fatalf("archive did not enter forge transition: %v", err)
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	other := signed(t, 1, 1, 2)
+	unrelated := make(chan error, 1)
+	go func() { _, err := s.Submit(ctx, Input{Event: other}); unrelated <- err }()
+	select {
+	case err := <-unrelated:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-ctx.Done():
+		t.Fatal("unrelated event blocked behind forge transition")
+	}
+	queryIDs(t, s, nostr.Filter{IDs: []nostr.ID{announcement.ID, other.ID}}, other.ID)
+	close(finish)
+	if err := <-archive; err != nil {
+		t.Fatal(err)
+	}
+	queryIDs(t, s, nostr.Filter{IDs: []nostr.ID{announcement.ID}}, announcement.ID)
+}
+
 func TestLifecyclePrivateAuthorUsesCurrentMembership(t *testing.T) {
 	ledger, backend := openAdmission(t, t.TempDir())
 	life, _ := repolifecycle.New("wss://relay.example", false, nil)

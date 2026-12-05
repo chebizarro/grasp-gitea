@@ -347,8 +347,11 @@ func TestGRASP06SubmissionMatrix(t *testing.T) {
 	push(false, secondURL, otherTip, secondRef)
 	expectNoStage(eventFirst.ID.Hex())
 	push(true, secondURL, tip, secondRef)
-	expectRefs(secondURL, "")
-	// Restart with a durable event hold and stage, but without relay admission.
+	// No sweep or worker ran: the exact signed event is visible by the time
+	// receive-pack returns success, and staged Git-first events remain hidden.
+	visible(eventFirst, true)
+	expectRefs(secondURL, tip+"\t"+secondRef)
+	// Restart and replay a durably completed receipt.
 	raw.Close()
 	if err := db.Close(); err != nil {
 		t.Fatal(err)

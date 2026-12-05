@@ -86,6 +86,7 @@ type Service struct {
 	hydration              bool
 	staging                string
 	archiveTransition      func(context.Context, store.AdmissionRecord) error
+	archiveInFlight        map[string]bool // guarded by writer
 	archiveReserve         func(context.Context, string, string, string, bool) error
 	now                    func() time.Time
 	// LMDB has one designated writer. Wire replacements may span more than
@@ -276,7 +277,7 @@ func (s *Service) evaluatePolicy(ctx context.Context, in Input) (Decision, error
 		if err != nil {
 			return Decision{}, err
 		}
-		if !visible {
+		if !visible && d.Disposition != "maintainer" {
 			if s.ledger.ArchiveAccessEnabled() && in.Event.Kind == nostr.KindRepositoryAnnouncement && d.Disposition == "listed" && !s.ledger.RepositoryBlacklisted(coord) {
 				parked, err := s.ledger.ArchiveDelisted(ctx, coord)
 				if err != nil {
@@ -349,10 +350,14 @@ func (s *Service) RouteLiveSecret(ctx context.Context, in Input) error {
 }
 
 func (s *Service) checkGit(ctx context.Context, d Decision) (Decision, error) {
-	if d.Disposition == "delisted" {
+	if d.Disposition == "delisted" || d.Disposition == "maintainer" {
 		return d, nil
 	}
 	in := d.input
+	if s.hydration && inertState(in.Event) {
+		d.Held = true
+		return d, nil
+	}
 	if d.contributor != nil {
 		ready, err := d.contributor.Ready(ctx, in.Event, d.Coordinate)
 		d.Held = !ready
@@ -507,6 +512,9 @@ func (s *Service) Commit(ctx context.Context, decision Decision) (accepted bool,
 				return recoveryErr
 			}
 		}
+		if s.archiveInFlight[key(checked.Coordinate)] {
+			return errArchiveTransitionPending
+		}
 		if s.archiveTransition != nil && s.ledger.ArchiveAccessEnabled() && key(checked.Coordinate) != "" {
 			pending, err := s.ledger.ArchiveTransitionInProgress(ctx, key(checked.Coordinate))
 			if err != nil {
@@ -538,6 +546,12 @@ func (s *Service) Commit(ctx context.Context, decision Decision) (accepted bool,
 			return errors.New("repository placement changed during Git checks")
 		}
 		d.Requirements, d.Held = checked.Requirements, checked.Held
+		ev := d.input.Event
+		if s.hydration && d.contributor == nil && d.RepoPath != "" && len(d.Requirements) == 1 && (ev.Kind == nostr.KindGitPullRequest || ev.Kind == nostr.KindGitPullRequestUpdate) {
+			if _, err := discardMismatchedPRRef(ctx, d.RepoPath, ev.ID, d.Requirements[0]); err != nil {
+				return err
+			}
+		}
 		if d.contributor != nil && !d.Held {
 			release, err := d.contributor.Prepare(ctx, d.input.Event, d.Coordinate)
 			if err != nil {
@@ -635,13 +649,16 @@ func (s *Service) commit(ctx context.Context, d Decision) (bool, error) {
 		held := &store.PurgatoryEvent{Pubkey: ev.PubKey.Hex(), DTag: ev.Tags.GetD(), RepoPath: d.RepoPath, RequiredSHAs: d.Requirements, AcceptedAt: d.input.ReceivedAt}
 		if s.hydration && d.contributor == nil {
 			due := HydrationDue(d.input.Origin, d.input.ReceivedAt)
+			if inertState(ev) {
+				due = d.input.ReceivedAt.Add(purgatory.DefaultTTL)
+			}
 			if err := s.announcementTransition(a.Kind, func() error { return s.ledger.WriteAdmission(ctx, a, held, suppress, due) }); err != nil {
 				return false, err
 			}
 			if a.SuspendsListing && s.archiveTransition != nil {
 				s.signalFeed()
 				a.Disposition = "delisted" // Lock native Git while approved-source proof is pending.
-				return false, s.archiveTransition(ctx, a)
+				return false, s.runArchiveTransition(ctx, a, "held")
 			}
 			return false, nil
 		}
@@ -711,6 +728,9 @@ func (s *Service) recoverOne(ctx context.Context, a store.AdmissionRecord) (bool
 	a, err := s.ledger.Admission(ctx, a.ID)
 	if err != nil || a.Phase != "intent" {
 		return false, err
+	}
+	if s.archiveInFlight[a.Coordinate] {
+		return false, errArchiveTransitionPending
 	}
 	var ev nostr.Event
 	if err := json.Unmarshal(a.Raw, &ev); err != nil {
@@ -813,8 +833,8 @@ func (s *Service) recoverOne(ctx context.Context, a store.AdmissionRecord) (bool
 		}
 	}
 	if s.archiveTransition != nil && a.Kind == int(nostr.KindRepositoryAnnouncement) && a.Origin != string(historical) {
-		if err := s.archiveTransition(ctx, a); err != nil {
-			return false, fmt.Errorf("%w: %v", errArchiveTransitionPending, err)
+		if err := s.runArchiveTransition(ctx, a, "intent"); err != nil {
+			return false, err
 		}
 	}
 	if err := s.announcementTransition(a.Kind, func() error { return s.ledger.FinishAdmission(ctx, a, a.Origin == string(historical)) }); err != nil {
@@ -829,6 +849,48 @@ func (s *Service) recoverOne(ctx context.Context, a store.AdmissionRecord) (bool
 		return false, err
 	}
 	return a.Origin != string(historical) && a.Disposition != "delisted", nil
+}
+
+// Run the durable forge operation without the relay-wide writer. Callers
+// that hold placement keep it, and other recoverers cannot finish this
+// coordinate's intent while its native transition is in flight.
+func (s *Service) runArchiveTransition(ctx context.Context, a store.AdmissionRecord, phase string) error {
+	generation, _, err := s.ledger.RepositoryVisibility(ctx, a.Coordinate)
+	if err != nil {
+		return err
+	}
+	if generation != a.Generation || s.archiveInFlight[a.Coordinate] {
+		return errArchiveTransitionPending
+	}
+	if s.archiveInFlight == nil {
+		s.archiveInFlight = make(map[string]bool)
+	}
+	s.archiveInFlight[a.Coordinate] = true
+	s.writer.Unlock()
+	defer func() { delete(s.archiveInFlight, a.Coordinate) }()
+	func() {
+		defer s.writer.Lock()
+		err = s.archiveTransition(ctx, a)
+	}()
+	if err != nil {
+		return fmt.Errorf("%w: %v", errArchiveTransitionPending, err)
+	}
+	current, err := s.ledger.Admission(ctx, a.ID)
+	if err != nil {
+		return err
+	}
+	generation, _, err = s.ledger.RepositoryVisibility(ctx, a.Coordinate)
+	if err != nil {
+		return err
+	}
+	if current.Phase != phase || current.Coordinate != a.Coordinate || current.Generation != a.Generation || generation != a.Generation {
+		return errArchiveTransitionPending
+	}
+	var ev nostr.Event
+	if err := json.Unmarshal(current.Raw, &ev); err != nil {
+		return err
+	}
+	return s.lifecycleGate(ctx, ev, false)
 }
 
 func (s *Service) hasRaw(id nostr.ID) bool {
