@@ -171,10 +171,17 @@ func Discover(ctx context.Context, gitDir, commit string) ([]File, error) {
 }
 
 func regular(e treeEntry) bool { return e.kind == "blob" && (e.mode == "100644" || e.mode == "100755") }
+
+type gitReader func(context.Context, string, int, ...string) ([]byte, error)
+
 func lookupTree(ctx context.Context, gitDir, commit, path string) (string, error) {
+	return lookupTreeWith(ctx, gitOutput, gitDir, commit, path)
+}
+
+func lookupTreeWith(ctx context.Context, read gitReader, gitDir, commit, path string) (string, error) {
 	tree := commit
 	for part := range strings.SplitSeq(path, "/") {
-		e, err := lookupEntry(ctx, gitDir, tree, part)
+		e, err := lookupEntryWith(ctx, read, gitDir, tree, part)
 		if err != nil {
 			return "", err
 		}
@@ -189,7 +196,11 @@ func lookupTree(ctx context.Context, gitDir, commit, path string) (string, error
 	return tree, nil
 }
 func lookupEntry(ctx context.Context, gitDir, tree, name string) (treeEntry, error) {
-	raw, err := gitOutput(ctx, gitDir, 4096, "ls-tree", "-z", tree, "--", name)
+	return lookupEntryWith(ctx, gitOutput, gitDir, tree, name)
+}
+
+func lookupEntryWith(ctx context.Context, read gitReader, gitDir, tree, name string) (treeEntry, error) {
+	raw, err := read(ctx, gitDir, 4096, "ls-tree", "-z", tree, "--", name)
 	if err != nil || len(raw) == 0 {
 		return treeEntry{}, err
 	}
@@ -208,8 +219,15 @@ func parseTreeEntry(line string) (treeEntry, error) {
 	return treeEntry{fields[0], fields[1], fields[2], name}, nil
 }
 func gitOutput(ctx context.Context, gitDir string, max int, args ...string) ([]byte, error) {
-	// No checkout, remote operation, hooks, or user-controlled revision syntax.
+	return gitOutputLimited(ctx, gitDir, max, nil, nil, args...)
+}
+
+func gitOutputLimited(ctx context.Context, gitDir string, max int, env []string, limitErr error, args ...string) ([]byte, error) {
+	// No checkout, hooks, or user-controlled revision syntax.
 	cmd := exec.CommandContext(ctx, "git", append([]string{"--no-replace-objects", "--git-dir", gitDir}, args...)...)
+	if env != nil {
+		cmd.Env = append(cmd.Environ(), env...)
+	}
 	out, err := cmd.StdoutPipe()
 	if err != nil {
 		return nil, err
@@ -223,7 +241,8 @@ func gitOutput(ctx context.Context, gitDir string, max int, args ...string) ([]b
 	}
 	err = cmd.Wait()
 	if len(data) > max {
-		return nil, fmt.Errorf("Git workflow read exceeds %d bytes", max)
+		err := fmt.Errorf("Git workflow read exceeds %d bytes", max)
+		return nil, errors.Join(limitErr, err)
 	}
 	return data, errors.Join(readErr, err)
 }
