@@ -115,7 +115,8 @@ func (s *Server) repositoryPushAccess(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	mapping, err := s.store.GetMapping(r.Context(), nip19.EncodeNpub(pk), c.RepoID)
-	if err != nil || mapping.Pubkey != c.OwnerPubkey || mapping.GiteaRepoID <= 0 || !mapping.HookInstalled || mapping.Migrating || q.Get("owner") != mapping.Owner || q.Get("repo") != mapping.RepoName {
+	owner, repo := mapping.PhysicalRepositoryNames()
+	if err != nil || mapping.Pubkey != c.OwnerPubkey || mapping.GiteaRepoID <= 0 || !mapping.HookInstalled || mapping.Migrating || q.Get("owner") != owner || q.Get("repo") != repo {
 		http.Error(w, "repository placement is not authorized", http.StatusForbidden)
 		return
 	}

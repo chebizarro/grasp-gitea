@@ -10,6 +10,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"net/http/cgi"
 	"net/http/httptest"
 	"os"
 	"os/exec"
@@ -105,6 +106,10 @@ func (f *reflectorFakeGitea) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 
+	if r.Method == http.MethodGet && r.URL.Path == "/api/v1/repos/org1/repo1" {
+		_ = json.NewEncoder(w).Encode(map[string]any{"id": 42})
+		return
+	}
 	parts := strings.Split(strings.TrimPrefix(r.URL.Path, "/api/v1/repos/"), "/")
 	if len(parts) < 3 || parts[0] != "org1" || parts[1] != "repo1" {
 		http.NotFound(w, r)
@@ -427,6 +432,82 @@ func TestReflectorAppliesAndRemovesInboundNIP32Label(t *testing.T) {
 	defer fake.mu.Unlock()
 	if got := fake.labels[1]; len(got) != 0 {
 		t.Fatalf("labels after removal = %#v", got)
+	}
+}
+
+func TestParityGitFirstPRReconcilesGiteaEmptyMetadata(t *testing.T) {
+	ctx := t.Context()
+	st, mapping, addr := newReflectorTestStore(t)
+	repo := setupReflectorGitRepo(t)
+	reflectorGit(t, "", "--git-dir", repo.repoPath, "config", "http.receivepack", "true")
+	cgiBackend := &cgi.Handler{Path: strings.TrimSpace(reflectorGitOutput(t, "", "--exec-path")) + "/git-http-backend",
+		Env: []string{"GIT_PROJECT_ROOT=" + repo.repositoriesDir, "GIT_HTTP_EXPORT_ALL=1"}}
+	canonical := "/" + mapping.Npub + "/" + mapping.RepoID + ".git"
+	physical := "/" + mapping.Owner + "/" + mapping.RepoName
+	var empty atomic.Bool
+	empty.Store(true) // Signed main was installed on disk, not via Gitea's first-push hook.
+	var created atomic.Bool
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		switch {
+		case strings.HasPrefix(req.URL.Path, canonical+"/"):
+			req.URL.Path = physical + ".git" + strings.TrimPrefix(req.URL.Path, canonical)
+			cgiBackend.ServeHTTP(w, req)
+		case req.Method == http.MethodGet && req.URL.Path == "/api/v1/repos"+physical:
+			_ = json.NewEncoder(w).Encode(map[string]any{"id": mapping.GiteaRepoID, "empty": empty.Load()})
+		case req.Method == http.MethodGet && req.URL.Path == physical:
+			if req.Header.Get("Authorization") != "" || verifyBareCommit(req.Context(), repo.repoPath, "refs/heads/main") != nil {
+				t.Error("unsafe or empty metadata refresh")
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			empty.Store(false)
+			http.Redirect(w, req, "http://127.0.0.1:1/must-not-follow", http.StatusFound)
+		case req.Method == http.MethodPost && req.URL.Path == "/api/v1/repos"+physical+"/pulls":
+			if empty.Load() {
+				http.NotFound(w, req) // Gitea mustAllowPulls.
+				return
+			}
+			var payload struct{ Base, Head string }
+			if err := json.NewDecoder(req.Body).Decode(&payload); err != nil || payload.Base != "main" ||
+				!strings.HasPrefix(payload.Head, "grasp-reflected/") ||
+				verifyBareCommit(req.Context(), repo.repoPath, "refs/heads/"+payload.Head) != nil {
+				t.Errorf("invalid PR target: %+v (%v)", payload, err)
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			created.Store(true)
+			w.WriteHeader(http.StatusCreated)
+			_ = json.NewEncoder(w).Encode(gitea.PullRequest{Index: 1})
+		default:
+			http.NotFound(w, req)
+		}
+	}))
+	defer server.Close()
+	pr := signedEvent(t, nostr.Generate().Hex(), relay.KindPROpen, nostr.Tags{
+		{"a", addr}, {"c", repo.tip}, {"clone", server.URL + canonical}, {"subject", "Git-first PR"},
+	}, "")
+	ref := "refs/nostr/" + pr.ID.Hex()
+	reflectorGit(t, repo.workDir, "push", server.URL+canonical, repo.tip+":"+ref)
+	if err := verifyBareCommit(ctx, repo.repoPath, ref); err != nil {
+		t.Fatal(err)
+	}
+	r := New(st, gitea.NewClient(server.URL, "token"), repo.repositoriesDir, nil)
+	r.validateGitCloneURL = func(context.Context, string) error { t.Fatal("parity reflector tried to fetch"); return nil }
+	r.SetParityGitGate(func(_ context.Context, _ nostr.Event, m store.Mapping, apply func() error) (bool, error) {
+		if m.GiteaRepoID != mapping.GiteaRepoID || m.Owner != mapping.Owner || m.RepoName != mapping.RepoName {
+			t.Fatal("wrong placement")
+		}
+		return true, apply()
+	})
+	coord, err := nostrauthz.ParseRepositoryCoordinate(addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := r.HandleAcceptedEvent(ctx, pr, "", coord); err != nil {
+		t.Fatal(err)
+	}
+	if !created.Load() {
+		t.Fatal("no native PR created after a successful Git-first canonical push")
 	}
 }
 

@@ -83,6 +83,8 @@ type Repository struct {
 	// Private alone does not imply the repository is publicly readable.
 	Internal bool `json:"internal"`
 	Archived bool `json:"archived"`
+	Empty    bool `json:"empty"`
+	Mirror   bool `json:"mirror"`
 }
 
 // PubliclyReadable reports whether unauthenticated users may read the
@@ -546,6 +548,48 @@ func (c *Client) GetRepo(ctx context.Context, org string, repo string) (Reposito
 	return parseRepo(resp)
 }
 
+// ReconcilePullRepository lets Gitea verify the on-disk Git state before a
+// native PR. Installing a signed branch directly does not run Gitea's first
+// receive-pack hook, which normally clears the persisted empty flag.
+func (c *Client) ReconcilePullRepository(ctx context.Context, owner, name string, id int64) error {
+	get := func() (Repository, error) {
+		repo, err := c.GetRepo(ctx, owner, name)
+		if err == nil && (repo.ID != id || id <= 0 || repo.Archived || repo.Mirror) {
+			err = errors.New("native pull repository changed or is read-only")
+		}
+		return repo, err
+	}
+	repo, err := get()
+	if err != nil || !repo.Empty {
+		return err
+	}
+	if !repo.PubliclyReadable() {
+		return errors.New("Gitea marks the protected pull repository empty; native metadata reconciliation requires authenticated Gitea support")
+	}
+	// Gitea's repository home explicitly repairs the DB model for a formerly
+	// empty repository with branches on disk. Use the configured backend,
+	// never a repo-supplied URL, and do not follow the redirect or send a PAT.
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.baseURL+"/"+url.PathEscape(owner)+"/"+url.PathEscape(name), nil)
+	if err != nil {
+		return err
+	}
+	client := *c.http
+	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	resp, err := client.Do(req)
+	if err != nil {
+		return err
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusFound && resp.StatusCode != http.StatusSeeOther {
+		return fmt.Errorf("Gitea repository reconciliation returned HTTP %d", resp.StatusCode)
+	}
+	repo, err = get()
+	if err == nil && (repo.Empty || !repo.PubliclyReadable()) {
+		err = errors.New("Gitea did not reconcile the public pull repository")
+	}
+	return err
+}
+
 // GetUser looks up a Gitea user by login name. Returns HTTPError with 404 if not found.
 func (c *Client) GetUser(ctx context.Context, login string) (User, error) {
 	resp, err := c.doJSON(ctx, http.MethodGet, "/api/v1/users/"+url.PathEscape(login), nil)
@@ -779,6 +823,8 @@ func parseRepo(resp []byte) (Repository, error) {
 		Private  bool   `json:"private"`
 		Internal bool   `json:"internal"`
 		Archived bool   `json:"archived"`
+		Empty    bool   `json:"empty"`
+		Mirror   bool   `json:"mirror"`
 		Owner    struct {
 			UserName string `json:"username"`
 		} `json:"owner"`
@@ -796,6 +842,8 @@ func parseRepo(resp []byte) (Repository, error) {
 		Private:  raw.Private,
 		Internal: raw.Internal,
 		Archived: raw.Archived,
+		Empty:    raw.Empty,
+		Mirror:   raw.Mirror,
 	}, nil
 }
 

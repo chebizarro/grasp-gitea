@@ -52,6 +52,7 @@ type Store interface {
 }
 
 type GiteaClient interface {
+	ReconcilePullRepository(ctx context.Context, owner, repo string, id int64) error
 	CreateIssue(ctx context.Context, owner string, repo string, title string, body string) (gitea.Issue, error)
 	CreateIssueComment(ctx context.Context, owner string, repo string, index int64, body string) (gitea.IssueComment, error)
 	SetIssueState(ctx context.Context, owner string, repo string, index int64, state string) (gitea.Issue, error)
@@ -538,7 +539,8 @@ func (r *Reflector) reflectPatch(ctx context.Context, mapping store.Mapping, ev 
 		return r.recordPatchOnly(ctx, mapping, ev, tip)
 	}
 
-	repoPath := filepath.Join(r.repositoriesDir, mapping.Owner, mapping.RepoName+".git")
+	owner, name := mapping.PhysicalRepositoryNames()
+	repoPath := filepath.Join(r.repositoriesDir, owner, name+".git")
 	if r.parityGitGate != nil {
 		branch := nostrstate.ReflectedBranchPrefix + ev.ID.Hex()
 		var base string
@@ -591,6 +593,11 @@ func (r *Reflector) reflectPatch(ctx context.Context, mapping store.Mapping, ev 
 }
 
 func (r *Reflector) createReflectedPR(ctx context.Context, mapping store.Mapping, ev *nostr.Event, tip, branch, base string) (bool, error) {
+	if r.parityGitGate != nil {
+		if err := r.gitea.ReconcilePullRepository(ctx, mapping.Owner, mapping.RepoName, mapping.GiteaRepoID); err != nil {
+			return false, fmt.Errorf("reconcile native pull repository: %w", err)
+		}
+	}
 	title := patchTitle(ev)
 	body := patchBody(ev)
 	pr, err := r.gitea.CreatePullRequest(ctx, mapping.Owner, mapping.RepoName, branch, base, title, body)

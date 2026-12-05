@@ -545,6 +545,10 @@ func (s *Service) WithCurrentReflection(ctx context.Context, ev nostr.Event, m s
 		if c != coord.String() {
 			return errors.New("reflection coordinate changed")
 		}
+		_, _, writable, err := s.ledger.RepositoryAccess(ctx, c)
+		if err != nil || !writable {
+			return err
+		}
 		current, err := s.ledger.GetProvisionedMappingByRepoAddr(ctx, m.Pubkey, m.RepoID)
 		if err != nil {
 			return err

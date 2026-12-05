@@ -199,6 +199,28 @@ func TestValidateRefAgainstState(t *testing.T) {
 	}
 }
 
+func TestNativePullHeadRequiresGiteaInternalSingleCommitUpdate(t *testing.T) {
+	good := pushUpdate{refName: "refs/pull/1/head", newSHA: strings.Repeat("a", 40)}
+	if !nativePullHeadUpdate("true", "gitea-internal", []pushUpdate{good}) {
+		t.Fatal("Gitea-generated native pull head was denied")
+	}
+	if nativePullHeadUpdate("", "gitea-internal", []pushUpdate{good}) || nativePullHeadUpdate("true", "git-receive-pack", []pushUpdate{good}) ||
+		nativePullHeadUpdate("true", "gitea-internal", []pushUpdate{good, good}) {
+		t.Fatal("accepted untrusted or mixed update")
+	}
+	if err := evaluatePushUpdates([]pushUpdate{good}, &nip34.RepositoryState{}, nil); err == nil {
+		t.Fatal("client was allowed to push Gitea's internal ref")
+	}
+	for _, ref := range []string{"refs/heads/main", "refs/pull/1/merge", "refs/pull/01/head", "refs/pull/0/head", "refs/pull/x/head"} {
+		if nativePullHeadUpdate("true", "gitea-internal", []pushUpdate{{refName: ref, newSHA: good.newSHA}}) {
+			t.Fatalf("accepted unsupported ref %s", ref)
+		}
+	}
+	if nativePullHeadUpdate("true", "gitea-internal", []pushUpdate{{refName: good.refName, newSHA: zeroSHA}}) {
+		t.Fatal("allowed deletion")
+	}
+}
+
 func TestEvaluatePushRefNostrAndPRPolicy(t *testing.T) {
 	state := &nip34.RepositoryState{
 		Branches: map[string]string{"main": "abc123"},

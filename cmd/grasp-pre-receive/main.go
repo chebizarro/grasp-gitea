@@ -76,12 +76,26 @@ func main() {
 	if err != nil {
 		reject(err.Error())
 	}
+	coordinateState := os.Getenv("GRASP_HOOK_HELD_PR_LOOKUP") == "1"
+	if nativePullHeadUpdate(os.Getenv("GITEA_INTERNAL_PUSH"), os.Getenv("SSH_ORIGINAL_COMMAND"), updates) {
+		// This is Gitea's own receive into its native PR head, not a
+		// client ref. These environment values are set by the server's
+		// InternalPushingEnvironment, not by Git push options.
+		if out, err := exec.CommandContext(ctx, "git", "cat-file", "-t", "--", updates[0].newSHA).Output(); err != nil || strings.TrimSpace(string(out)) != "commit" {
+			reject("native pull head must point to a commit")
+		}
+		if archiveAccess || coordinateState {
+			if err := checkRepositoryPushAccess(ctx, pubkey, repoID); err != nil {
+				reject(err.Error())
+			}
+		}
+		return
+	}
 	if err := enforceNostrPushLimits(ctx, updates); err != nil {
 		reject(err.Error())
 	}
 
 	privateMode := os.Getenv("GRASP_HOOK_PRIVATE_MODE") == "1"
-	coordinateState := os.Getenv("GRASP_HOOK_HELD_PR_LOOKUP") == "1"
 	if coordinateState && len(updates) > 128 {
 		reject("too many Git ref updates in one receive")
 	}
@@ -137,6 +151,37 @@ func main() {
 			reject(err.Error())
 		}
 	}
+}
+
+// nativePullHeadUpdate recognizes only the single-ref push used by Gitea
+// services/pull.PushToBaseRepo. Client pushes and mixed updates go through all
+// ordinary signed-state and namespace checks.
+func nativePullHeadUpdate(internal, command string, updates []pushUpdate) bool {
+	if internal != "true" || command != "gitea-internal" || len(updates) != 1 {
+		return false
+	}
+	update := updates[0]
+	raw, ok := strings.CutPrefix(update.refName, "refs/pull/")
+	if !ok {
+		return false
+	}
+	raw, ok = strings.CutSuffix(raw, "/head")
+	if !ok {
+		return false
+	}
+	index, err := strconv.ParseUint(raw, 10, 64)
+	if err != nil || index == 0 || raw != strconv.FormatUint(index, 10) {
+		return false
+	}
+	if len(update.newSHA) != 40 && len(update.newSHA) != 64 || strings.Trim(update.newSHA, "0") == "" {
+		return false
+	}
+	for _, c := range update.newSHA {
+		if !strings.ContainsRune("0123456789abcdef", c) {
+			return false
+		}
+	}
+	return true
 }
 
 // hookHTTPClient never forwards proof credentials on redirects. The shared

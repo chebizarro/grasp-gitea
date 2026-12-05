@@ -2,7 +2,9 @@
 
 Run on 2026-12-04 PST (2026-12-05 UTC), Darwin arm64, Go 1.26.2 and Docker
 29.8.2. Scope: disposable local targets and fixtures, not a deployed stack.
-Issue `phase1-b33.14` remains open (in progress).
+Issue `phase1-b33.14` remains open (in progress). The original W13 run is
+preserved below; see [the W97 follow-up](#w97-follow-up) for the subsequent
+native PR fix and rerun.
 
 ## Revisions
 
@@ -23,7 +25,7 @@ Issue `phase1-b33.14` remains open (in progress).
 | (a) `grasp-audit` passes | **FAIL** | Parity-on local audit exit 1: 72 pass, 1 fail, 1 not applicable. Parity-off exit 1: 15 pass, 48 fail, 11 not applicable. The on-profile GRASP-06 suite had 11 pass and zero fail; this does not clear GRASP-01. |
 | (b) Unmodified `ngit` init, clone, push, PR, CI | **NOT MET** | Init, both clones, signed hosted update and one git-first PR worked. Native PR reflection failed; event-first and CI were not run. |
 | (c) Equivalent Nix workflow outcomes on both coordinators | **NOT MET** | Pinned Rust parser accepted the Go wire fixtures; no hardware provider or side-by-side coordinator run. |
-| (d) Read `ngit-ci` act workflow locations alongside legacy roots | **NOT MET on tested revision** | `internal/hiveci/runner.go:549–566` lists only `.gitea/workflows`, `.github/workflows` and `.hive/workflows`. The legacy execution fixture passes but there is no `TestActDiscoveryPrecedence` in this checkout. W11 is separate work. |
+| (d) Read `ngit-ci` act workflow locations alongside legacy roots | **NOT MET on tested revision** | `internal/hiveci/runner.go:549–566` lists only `.gitea/workflows`, `.github/workflows` and `.hive/workflows`. The legacy execution fixture passes but there is no `TestActDiscoveryPrecedence` in this checkout. W11 adds `.grasp/act/workflows/` and `.ngit/act/workflows/` discovery and had not merged on this revision. Rerun (d) after W11 lands. |
 
 **Overall: FAIL. None of the four release acceptance criteria is met on this revision.**
 
@@ -123,6 +125,101 @@ reflected branch; `:593–599` calls Gitea and on failure records a rejection;
 and checked out the Nostr PR. This traces the failure to the native creation
 boundary, not to a proven cause of the 404 inside Gitea. No product behavior
 was changed to bypass it. The harness stops with an incomplete gate. Follow-up: `phase1-w97`.
+
+## W97 follow-up
+
+Date: 2026-12-04 PST / 2026-12-05 UTC. Local and fetched `origin/main` were
+both `77c2b344268b94a5143c12efbe281615e651549d` (includes bunker sealing);
+rebasing was a no-op. Rerun uses that product baseline with the W97 changes
+in this branch. Client, Go, Docker, references and Gitea image as above. Gitea
+source was inspected read-only, including the image revision
+`08c6ea6728ee35a16f9a39588e725044b7f389cd` from its OCI label.
+
+### Native PR root cause and fix
+
+The reflector POSTed to `/api/v1/repos/<physical owner>/w13-local/pulls`,
+with base `main`, head `grasp-reflected/<1618 event ID>` (same repo), and
+the Nostr PR title/body. Gitea trace ended at `routers/api/v1/api.go:691–710`
+(`mustAllowPulls` in the image revision), **before branch comparison**.
+Git showed both refs at the expected commits. The API reported `empty=true`,
+`mirror=false`, `private=false`, `archived=false`, with admin/push/pull
+permission. Gitea's `models/repo/repo.go:644–651` denies PRs while the stored
+repo model says empty. Parity hydration (`a39b335`) copies verified data and
+installs signed refs directly; that route does not perform Gitea's normal
+first-branch bookkeeping (`services/repository/push.go:276–288`).
+
+`internal/gitea/client.go` now verifies the target identity and asks Gitea to
+reconcile an empty public model with the branches on disk before making the
+native PR request. This uses Gitea's own on-disk-recovery path
+(`routers/web/repo/view_home.go:249–309`), no credential forwarding, no
+redirect following and no direct DB writes. It checks identity, flags and
+nonempty state again. An empty protected repository fails closed rather than
+routing around private authentication. `WithCurrentReflection` still fences
+ref writes and now explicitly checks the repository's current write policy.
+
+After reconciliation, live Gitea reached branch comparison but returned
+500: its trusted same-forge push to `refs/pull/1/head` was blocked by the
+GRASP pre-receive hook. `services/pull/pull.go:583–590` and
+`modules/repository/env.go:41–49` identify that internal operation. The hook
+now recognizes only the server-marked single native PR head update, checks
+that it names a commit, and uses the authenticated placement/write-access
+check in guarded modes. Ordinary client pushes still cannot write `refs/pull/`.
+
+`TestParityGitFirstPRReconcilesGiteaEmptyMetadata` uses Git smart HTTP at
+the canonical route to install the contributor ref before submitting the
+signed event to the reflector. With only the reconciliation call removed
+via a Go overlay, it exited 1 and the simulated Gitea returned 404; with the
+fix it exits 0. `TestNativePullHeadRequiresGiteaInternalSingleCommitUpdate`
+covers the native-only exception and client/mixed/deletion denials.
+
+### W97 rerun evidence
+
+| Command or step | Exit | Observation |
+|---|---:|---|
+| `go test -overlay <scratch>/without.json -run '^TestParityGitFirstPRReconcilesGiteaEmptyMetadata$' -count=1 ./internal/reflector` | 1 | Expected red: PR create got 404 and no native PR was created. |
+| `go test ./scripts/ngit-fixture ./cmd/grasp-pre-receive ./internal/reflector -run 'Test(NativePull\|ParityGitFirst)' -count=1` | 0 | Focused regressions with the fix. |
+| `bash scripts/grasp-audit-local.sh --ngit-e2e "$HOME/.local/bin" off 24420` | 1 | Same stock setup and Gitea credentials, all parity switches off. Init, clones, signed pushes, send and list exited 0; fresh-clone checkout exited 1 because the root was not in its relay-backed data. No native PR POST reached Gitea. `empty=true` despite `refs/heads/main` was also observed off, so stale metadata is not unique to parity. The exact PR 404 was only reproduced on the parity path (no paired parity-off 404 to bisect). |
+| `GOFLAGS=-overlay=<scratch>/ordering.json scripts/ngit-e2e-local.sh "$HOME/.local/bin" 24400` | 1 | Diagnostic logging only: `/prs/` receive found the second PR already `held` before its Git data was recorded. The command and fresh clone checkout both exited 0; this proves event-first staging. |
+| `scripts/ngit-e2e-local.sh "$HOME/.local/bin" 24430` | 1 | Unmodified stock client and normal bridge build. Init, both clones, two subsequent signed pushes, canonical Git-first send, `/prs/` send and both fresh-clone PR checkouts exited 0. Both native POSTs returned 201, with Gitea PRs #1 and #2. CI did not conclude (details below). |
+| `go vet ./...` | 0 | Default build |
+| `go vet -tags full ./...` | 0 | Embedded build |
+| `go test -count=1 ./...` | 0 | Default package suite |
+| `go test -tags full -count=1 ./...` | 0 | Embedded package suite |
+| `scripts/grasp-audit-local.sh /Users/bizarro/Documents/Dev/ngit-grasp 02,06,lifecycle 24440` | 1 | Parity fixture; 72 pass / 1 fail (`close_subscription`) / 1 not applicable. |
+
+### CI remains blocked
+
+The disposable scripted Nix provider advertised through the embedded relay
+with a distinct allocation key and checked the workflow and job name. Its
+results would be wire fixtures, not Nix execution or hardware proof. Stock
+`ngit ci status <commit> --json` and `ngit ci status <PR-root> --json` both
+exited 0 with `ci.state=none` and no results; `--watch` timed out (watchdog
+exit 124). The authenticated Gitea statuses query returned no success.
+
+Two source-backed CI blockers were recorded in `phase1-rro`:
+
+- `cmd/grasp-bridge/ci_startup.go:978` formats `parent.Kind` with `fmt.Sprint`.
+  The pinned `nostr.Kind.String` returns a display name with the number in
+  angle brackets, not the numeric `k` the wire validator requires.
+  `internal/graspci/wire/execution.go:244–253` rejects it, stalling CI's
+  accepted-feed consumer at the real PR event.
+- Workflow `39842` outbox rows targeting the repository's public loopback
+  alias were `relay_not_acknowledged`, while the embedded endpoint
+  acknowledged coordinator advertisement. `ci_startup.go:282–318` selects the
+  loopback-authorized client only for the exact embedded endpoint; repository
+  result destinations are derived from the announcement (`:532–540`), and
+  the ordinary remote client rejects nonpublic destinations. The test did not
+  relax SSRF protection or add a configuration key to work around this.
+
+Every stock invocation used the disposable home, keys and Git configuration
+and a client sandbox restricted to the run's local HTTP/WS and HTTPS ports.
+The preflight verified both allowed sockets and rejected remote IPv4, remote
+IPv6 and an unrelated loopback socket. No events or fetches went to a public
+relay.
+
+These paths are in the CI files reserved for W11, which were not edited here.
+Criterion (b) stays **NOT MET**; (c) still requires real provider/coordinator
+comparison, and (d) still requires a run after W11 merges. (a) still fails.
 
 ## Not verified
 

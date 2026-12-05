@@ -97,7 +97,7 @@ PY
 }
 
 client() {
- local run=$1 bin=$2 port=$3 tls_port=$4
+ local run=$1 bin=$2 port=$3 tls_port=$4 profiles=$5
  local origin="http://127.0.0.1:$port" relay="ws://127.0.0.1:$port"
  export HOME="$run/client" TMPDIR="$run/tmp"
  export XDG_CONFIG_HOME="$HOME/config" XDG_DATA_HOME="$HOME/data" XDG_CACHE_HOME="$HOME/cache"
@@ -126,6 +126,26 @@ client() {
  step git config --global nostr.skill-reminders false
  step git init -b main owner
  cd owner
+ if [[ $profiles != off ]]; then
+  mkdir -p .grasp/nix/workflows
+  cat >.grasp/nix/workflows/disposable.yaml <<'YAML'
+version: 1
+system: x86_64-linux
+on:
+  push: {branches: [main]}
+  pull_request: {types: [opened]}
+jobs:
+  smoke: {build: packages.x86_64-linux.fixture}
+YAML
+  # Pure fixture source; the scripted provider does not build the derivation.
+  cat >flake.nix <<'NIX'
+{ outputs = { self }: { packages.x86_64-linux.fixture = builtins.derivation {
+    name = "grasp-local-ci"; system = "x86_64-linux"; builder = "/bin/false";
+  }; }; }
+NIX
+  printf '%s\n' '{"nodes":{"root":{}},"root":"root","version":7}' >flake.lock
+  step git add .grasp/nix/workflows/disposable.yaml flake.nix flake.lock
+ fi
  step git commit --allow-empty -m 'Local audit initial commit'
  step ngit --nsec-file "$HOME/owner.key" --repo-relay-only init --name w13-local --identifier w13-local --description 'Disposable W13 test' --grasp-server "$origin" --json
  local nostr_url remote npub
@@ -137,13 +157,20 @@ client() {
  step git clone "$nostr_url" "$HOME/nostr-clone"
  step git clone "https://127.0.0.1:$tls_port/$npub/w13-local.git" "$HOME/https-clone"
  step ngit account login --nsec-file "$HOME/owner.key" --secret-storage file
- step git push "$remote" main
  step git commit --allow-empty -m 'Local audit second commit'
  step git push "$remote" main
+ step git commit --allow-empty -m 'Local audit third commit'
+ step git push "$remote" main
+ step git rev-parse HEAD >"$HOME/commit"
+ local commit
+ read -r commit <"$HOME/commit"
  cd "$HOME/nostr-clone"
  step git fetch origin
  step git switch -c pr/w13 origin/main
- step git commit --allow-empty -m 'Local audit contributor commit'
+ printf 'git-first contribution\n' >git-first.txt
+ step git add git-first.txt
+ step git commit -m 'Local audit contributor commit'
+ step git rev-parse HEAD >"$HOME/pr-tip"
  step ngit --nsec-file "$HOME/contributor.key" --repo-relay-only send --force-pr --subject 'Local audit PR' --description 'Disposable PR' --json HEAD~1 >"$HOME/pr.json"
  cat "$HOME/pr.json"
  step ngit pr list --json
@@ -158,15 +185,49 @@ if len(ids) != 1:
 print(ids.pop())
 PY
  )
- step ngit pr checkout "$pr"
- echo 'BLOCKED: event-first stock PR and an executing CI backend have not been qualified by this harness' >&2
- return 2
+ step git clone "$nostr_url" "$HOME/pr-review"
+ (cd "$HOME/pr-review" && step ngit pr checkout "$pr" && test -f git-first.txt)
+ if [[ $profiles == off ]]; then return; fi
+ step git switch -c pr/event-first origin/main
+ printf 'event-first contribution\n' >event-first.txt
+ step git add event-first.txt
+ step git commit -m 'Local audit event-first contributor commit'
+ step git rev-parse HEAD >>"$HOME/pr-tip"
+ # The server-base form explicitly selects the local GRASP-06 contributor
+ # endpoint and gives the stock client the matching relay origin for staging.
+ step ngit --nsec-file "$HOME/contributor.key" --repo-relay-only --verbose send --git-server "$origin" --force-pr --subject 'Local audit event-first PR' --description 'Disposable second PR' --json HEAD~1 >"$HOME/event-first.json"
+ cat "$HOME/event-first.json"
+ local second_pr
+ second_pr=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["id"])' "$HOME/event-first.json")
+ printf '%s\n%s\n' "$pr" "$second_pr" >"$HOME/pr-root"
+ (cd "$HOME/pr-review" && step ngit pr checkout "$second_pr" && test -f event-first.txt)
+ local ci_rc=0
+ # ngit --watch is event-driven. The watchdog bounds a missing run; a zero
+ # watch exit alone is not a terminal success receipt.
+ for target in "$commit" "$pr"; do
+  step python3 - "$target" <<'PY' || ci_rc=1
+import subprocess, sys
+try:
+    sys.exit(subprocess.run(['ngit', 'ci', 'status', sys.argv[1], '--watch', '--json'], timeout=65).returncode)
+except subprocess.TimeoutExpired:
+    sys.exit(124)
+PY
+  step ngit ci status "$target" --json >"$HOME/ci.json"
+  cat "$HOME/ci.json"
+  step python3 - "$HOME/ci.json" <<'PY' || ci_rc=1
+import json, sys
+result = json.load(open(sys.argv[1]))['ci']
+if (result['state'], result['conclusion']) != ('concluded', 'success'):
+    raise SystemExit('no successful scripted CI result')
+PY
+ done
+ return "$ci_rc"
 }
 
 if [[ ${BASH_SOURCE[0]} == "$0" ]]; then
  if [[ ${1:-} == --client ]]; then
   shift
-  [[ $# == 4 && -f $1/client.sb ]] || exit 2
+  [[ $# == 5 && -f $1/client.sb ]] || exit 2
   # shellcheck disable=SC2016 # Expand positional parameters inside the sandbox.
   exec sandbox-exec -f "$1/client.sb" bash -c 'source "$1"; shift; client "$@"' bash "$0" "$@"
  fi
