@@ -77,6 +77,7 @@ func (s *Server) heldPullRequestTip(w http.ResponseWriter, r *http.Request) {
 func (s *Server) GitHookHandler() http.Handler {
 	mux := http.NewServeMux()
 	if s.stateProposal != nil {
+		mux.HandleFunc("/repository-state/push-access", method(http.MethodGet, s.requireAuth(s.repositoryPushAccess)))
 		mux.HandleFunc("/repository-state/proposed", method(http.MethodGet, s.requireAuth(s.proposedRepositoryState)))
 	}
 	if s.heldPRTip != nil {

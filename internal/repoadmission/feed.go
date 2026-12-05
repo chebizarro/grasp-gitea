@@ -11,6 +11,7 @@ import (
 
 	"fiatjaf.com/nostr"
 	"github.com/sharegap/grasp-gitea/internal/nostrauthz"
+	"github.com/sharegap/grasp-gitea/internal/store"
 )
 
 // FeedItem binds signed bytes to the coordinate chosen by admission, never
@@ -198,6 +199,14 @@ func (s *Service) consume(ctx context.Context, name string, handle func(context.
 	if err != nil {
 		return err
 	}
+	if err := s.handleAdmissionFeed(ctx, row, handle); err != nil {
+		return err
+	}
+	return s.ledger.AckAdmissionFeed(ctx, name, row.Seq)
+}
+
+func (s *Service) handleAdmissionFeed(ctx context.Context, row store.AdmissionFeedItem, handle func(context.Context, FeedItem) error) error {
+	var err error
 	item := FeedItem{Sequence: row.Seq, EventID: row.EventID, TransitionID: row.TransitionID, Disposition: row.Disposition, PlacementGeneration: row.Generation, SourceRelay: row.Source, Visible: row.Visible}
 	if row.Coordinate != "" {
 		item.Coordinate, err = nostrauthz.ParseRepositoryCoordinate(row.Coordinate)
@@ -214,7 +223,7 @@ func (s *Service) consume(ctx context.Context, name string, handle func(context.
 			return err
 		}
 		if !visible {
-			return s.ledger.AckAdmissionFeed(ctx, name, row.Seq)
+			return nil
 		}
 	}
 	if item.Visible && (item.Event.Kind == nostr.KindGitPullRequest || item.Event.Kind == nostr.KindGitPullRequestUpdate) {
@@ -223,8 +232,5 @@ func (s *Service) consume(ctx context.Context, name string, handle func(context.
 			return err
 		}
 	}
-	if err := handle(ctx, item); err != nil {
-		return err
-	}
-	return s.ledger.AckAdmissionFeed(ctx, name, row.Seq)
+	return handle(ctx, item)
 }

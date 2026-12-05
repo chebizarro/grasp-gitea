@@ -27,6 +27,7 @@ import (
 	"github.com/sharegap/grasp-gitea/internal/config"
 	"github.com/sharegap/grasp-gitea/internal/graspci"
 	"github.com/sharegap/grasp-gitea/internal/graspci/wire"
+	"github.com/sharegap/grasp-gitea/internal/graspci/workflow"
 	"github.com/sharegap/grasp-gitea/internal/nostrauthz"
 	"github.com/sharegap/grasp-gitea/internal/policy"
 	"github.com/sharegap/grasp-gitea/internal/proactivesync"
@@ -35,6 +36,22 @@ import (
 	"github.com/sharegap/grasp-gitea/internal/repolifecycle"
 	"github.com/sharegap/grasp-gitea/internal/store"
 )
+
+type ciObservedRelayOutbox struct {
+	*store.ParityCILedger
+	ack chan store.RelayDelivery
+}
+
+func (o *ciObservedRelayOutbox) AckRelayDelivery(ctx context.Context, delivery store.RelayDelivery) (bool, error) {
+	changed, err := o.ParityCILedger.AckRelayDelivery(ctx, delivery)
+	if err == nil && changed {
+		select {
+		case o.ack <- delivery:
+		case <-ctx.Done():
+		}
+	}
+	return changed, err
+}
 
 func TestCILiveOnlyAndEarlyJobAttribution(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
@@ -69,7 +86,18 @@ func TestCILiveOnlyAndEarlyJobAttribution(t *testing.T) {
 		return strings.TrimSpace(string(out))
 	}
 	git("init", "--bare")
-	tree := git("mktree")
+	for path, content := range map[string]string{
+		".grasp/act/workflows/ci.yaml": "on: [push, pull_request]\njobs:\n  smoke:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo ok\n",
+		".grasp/nix/workflows/ci.yaml": "version: 1\nsystem: x86_64-linux\non:\n  push: {branches: [main]}\n  pull_request: {types: [synchronize]}\njobs:\n  smoke: {build: packages.x86_64-linux.fixture}\n",
+		"flake.nix":                    "{}\n", "flake.lock": "{}\n",
+	} {
+		blob := filepath.Join(dir, "blob")
+		if err := os.WriteFile(blob, []byte(content), 0600); err != nil {
+			t.Fatal(err)
+		}
+		git("update-index", "--add", "--cacheinfo", "100644,"+git("hash-object", "-w", blob)+","+path)
+	}
+	tree := git("write-tree")
 	commit := git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit-tree", tree, "-m", "fixture")
 	git("update-ref", "refs/heads/main", commit)
 	cfg := config.Config{ParityConfig: config.ParityConfig{GRASP02Enabled: true, GRASPCIEnabled: true, GRASPLifecycleEnabled: true}, FullProxyEnabled: true, ProfileSyncInterval: 10 * time.Minute, ProfileSyncWorkers: 4, HiveCIJobTimeoutMinutes: 15, CITriggerRepos: []string{"owner/repo"}}
@@ -142,7 +170,8 @@ func TestCILiveOnlyAndEarlyJobAttribution(t *testing.T) {
 	add(owner, 30617, nostr.Tags{{"d", "repo"}, {"relays", endpoint}})
 	t.Run("stock_client_discovery", func(t *testing.T) {
 		root := add(actor, 1618, nostr.Tags{{"a", coord.String()}, {"c", commit}})
-		thread, got, _, err := ciNixPRThread(ctx, admission, coord.String(), root.ID.Hex(), root.ID.Hex())
+		update := add(actor, 1619, nostr.Tags{{"a", coord.String()}, {"c", commit}, {"E", root.ID.Hex()}, {"P", actor.Public().Hex()}})
+		thread, got, _, err := ciNixPRThread(ctx, admission, coord.String(), root.ID.Hex(), update.ID.Hex())
 		if err != nil || got != commit {
 			t.Fatalf("resolve PR context: %v %s", err, got)
 		}
@@ -186,26 +215,58 @@ func TestCILiveOnlyAndEarlyJobAttribution(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		ledger, err := db.ParityCILedger(coordinator.Public().Hex())
+		if err != nil {
+			t.Fatal(err)
+		}
+		outbox := &ciObservedRelayOutbox{ParityCILedger: ledger, ack: make(chan store.RelayDelivery, 16)}
+		wakeOutbox := make(chan struct{}, 1)
+		outboxCtx, stopOutbox := context.WithCancel(ctx)
+		outboxDone := make(chan error, 1)
+		go func() { outboxDone <- graspci.RunRelayOutbox(outboxCtx, outbox, dialer, wakeOutbox) }()
+		defer func() {
+			stopOutbox()
+			if err := <-outboxDone; !errors.Is(err, context.Canceled) {
+				t.Errorf("relay outbox: %v", err)
+			}
+		}()
 		for i, trigger := range []string{"push", "pull_request"} {
 			for j, family := range []string{"nix", "act"} {
-				path := ".grasp/" + family + "/workflows/ci.yaml"
-				digest := strings.Repeat("b", 64)
-				common := nostr.Tags{{"a", coord.String()}, {"c", commit}, {"w", path, digest}, {"o", trigger}}
 				filter := nostr.TagMap{"c": {commit}}
+				event := nostr.Event{}
+				source := graspci.NixSource{GitDir: repoPath, Commit: commit, Commits: []string{commit}, Trusted: true, Trigger: workflow.Trigger{Kind: trigger, Ref: "refs/heads/main"}, ResultRelays: []string{cfg.GraspRelayURL}, Clones: []string{"https://example.invalid/repo.git"}}
 				if trigger == "pull_request" {
-					common = append(common, thread...)
+					event = update
+					source.Trusted, source.PRBound, source.Thread, source.Trigger.Activity = false, true, thread, "synchronize"
 					filter = nostr.TagMap{"E": {root.ID.Hex()}}
-				} else {
-					common = append(common, nostr.Tag{"r", "refs/heads/main"})
 				}
+				resolve := func(context.Context, graspci.Trigger) ([]graspci.NixSource, error) {
+					return []graspci.NixSource{source}, nil
+				}
+				plan := graspci.NixPlanner{Coordinator: coordinator.Public(), Resolve: resolve}.Plan
+				if family == "act" {
+					plan = graspci.ActPlanner{Resolve: resolve}.Plan
+				}
+				intents, err := plan(ctx, graspci.Trigger{Event: event, Coordinate: coord})
+				if err != nil || len(intents) != 1 {
+					t.Fatalf("%s/%s planned %d: %v", family, trigger, len(intents), err)
+				}
+				var b graspci.NixPlanBinding
+				if err := json.Unmarshal(intents[0].Binding, &b); err != nil {
+					t.Fatal(err)
+				}
+				common := b.Common
 				var expected map[string]nostr.Tags
-				text := strings.NewReplacer("@repo", coord.String(), "@commit", commit, "@workflow", path, "@digest", digest, "@root", root.ID.Hex(), "@author", actor.Public().Hex()).Replace(string(gold))
-				if err := json.Unmarshal([]byte(text), &expected); err != nil || !reflect.DeepEqual(expected[trigger], common) {
+				text := strings.NewReplacer("@repo", coord.String(), "@commit", commit, "@workflow", intents[0].Path, "@digest", intents[0].SHA256, "@root", root.ID.Hex(), "@parent_kind", "1619", "@parent", update.ID.Hex(), "@author", actor.Public().Hex()).Replace(string(gold))
+				if err := json.Unmarshal([]byte(text), &expected); err != nil {
+					t.Fatal(err)
+				}
+				expected[trigger][0] = append(expected[trigger][0], cfg.GraspRelayURL)
+				if !reflect.DeepEqual(expected[trigger], common) {
 					t.Fatalf("%s/%s common tags: %v %v", family, trigger, common, err)
 				}
 				runID := strings.Repeat(strconv.Itoa(i*2+j+1), 64)
 				publish := graspci.NixWorkflowPublisher{Key: coordinator.Public(), Sign: func(ev *nostr.Event) error { return ev.Sign(coordinator) }, Now: func() nostr.Timestamp { return nostr.Timestamp(now.Unix()) }}
-				b := graspci.NixPlanBinding{Version: 1, Common: common, ResultRelays: []string{cfg.GraspRelayURL}}
 				result, err := publish.Terminal(b, runID, "failure", nil, nil, 0)
 				if err != nil {
 					t.Fatal(err)
@@ -216,10 +277,6 @@ func TestCILiveOnlyAndEarlyJobAttribution(t *testing.T) {
 					if err := json.Unmarshal(publication.Payload, &ev); err != nil {
 						t.Fatal(err)
 					}
-					ok, err := session.PublishSignedJSON(ctx, publication.Payload)
-					if err != nil || !ok.OK {
-						t.Fatalf("%s/%s missing positive OK: %v %s", family, trigger, err, ok.Reason)
-					}
 					ids[ev.ID] = true
 				}
 				if family == "act" {
@@ -227,11 +284,27 @@ func TestCILiveOnlyAndEarlyJobAttribution(t *testing.T) {
 					if err != nil {
 						t.Fatal(err)
 					}
-					ok, err := session.Publish(ctx, job)
-					if err != nil || !ok.OK {
-						t.Fatalf("missing act job OK: %v %s", err, ok.Reason)
+					payload, err := json.Marshal(job)
+					if err != nil {
+						t.Fatal(err)
 					}
+					result.Signed = append(result.Signed, store.ParityCIPublish{EventID: job.ID.Hex(), Destination: cfg.GraspRelayURL, Payload: payload})
 					ids[job.ID] = true
+				}
+				if err := ledger.QueueRelayPublications(ctx, result.Signed); err != nil {
+					t.Fatal(err)
+				}
+				wakeOutbox <- struct{}{}
+				for range result.Signed {
+					select {
+					case receipt := <-outbox.ack:
+						id, err := nostr.IDFromHex(receipt.EventID)
+						if err != nil || !ids[id] || receipt.Destination != cfg.GraspRelayURL {
+							t.Fatalf("unexpected acknowledged receipt %+v", receipt)
+						}
+					case <-ctx.Done():
+						t.Fatal("missing durable outbox ACK")
+					}
 				}
 				sub, err := session.Subscribe(ctx, nostr.Filter{Kinds: []nostr.Kind{9841, 9842, 39842, 39846}, Tags: filter})
 				if err != nil {

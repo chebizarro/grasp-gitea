@@ -393,17 +393,25 @@ type AdmissionFeedItem struct {
 	Raw                                                    []byte
 }
 
-func (s *SQLiteStore) NextAdmissionFeed(ctx context.Context, consumer string) (item AdmissionFeedItem, err error) {
-	// Old journal rows predate stamping the admission disposition on triggers.
-	// Resolve those at their original acceptance sequence, not today's scope.
-	err = s.db.QueryRowContext(ctx, `SELECT f.accepted_seq,f.coordinate,f.event_id,f.visible,a.raw_event,a.generation,a.source_relay,f.transition_id,
+// Old rows recover their disposition at the original acceptance sequence.
+const admissionFeedSelect = `SELECT f.accepted_seq,f.coordinate,f.event_id,f.visible,a.raw_event,a.generation,a.source_relay,f.transition_id,
 	CASE WHEN a.kind<>30617 AND a.coordinate<>'' AND a.disposition='' AND (
 	SELECT prior.disposition FROM repo_admission prior WHERE prior.coordinate=a.coordinate AND prior.kind=30617 AND prior.accepted_seq<a.accepted_seq
 	ORDER BY prior.accepted_seq DESC LIMIT 1
 	)='archive' THEN 'archive' ELSE a.disposition END FROM repo_feed f
- JOIN repo_admission a ON a.event_id=f.event_id WHERE f.accepted_seq>COALESCE((SELECT accepted_seq FROM repo_feed_offsets WHERE consumer=?),0) AND f.transition_id NOT LIKE 'backfill:%' ORDER BY f.accepted_seq LIMIT 1`, consumer).
-		Scan(&item.Seq, &item.Coordinate, &item.EventID, &item.Visible, &item.Raw, &item.Generation, &item.Source, &item.TransitionID, &item.Disposition)
+ JOIN repo_admission a ON a.event_id=f.event_id `
+
+func scanAdmissionFeed(row *sql.Row) (item AdmissionFeedItem, err error) {
+	err = row.Scan(&item.Seq, &item.Coordinate, &item.EventID, &item.Visible, &item.Raw, &item.Generation, &item.Source, &item.TransitionID, &item.Disposition)
 	return
+}
+
+func (s *SQLiteStore) NextAdmissionFeed(ctx context.Context, consumer string) (AdmissionFeedItem, error) {
+	return scanAdmissionFeed(s.db.QueryRowContext(ctx, admissionFeedSelect+`WHERE f.accepted_seq>COALESCE((SELECT accepted_seq FROM repo_feed_offsets WHERE consumer=?),0) AND f.transition_id NOT LIKE 'backfill:%' ORDER BY f.accepted_seq LIMIT 1`, consumer))
+}
+
+func (s *SQLiteStore) AdmissionFeedAt(ctx context.Context, seq int64) (AdmissionFeedItem, error) {
+	return scanAdmissionFeed(s.db.QueryRowContext(ctx, admissionFeedSelect+`WHERE f.accepted_seq=?`, seq))
 }
 func (s *SQLiteStore) AckAdmissionFeed(ctx context.Context, consumer string, seq int64) error {
 	_, err := s.db.ExecContext(ctx, `INSERT INTO repo_feed_offsets (consumer,accepted_seq) VALUES (?,?) ON CONFLICT(consumer) DO UPDATE SET accepted_seq=MAX(accepted_seq,excluded.accepted_seq)`, consumer, seq)

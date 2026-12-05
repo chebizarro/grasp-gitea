@@ -296,7 +296,7 @@ func TestGRASP08PrivateBoundary(t *testing.T) {
 			t.Fatalf("public alternate %s reached a handler: %d", path, code)
 		}
 	}
-	for _, path := range []string{"/webhook/gitea", "/admin/policy", "/api/v1/repos/org/repo", "/repository-state/accepted", "/internal/mirror-sync", "/api/v1/orgs/org/repos"} {
+	for _, path := range []string{"/webhook/gitea", "/admin/policy", "/api/v1/repos/org/repo", "/api/v1/repos/org/repo/pulls", "/repository-state/accepted", "/internal/mirror-sync", "/api/v1/orgs/org/repos"} {
 		if code, _, _ := request(a, "POST", path, "Bearer "+a.cfg.AdminAPIToken, "", ""); code != 404 {
 			t.Fatalf("public POST %s returned %d", path, code)
 		}

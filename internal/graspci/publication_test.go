@@ -14,7 +14,7 @@ import (
 	"github.com/sharegap/grasp-gitea/internal/store"
 )
 
-func TestCIRelayPolicyRefusalParksWithoutAck(t *testing.T) {
+func TestCIRelayWrongIDAndNegativeOKParkWithoutAck(t *testing.T) {
 	ctx := t.Context()
 	db, err := store.Open(filepath.Join(t.TempDir(), "ci.db"))
 	if err != nil {
@@ -41,6 +41,14 @@ func TestCIRelayPolicyRefusalParksWithoutAck(t *testing.T) {
 		}
 		defer conn.CloseNow()
 		if _, _, err := conn.Read(r.Context()); err != nil {
+			return
+		}
+		wrong := strings.Repeat("a", 64)
+		if wrong == ev.ID.Hex() {
+			wrong = strings.Repeat("b", 64)
+		}
+		wrongACK, _ := json.Marshal([]any{"OK", wrong, true, ""})
+		if err := conn.Write(r.Context(), websocket.MessageText, wrongACK); err != nil {
 			return
 		}
 		ack, _ := json.Marshal([]any{"OK", ev.ID.Hex(), false, "blocked: arbitrary remote detail"})

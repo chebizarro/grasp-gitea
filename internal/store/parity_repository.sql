@@ -38,6 +38,19 @@ CREATE TABLE IF NOT EXISTS repo_feed_offsets (
     consumer TEXT NOT NULL PRIMARY KEY,
     accepted_seq BIGINT NOT NULL DEFAULT 0 CHECK (accepted_seq >= 0)
 );
+CREATE TABLE IF NOT EXISTS repo_feed_deferred (
+    consumer TEXT NOT NULL,
+    accepted_seq INTEGER NOT NULL REFERENCES repo_feed(accepted_seq) ON DELETE CASCADE,
+    coordinate TEXT NOT NULL,
+    due_at BIGINT NOT NULL,
+    attempts INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (consumer,accepted_seq)
+);
+CREATE INDEX IF NOT EXISTS repo_feed_deferred_coordinate ON repo_feed_deferred(consumer,coordinate,accepted_seq);
+CREATE TABLE IF NOT EXISTS repo_native_pull_repair (
+    gitea_repo_id INTEGER NOT NULL PRIMARY KEY CHECK (gitea_repo_id > 0),
+    refused BOOLEAN NOT NULL DEFAULT FALSE CHECK (refused IN (FALSE, TRUE))
+);
 CREATE TABLE IF NOT EXISTS relay_sync_frontiers (
     relay_url TEXT NOT NULL,
     filter_hash TEXT NOT NULL,

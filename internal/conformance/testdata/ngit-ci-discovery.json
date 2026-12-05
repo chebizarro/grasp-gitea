@@ -1,4 +1,4 @@
 {
   "push": [["a", "@repo"], ["c", "@commit"], ["w", "@workflow", "@digest"], ["o", "push"], ["r", "refs/heads/main"]],
-  "pull_request": [["a", "@repo"], ["c", "@commit"], ["w", "@workflow", "@digest"], ["o", "pull_request"], ["E", "@root"], ["K", "1618"], ["P", "@author"], ["e", "@root"], ["k", "1618"], ["p", "@author"]]
+  "pull_request": [["a", "@repo"], ["c", "@commit"], ["w", "@workflow", "@digest"], ["o", "pull_request"], ["E", "@root"], ["K", "1618"], ["P", "@author"], ["e", "@parent"], ["k", "@parent_kind"], ["p", "@author"]]
 }

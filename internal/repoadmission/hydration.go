@@ -532,23 +532,36 @@ func (s *Service) PromoteGitDemand(ctx context.Context, id string) error {
 	return err
 }
 
-// WithCurrentReflection fences the local materialization only, not the
-// Gitea API call that follows it. Reject a stale physical mapping.
-func (s *Service) WithCurrentReflection(ctx context.Context, ev nostr.Event, m store.Mapping, apply func() error) (bool, error) {
+// WithCurrentReflection fences materialization and native PR creation against
+// bridge-owned placement and lifecycle changes. Recheck the generation and
+// authority after any backend readiness I/O, before the name-addressed POST.
+func (s *Service) WithCurrentReflection(ctx context.Context, ev nostr.Event, m store.Mapping, apply func(func() error) error) (bool, error) {
 	coord := nostrauthz.RepositoryCoordinate{OwnerPubkey: m.Pubkey, RepoID: m.RepoID}
 	var applied bool
-	check := func() error {
+	var generation int64
+	var validated bool
+	validate := func() error {
 		c, visible, err := s.Visible(ctx, ev)
-		if err != nil || !visible {
+		if err != nil {
 			return err
+		}
+		if !visible {
+			return ErrRejected
 		}
 		if c != coord.String() {
 			return errors.New("reflection coordinate changed")
 		}
-		_, _, writable, err := s.ledger.RepositoryAccess(ctx, c)
-		if err != nil || !writable {
+		currentGen, _, writable, err := s.ledger.RepositoryAccess(ctx, c)
+		if err != nil {
 			return err
 		}
+		if !writable {
+			return ErrRejected
+		}
+		if validated && currentGen != generation {
+			return errors.New("reflection generation changed")
+		}
+		generation, validated = currentGen, true
 		current, err := s.ledger.GetProvisionedMappingByRepoAddr(ctx, m.Pubkey, m.RepoID)
 		if err != nil {
 			return err
@@ -556,7 +569,13 @@ func (s *Service) WithCurrentReflection(ctx context.Context, ev nostr.Event, m s
 		if current.Migrating || current.GiteaRepoID != m.GiteaRepoID || current.Owner != m.Owner || current.RepoName != m.RepoName {
 			return errors.New("reflection placement changed")
 		}
-		if err := apply(); err != nil {
+		return nil
+	}
+	check := func() error {
+		if err := validate(); err != nil {
+			return err
+		}
+		if err := apply(validate); err != nil {
 			return err
 		}
 		applied = true
@@ -567,6 +586,9 @@ func (s *Service) WithCurrentReflection(ctx context.Context, ev nostr.Event, m s
 		err = s.placement(coord, check)
 	} else {
 		err = check()
+	}
+	if errors.Is(err, ErrRejected) {
+		return false, nil
 	}
 	return applied, err
 }

@@ -65,9 +65,10 @@ func main() {
 		reject("invalid decoded pubkey")
 	}
 
+	coordinateState := os.Getenv("GRASP_HOOK_HELD_PR_LOOKUP") == "1"
 	archiveAccess := os.Getenv("GRASP_HOOK_ARCHIVE_ACCESS") == "1"
 	if archiveAccess {
-		if err := checkRepositoryPushAccess(ctx, pubkey, repoID); err != nil {
+		if err := checkRepositoryPushAccess(ctx, pubkey, repoID, coordinateState); err != nil {
 			reject(err.Error())
 		}
 	}
@@ -76,18 +77,18 @@ func main() {
 	if err != nil {
 		reject(err.Error())
 	}
-	coordinateState := os.Getenv("GRASP_HOOK_HELD_PR_LOOKUP") == "1"
-	if nativePullHeadUpdate(os.Getenv("GITEA_INTERNAL_PUSH"), os.Getenv("SSH_ORIGINAL_COMMAND"), updates) {
+	if nativePullHeadUpdate(coordinateState, os.Getenv("GITEA_INTERNAL_PUSH"), os.Getenv("SSH_ORIGINAL_COMMAND"), updates) {
 		// This is Gitea's own receive into its native PR head, not a
 		// client ref. These environment values are set by the server's
-		// InternalPushingEnvironment, not by Git push options.
+		// InternalPushingEnvironment, not by Git push options. Private
+		// ingress does not expose native PR routes to members or nonmembers;
+		// Git requires membership upstream, but a native write here has only
+		// the forge's identity. Recheck placement and writability below.
 		if out, err := exec.CommandContext(ctx, "git", "cat-file", "-t", "--", updates[0].newSHA).Output(); err != nil || strings.TrimSpace(string(out)) != "commit" {
 			reject("native pull head must point to a commit")
 		}
-		if archiveAccess || coordinateState {
-			if err := checkRepositoryPushAccess(ctx, pubkey, repoID); err != nil {
-				reject(err.Error())
-			}
+		if err := checkRepositoryPushAccess(ctx, pubkey, repoID, coordinateState); err != nil {
+			reject(err.Error())
 		}
 		return
 	}
@@ -147,7 +148,7 @@ func main() {
 		reject(err.Error())
 	}
 	if archiveAccess {
-		if err := checkRepositoryPushAccess(ctx, pubkey, repoID); err != nil {
+		if err := checkRepositoryPushAccess(ctx, pubkey, repoID, coordinateState); err != nil {
 			reject(err.Error())
 		}
 	}
@@ -156,8 +157,8 @@ func main() {
 // nativePullHeadUpdate recognizes only the single-ref push used by Gitea
 // services/pull.PushToBaseRepo. Client pushes and mixed updates go through all
 // ordinary signed-state and namespace checks.
-func nativePullHeadUpdate(internal, command string, updates []pushUpdate) bool {
-	if internal != "true" || command != "gitea-internal" || len(updates) != 1 {
+func nativePullHeadUpdate(coordinateState bool, internal, command string, updates []pushUpdate) bool {
+	if !coordinateState || internal != "true" || command != "gitea-internal" || len(updates) != 1 {
 		return false
 	}
 	update := updates[0]
