@@ -8,6 +8,7 @@ import (
 	"fiatjaf.com/nostr/nip44"
 	"fmt"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -142,7 +143,8 @@ func TestCISecretAdvertisementOnlyNamesReadyInbox(t *testing.T) {
 	}
 	endpoint := "wss://inbox.example/"
 	scope := "30617:" + owner.Public().Hex() + ":repo"
-	inbox := &SecretInbox{Frontier: SecretFrontier{Keys: ring, Store: ledger}, Relays: []string{endpoint, "wss://not-ready.example/"},
+	bunker, client := newTestBunker(t)
+	inbox := &SecretInbox{Frontier: SecretFrontier{Keys: ring, Store: ledger, Bunker: client}, Relays: []string{endpoint, "wss://not-ready.example/"},
 		Authorize: func(_ context.Context, coord string, key nostr.PubKey) (bool, error) {
 			return coord == scope && key == owner.Public(), nil
 		}}
@@ -198,5 +200,26 @@ func TestCISecretAdvertisementOnlyNamesReadyInbox(t *testing.T) {
 	values, err := ledger.SecretFrontier(ctx, scope)
 	if err != nil || len(values) != 1 || bytes.Contains(values[0].Ciphertext, []byte("ordinary-value")) {
 		t.Fatalf("ordinary frontier storage: %d %v", len(values), err)
+	}
+	ev.CreatedAt++
+	plaintext = fmt.Sprintf(`{"author":%q,"created_at":%d,"set":{%q:%q},"remove":[]}`, owner.Public().Hex(), ev.CreatedAt, bunkerSecret, bunker.url())
+	ev.Content, err = nip44.Encrypt(plaintext, conv)
+	if err != nil || ev.Sign(owner) != nil {
+		t.Fatal("failed to construct binding update")
+	}
+	if err = inbox.Receive(ctx, ev, endpoint); err != nil {
+		t.Fatalf("binding intake: %v", err)
+	}
+	if err = inbox.Receive(ctx, ev, endpoint); err != nil || bunker.pairings.Load() != 1 {
+		t.Fatalf("duplicate intake repeated enrollment: %v", err)
+	}
+	values, err = ledger.SecretFrontier(ctx, scope)
+	if err != nil || len(values) != 2 {
+		t.Fatalf("binding frontier storage: %d %v", len(values), err)
+	}
+	for _, row := range values {
+		if row.Name == "TOKEN" && !strings.HasPrefix(row.KeyID, sealedKeyPrefix) {
+			t.Fatal("live binding did not seal previously accepted value")
+		}
 	}
 }

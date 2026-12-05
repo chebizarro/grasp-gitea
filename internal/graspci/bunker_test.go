@@ -40,7 +40,7 @@ func newTestBunker(t *testing.T) (*testBunker, *SecretBunker) {
 	t.Helper()
 	f := &testBunker{transport: nostr.Generate(), user: nostr.Generate(), clients: map[nostr.PubKey]bool{}}
 	f.now.Store(1730000000)
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		c, err := websocket.Accept(w, r, nil)
 		if err != nil {
 			return
@@ -48,7 +48,9 @@ func newTestBunker(t *testing.T) (*testBunker, *SecretBunker) {
 		defer c.CloseNow()
 		ctx := r.Context()
 		var frames []json.RawMessage
-		var sub string
+		var sub, recipient string
+		const challenge = "fixture-nip42-challenge"
+		var authenticated nostr.PubKey
 		for {
 			if wsjson.Read(ctx, c, &frames) != nil {
 				return
@@ -63,14 +65,35 @@ func newTestBunker(t *testing.T) (*testBunker, *SecretBunker) {
 					t.Error("unscoped bunker subscription")
 					return
 				}
+				recipient = filter.Tags["p"][0]
+				if authenticated == (nostr.PubKey{}) {
+					if wsjson.Write(ctx, c, []any{"AUTH", challenge}) != nil || wsjson.Write(ctx, c, []any{"CLOSED", sub, "auth-required: fixture"}) != nil {
+						return
+					}
+					continue
+				}
+				if authenticated.Hex() != recipient {
+					t.Error("AUTH key does not own the response mailbox")
+					return
+				}
 				if wsjson.Write(ctx, c, []any{"EOSE", sub}) != nil {
+					return
+				}
+			case "AUTH":
+				var auth nostr.Event
+				if json.Unmarshal(frames[1], &auth) != nil || auth.Kind != 22242 || !auth.VerifySignature() || auth.PubKey.Hex() != recipient || !slices.ContainsFunc(auth.Tags, func(tag nostr.Tag) bool { return slices.Equal(tag, nostr.Tag{"challenge", challenge}) }) {
+					t.Error("invalid NIP-42 authentication")
+					return
+				}
+				authenticated = auth.PubKey
+				if wsjson.Write(ctx, c, []any{"OK", auth.ID.Hex(), true, ""}) != nil {
 					return
 				}
 			case "CLOSE":
 				return
 			case "EVENT":
 				var ev nostr.Event
-				if sub == "" || json.Unmarshal(frames[1], &ev) != nil || !ev.VerifySignature() || ev.CreatedAt != nostr.Timestamp(f.now.Load()) || ev.Kind != nostr.KindNostrConnect || len(ev.Tags) != 1 || !slices.Equal(ev.Tags[0], nostr.Tag{"p", f.transport.Public().Hex()}) {
+				if sub == "" || json.Unmarshal(frames[1], &ev) != nil || !ev.VerifySignature() || ev.PubKey != authenticated || ev.CreatedAt != nostr.Timestamp(f.now.Load()) || ev.Kind != nostr.KindNostrConnect || len(ev.Tags) != 1 || !slices.Equal(ev.Tags[0], nostr.Tag{"p", f.transport.Public().Hex()}) {
 					t.Error("invalid bunker request event")
 					return
 				}
@@ -158,9 +181,9 @@ func newTestBunker(t *testing.T) (*testBunker, *SecretBunker) {
 		}
 	}))
 	t.Cleanup(server.Close)
-	f.endpoint = "ws" + strings.TrimPrefix(server.URL, "http") + "/"
+	f.endpoint = "wss" + strings.TrimPrefix(server.URL, "https") + "/"
 	client := &SecretBunker{Now: func() nostr.Timestamp { return nostr.Timestamp(f.now.Load()) }, Connect: func(ctx context.Context, ep string, sign relay.AuthSigner) (*relay.Session, error) {
-		c, err := relay.NewClientForEndpoint(f.endpoint, http.DefaultTransport, sign)
+		c, err := relay.NewClientForEndpoint(f.endpoint, server.Client().Transport, sign)
 		if err != nil {
 			return nil, err
 		}

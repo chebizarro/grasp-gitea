@@ -146,9 +146,7 @@ func parseBunkerConnection(raw string) (c bunkerConnection, err error) {
 	normalized := make([]string, 0, len(c.relays))
 	for _, raw := range c.relays {
 		ep, e := relay.NormalizeEndpoint(raw)
-		u, parseErr := url.Parse(ep)
-		// Relay URLs cannot carry connection credentials.
-		if e != nil || parseErr != nil || u.RawQuery != "" || len(ep) > 255 {
+		if e != nil || len(ep) > 255 {
 			return c, ErrSecretStartupFailure
 		}
 		if !slices.Contains(normalized, ep) {
@@ -217,7 +215,7 @@ func (b *SecretBunker) enroll(ctx context.Context, raw string) (string, nostr.Pu
 type bunkerRPC func(string, []string) (string, error)
 
 func (b *SecretBunker) session(ctx context.Context, c *bunkerConnection, run func(bunkerRPC) error) error {
-	if b == nil || (b.PermitClient != nil && !b.PermitClient(c.client)) {
+	if b == nil || c.client.Public() == c.remote || (b.PermitClient != nil && !b.PermitClient(c.client)) {
 		return ErrSecretStartupFailure
 	}
 	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
