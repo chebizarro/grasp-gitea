@@ -1,5 +1,31 @@
 # Deploying GRASP parity profiles
 
+## Negentropy (NIP-77) on the embedded relay
+
+With `GRASP02_ENABLED=true` the embedded relay answers NIP-77 `NEG-OPEN`, `NEG-MSG` and `NEG-CLOSE` and lists 77 in its NIP-11 `supported_nips`; with GRASP-02 off it does neither, and the NIP-11 document is unchanged. The bridge answers these frames itself (`internal/negserver`); khatru's own handler stays off, and startup fails if it is ever switched on. In private mode (`GRASP08_ENABLED`) `NEG-OPEN` requires NIP-42 authentication exactly like `REQ`, and a revoked member's sessions end with the connection.
+
+What a session reconciles: the events a `REQ` with the same filter could return (lifecycle, blacklist, archive and NIP-40 expiry apply; held events are never included), captured when the session opens. A later `NEG-MSG` can still list an id that has since been hidden, but its content is not retrievable through `REQ`. A positive filter `limit` is **ignored**: the whole matching set is reconciled, because reconciling a truncated set reports events as missing. `"limit": 0` and `search` filters are refused.
+
+Limits, fixed in code (`negserver.DefaultLimits`), and what a client sees when it reaches them. Every refusal is a three-element `["NEG-ERR", <id>, <reason>]` and closes that session:
+
+| Limit | Value | Refusal reason |
+| --- | --- | --- |
+| NEG-* frame size | 512,000 bytes (khatru's message limit) | `blocked: negentropy message exceeds 512000 bytes`; a message that keeps going past 2,048,000 bytes closes the connection with 1009 |
+| Sessions per connection | 4 | `blocked: at most 4 negentropy sessions per connection` |
+| Sessions per client | 8 (client address in public mode, member in private mode) | `blocked: at most 8 negentropy sessions per client` |
+| Sessions on the relay | 128 | `blocked: relay negentropy capacity reached, try again later` |
+| NEG-OPEN rate | 32 per second per connection | `rate-limited: at most 32 NEG-OPEN per second per connection` |
+| Concurrent set reads | 8 on the relay, 2 per client (one per connection) | `rate-limited: relay is busy reading negentropy sets, try again later` or `rate-limited: too many negentropy set reads in progress for this client` |
+| Set size | 10,000 events | `blocked: this query is too big (more than 10000 events)` |
+| Set read time | 30 s | `error: could not read stored events` |
+| Idle session | 2 min without `NEG-MSG` | `closed: negentropy session timed out` |
+| Session lifetime | 10 min from `NEG-OPEN` | `closed: negentropy session timed out` |
+| Queued frames | 4 per connection | `blocked: too many pending negentropy messages`; beyond one more the connection is closed |
+
+Malformed input is refused with `invalid:` (bad hex or message structure, wrong arity, unknown session for `NEG-MSG` gives `closed:`). A subscription id that is empty or longer than 64 characters gets a `NOTICE` and is not echoed. A frame whose label is padded past 256 bytes, or follows more than 1 KiB of empty fragments, is not recognized as NIP-77 and khatru answers it with `NOTICE`.
+
+**Client address behind a proxy.** The per-client cap keys public clients by the same client address as NIP-46 login admission: the TCP peer, or, when the peer is in `NIP46_TRUSTED_PROXY_CIDRS`, the nearest untrusted address in `X-Forwarded-For`. If the embedded relay is behind a reverse proxy, list the proxy in `NIP46_TRUSTED_PROXY_CIDRS`; otherwise every client is counted as the proxy and shares 8 sessions. Never list a range that clients can connect from directly.
+
 ## Repository lifecycle ingress
 
 `GRASP_LIFECYCLE_ENABLED` requires GRASP-02 and the guarded full-proxy deployment (`GITEA_FULL_PROXY_ENABLED=true`). Do not send native repository HTTP, LFS, UI, or API traffic directly to Gitea; send it through the full-proxy ingress so parked visibility is enforced. An independent Gitea backend listener must not be reachable by repository clients.

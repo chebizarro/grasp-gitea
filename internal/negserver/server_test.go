@@ -549,6 +549,36 @@ func TestServerSnapshotReadSemaphore(t *testing.T) {
 	}
 }
 
+// Finding 2: one client cannot take every set-read slot by opening more
+// connections; another client still gets one.
+func TestServerSnapshotReadsPerClient(t *testing.T) {
+	limits := testLimits()
+	limits.MaxConcurrentSnapshots, limits.MaxSnapshotsPerClient = 3, 2
+	entered, release := make(chan struct{}), make(chan struct{})
+	s := New(limits, func(_ context.Context, f nostr.Filter, _ int, _ func(nostr.Event) bool) error {
+		if slices.Contains(f.Kinds, 7) {
+			entered <- struct{}{}
+			<-release
+		}
+		return nil
+	}, nil)
+	h := &harness{t: t, s: s, clock: &fakeClock{now: time.Unix(1, 0)}}
+	a1, a2, a3, other := h.connect("ip:a"), h.connect("ip:a"), h.connect("ip:a"), h.connect("ip:b")
+	a1.send("NEG-OPEN", "slow", map[string]any{"kinds": []int{7}}, emptyStart())
+	<-entered
+	a2.send("NEG-OPEN", "slow", map[string]any{"kinds": []int{7}}, emptyStart())
+	<-entered
+	a3.send("NEG-OPEN", "x", map[string]any{"kinds": []int{1}}, emptyStart())
+	a3.expect("NEG-ERR", "x", "rate-limited: too many negentropy set reads in progress for this client")
+	other.send("NEG-OPEN", "x", map[string]any{"kinds": []int{1}}, emptyStart())
+	other.expect("NEG-MSG", "x", "")
+	close(release)
+	a1.expect("NEG-MSG", "slow", "")
+	a2.expect("NEG-MSG", "slow", "")
+	a3.send("NEG-OPEN", "x", map[string]any{"kinds": []int{1}}, emptyStart())
+	a3.expect("NEG-MSG", "x", "")
+}
+
 // Finding 7: a panic in the worker ends only that connection, and its leases
 // (including the one held for the open in progress) are released.
 func TestServerWorkerPanicEndsOnlyThatConnection(t *testing.T) {

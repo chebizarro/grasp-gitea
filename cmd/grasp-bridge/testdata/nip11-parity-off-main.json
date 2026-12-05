@@ -1,0 +1,1 @@
+{"repo_acceptance_criteria":"Repository announcements must list this service in clone and relays tags; collaboration events must reference a hosted repository or accepted issue, patch, or pull request.","software":"https://pkg.go.dev/fiatjaf.com/nostr/khatru","supported_grasps":["GRASP-01"],"supported_nips":[1,11,42,70,86,40,45],"version":"n/a"}

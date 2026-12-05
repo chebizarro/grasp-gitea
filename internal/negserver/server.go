@@ -24,6 +24,7 @@ type Limits struct {
 	MaxSessionsPerClient   int           // open sessions of one client address or member, over all its connections
 	MaxSessions            int           // open sessions on the relay
 	MaxConcurrentSnapshots int           // NEG-OPEN set reads in progress on the relay
+	MaxSnapshotsPerClient  int           // set reads in progress for one client, over all its connections
 	MaxOpensPerSecond      int           // NEG-OPEN frames per connection per second
 	MaxSetSize             int           // most events one NEG-OPEN may snapshot
 	MaxQueued              int           // NEG-* frames waiting for the connection's worker
@@ -35,7 +36,11 @@ type Limits struct {
 
 // DefaultLimits keeps the frame cap at khatru's MaxMessageSize, so a NEG-*
 // frame is never allowed to be larger than any other relay message. One
-// client needs 16 addresses or members to hold every relay-wide session.
+// client needs 16 addresses or members to hold every relay-wide session and
+// 4 to hold every set-read slot. Each connection reads one set at a time, so
+// the NEG-OPEN rate only bounds churn; it is sized, like the private gate's
+// CLOSE budget, above what a client reconciling scope after scope sends
+// (each NEG-OPEN costs at least two round trips and a read).
 func DefaultLimits() Limits {
 	return Limits{
 		MaxFrameBytes:          512000,
@@ -43,7 +48,8 @@ func DefaultLimits() Limits {
 		MaxSessionsPerClient:   8,
 		MaxSessions:            128,
 		MaxConcurrentSnapshots: 8,
-		MaxOpensPerSecond:      4,
+		MaxSnapshotsPerClient:  2,
+		MaxOpensPerSecond:      32,
 		MaxSetSize:             10000,
 		MaxQueued:              4,
 		IdleTimeout:            2 * time.Minute,
@@ -75,6 +81,7 @@ type Server struct {
 	reads    chan struct{} // set reads in progress
 	mu       sync.Mutex
 	clients  map[string]int // sessions held per client key
+	readers  map[string]int // set reads in progress per client key
 	now      func() time.Time
 	after    func(time.Duration, func()) func() bool
 }
@@ -94,6 +101,7 @@ func New(limits Limits, snapshot Snapshot, log *slog.Logger) *Server {
 		slots:    make(chan struct{}, max(limits.MaxSessions, 1)),
 		reads:    make(chan struct{}, max(limits.MaxConcurrentSnapshots, 1)),
 		clients:  map[string]int{},
+		readers:  map[string]int{},
 		now:      time.Now,
 		after: func(d time.Duration, f func()) func() bool {
 			return time.AfterFunc(d, f).Stop
@@ -133,6 +141,33 @@ func (s *Server) release(client string) {
 		delete(s.clients, client)
 	}
 	<-s.slots
+}
+
+// beginRead takes a set-read slot for client, or returns the refusal.
+func (s *Server) beginRead(client string) string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.readers[client] >= s.limits.MaxSnapshotsPerClient {
+		return "rate-limited: too many negentropy set reads in progress for this client"
+	}
+	select {
+	case s.reads <- struct{}{}:
+	default:
+		return "rate-limited: relay is busy reading negentropy sets, try again later"
+	}
+	s.readers[client]++
+	return ""
+}
+
+func (s *Server) endRead(client string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if n := s.readers[client]; n > 1 {
+		s.readers[client] = n - 1
+	} else {
+		delete(s.readers, client)
+	}
+	<-s.reads
 }
 
 // Peer is the transport side of one client connection.
@@ -451,12 +486,10 @@ func (c *Conn) open(id string, parts []json.RawMessage) bool {
 // and the snapshot deadline. The whole matching scope is reconciled: a
 // positive filter limit does not apply.
 func (c *Conn) read(f nostr.Filter) (*vector.Vector, string) {
-	select {
-	case c.s.reads <- struct{}{}:
-	default:
-		return nil, "rate-limited: relay is busy reading negentropy sets, try again later"
+	if reason := c.s.beginRead(c.peer.Client); reason != "" {
+		return nil, reason
 	}
-	defer func() { <-c.s.reads }()
+	defer c.s.endRead(c.peer.Client)
 	// The worker cannot expire other sessions while it reads, so the read
 	// has its own deadline; its leases are held until the read returns.
 	ctx, cancel := c.ctx, context.CancelFunc(func() {})
