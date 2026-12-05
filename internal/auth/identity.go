@@ -118,7 +118,7 @@ func (s *IdentityService) ResolveOrCreate(ctx context.Context, pubkey string, re
 
 	// No existing link — resolve name and auto-create.
 	username, nip05Addr := s.resolveUsername(ctx, pubkey, relayURLs)
-	
+
 	// Generate a random password — the user will authenticate via Nostr,
 	// never via password.
 	password, err := generateRandomPassword()

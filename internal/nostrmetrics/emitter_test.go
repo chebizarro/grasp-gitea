@@ -371,5 +371,3 @@ func TestEmitBatch(t *testing.T) {
 		t.Errorf("expected 3 unique d tags, got %d", len(dTags))
 	}
 }
-
-

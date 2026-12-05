@@ -135,7 +135,7 @@ func (m *Monitor) probeAndRecord(ctx context.Context) {
 	if m.nostrEmitter != nil && lifetime > 0 {
 		attrs := map[string]string{
 			"accepted_bound_seconds": fmt.Sprintf("%d", int64(m.maxLifetime/time.Second)),
-			"endpoint":              redactedEndpoint(m.endpoint),
+			"endpoint":               redactedEndpoint(m.endpoint),
 		}
 		if err != nil {
 			attrs["error"] = err.Error()
