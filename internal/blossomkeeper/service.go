@@ -97,7 +97,7 @@ func (s *Service) Handle(ctx context.Context, item repoadmission.FeedItem) error
 			return err
 		}
 	}
-	if ev.Kind == 9842 && s.ci != nil && ev.PubKey.Hex() == s.ci.CoordinatorIdentity() {
+	if ev.Kind == wire.WorkflowResult && s.ci != nil && ev.PubKey.Hex() == s.ci.CoordinatorIdentity() {
 		// Final workflow evidence can become visible after an early job result.
 		for _, tag := range ev.Tags {
 			if len(tag) < 5 || tag[0] != "q" || normalizeDigest(tag[1]) != tag[1] {
@@ -107,14 +107,14 @@ func (s *Service) Handle(ctx context.Context, item repoadmission.FeedItem) error
 			if err != nil {
 				return err
 			}
-			if job.Kind == 9841 {
+			if job.Kind == wire.JobResult {
 				if err := s.track(ctx, job, item.Coordinate); err != nil {
 					return err
 				}
 			}
 		}
 	}
-	if ev.Kind == 9842 {
+	if ev.Kind == wire.WorkflowResult {
 		return nil
 	}
 	if ev.Kind == nostr.KindRepositoryAnnouncement {
@@ -246,8 +246,8 @@ func (s *Service) track(ctx context.Context, ev nostr.Event, coord nostrauthz.Re
 }
 
 func (s *Service) validatedCI(ctx context.Context, ev nostr.Event, coordinate string) (bool, error) {
-	ok, err := s.ci.BlossomValidatedCI(ctx, ev.ID.Hex(), ev.PubKey.Hex(), coordinate, ev.Kind == 39846)
-	if ok || err != nil || ev.Kind != 9841 {
+	ok, err := s.ci.BlossomValidatedCI(ctx, ev.ID.Hex(), ev.PubKey.Hex(), coordinate, ev.Kind == wire.JobProgress)
+	if ok || err != nil || ev.Kind != wire.JobResult {
 		return ok, err
 	}
 	// Locally signed Act results are already vetted by the execution owner

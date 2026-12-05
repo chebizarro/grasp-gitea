@@ -13,7 +13,7 @@ import (
 )
 
 const (
-	KindDeletion nostr.Kind = 5
+	KindDeletion nostr.Kind = nostr.KindDeletion
 	KindVanish   nostr.Kind = 62
 	maxTargets              = 2048
 

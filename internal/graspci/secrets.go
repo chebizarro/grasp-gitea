@@ -663,7 +663,7 @@ func (p SecretReleasePolicy) Authorize(ctx context.Context, trigger Trigger, sco
 		return false, err
 	}
 	switch ev.Kind {
-	case 30618:
+	case nostr.KindRepositoryState:
 		// The exact selected perspective came from accepted-feed admission.
 		if ev.Tags.GetD() != trigger.Coordinate.RepoID {
 			return false, nil
@@ -689,7 +689,7 @@ func (p SecretReleasePolicy) Authorize(ctx context.Context, trigger Trigger, sco
 
 func prBound(trigger Trigger) bool {
 	switch trigger.Event.Kind {
-	case 1617, 1618, 1619:
+	case nostr.KindPatch, nostr.KindGitPullRequest, nostr.KindGitPullRequestUpdate:
 		return true
 	case wire.ManualTrigger:
 		if trigger.Manual != nil && trigger.Manual.PRRoot != "" {

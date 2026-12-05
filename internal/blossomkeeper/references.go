@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"fiatjaf.com/nostr"
+	"github.com/sharegap/grasp-gitea/internal/graspci/wire"
 )
 
 const maxReferences = 64
@@ -46,7 +47,7 @@ func fromURL(raw string) string {
 // references maps each digest to a bounded list of source hints. A bare hash
 // is a lookup on the configured keeper only, never a synthesized third-party URL.
 func references(ev nostr.Event) map[string][]string {
-	if ev.Kind == 9842 {
+	if ev.Kind == wire.WorkflowResult {
 		return nil
 	}
 	out := make(map[string][]string)
@@ -177,4 +178,4 @@ func references(ev nostr.Event) map[string][]string {
 	return out
 }
 
-func ciKind(k nostr.Kind) bool { return k == 9841 || k == 39846 }
+func ciKind(k nostr.Kind) bool { return k == wire.JobResult || k == wire.JobProgress }

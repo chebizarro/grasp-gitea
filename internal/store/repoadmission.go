@@ -6,6 +6,8 @@ import (
 	"errors"
 	"fmt"
 	"time"
+
+	"fiatjaf.com/nostr"
 )
 
 // AdmissionRecord owns durable intent and its immutable signed payload.
@@ -160,7 +162,7 @@ func (s *SQLiteStore) writeAdmission(ctx context.Context, a AdmissionRecord, hol
 			return err
 		}
 		if len(hydrateAt) != 0 && !existed && a.Coordinate != "" {
-			if a.Kind == 30617 {
+			if a.Kind == int(nostr.KindRepositoryAnnouncement) {
 				if _, err := tx.ExecContext(ctx, `INSERT INTO repo_lifecycle(coordinate,visibility,disposition) SELECT ?, 'pending', ? WHERE NOT EXISTS(SELECT 1 FROM repo_admission WHERE coordinate=? AND kind=30617 AND phase='active') ON CONFLICT(coordinate) DO NOTHING`, a.Coordinate, a.Disposition, a.Coordinate); err != nil {
 					return err
 				}
@@ -259,7 +261,7 @@ func (s *SQLiteStore) FinishAdmission(ctx context.Context, a AdmissionRecord, ba
 	}
 	defer tx.Rollback()
 	{
-		if a.Kind == 1618 || a.Kind == 1619 {
+		if a.Kind == int(nostr.KindGitPullRequest) || a.Kind == int(nostr.KindGitPullRequestUpdate) {
 			if err := activateSubmission(ctx, tx, a.ID); err != nil {
 				return err
 			}
@@ -269,7 +271,7 @@ func (s *SQLiteStore) FinishAdmission(ctx context.Context, a AdmissionRecord, ba
 		prefix := "accept:"
 		if backfill {
 			prefix = "backfill:"
-		} else if a.Kind == 30617 && a.Disposition != "delisted" {
+		} else if a.Kind == int(nostr.KindRepositoryAnnouncement) && a.Disposition != "delisted" {
 			var reopening bool
 			if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM repo_lifecycle l JOIN repo_holding h ON h.event_id=l.active_announcement_id WHERE l.coordinate=? AND l.visibility IN ('parked','pending') AND h.reason IN ('archive-delist','archive-delist-proof'))`, a.Coordinate).Scan(&reopening); err != nil {
 				return err
@@ -293,7 +295,7 @@ func (s *SQLiteStore) FinishAdmission(ctx context.Context, a AdmissionRecord, ba
 			return err
 		}
 	}
-	if a.Kind == 30617 && a.Coordinate != "" {
+	if a.Kind == int(nostr.KindRepositoryAnnouncement) && a.Coordinate != "" {
 		if _, err = tx.ExecContext(ctx, `INSERT INTO repo_lifecycle(coordinate,visibility,active_announcement_id,disposition)
 	SELECT ?, CASE WHEN ?='delisted' THEN 'parked' ELSE 'active' END, ?, CASE WHEN ?='delisted' THEN '' ELSE ? END WHERE ? IN ('archive','maintainer','delisted') OR EXISTS (SELECT 1 FROM repo_lifecycle WHERE coordinate=?)
 	ON CONFLICT(coordinate) DO UPDATE SET visibility=excluded.visibility, active_announcement_id=excluded.active_announcement_id, disposition=excluded.disposition

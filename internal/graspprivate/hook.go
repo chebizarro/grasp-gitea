@@ -36,8 +36,8 @@ func HookReads(a *repoadmission.Service) http.Handler {
 				return
 			}
 			var announcements, states []nostr.Event
-			err = a.WalkVisibleCoordinates(ctx, nostr.Filter{Kinds: []nostr.Kind{30617, 30618}, Tags: nostr.TagMap{"d": []string{repo}}}, func(ev nostr.Event, coordinate string) {
-				if ev.Kind == 30617 {
+			err = a.WalkVisibleCoordinates(ctx, nostr.Filter{Kinds: []nostr.Kind{nostr.KindRepositoryAnnouncement, nostr.KindRepositoryState}, Tags: nostr.TagMap{"d": []string{repo}}}, func(ev nostr.Event, coordinate string) {
+				if ev.Kind == nostr.KindRepositoryAnnouncement {
 					announcements = append(announcements, ev)
 				} else if coordinate == coord.String() {
 					states = append(states, ev)

@@ -8,6 +8,8 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+
+	"github.com/sharegap/grasp-gitea/internal/graspci/wire"
 )
 
 var errNotStandingControl = errors.New("not a standing CI control")
@@ -24,7 +26,7 @@ type ParityCIControl struct {
 // AppendStandingControl is restricted to request and stop. Cancellations
 // require a distinct atomic ledger transition, not this append operation.
 func (s *ParityCILedger) AppendStandingControl(ctx context.Context, c ParityCIControl) (bool, error) {
-	if c.Kind != 9843 && c.Kind != 9844 {
+	if c.Kind != int(wire.ServiceRequest) && c.Kind != int(wire.ServiceStop) {
 		return false, errNotStandingControl
 	}
 	return s.appendControl(ctx, s.claims.db, c)
@@ -33,7 +35,7 @@ func (s *ParityCILedger) AppendStandingControl(ctx context.Context, c ParityCICo
 // AppendManualControl retains one-shot signed intent. Inserting it does not
 // authorize a run; Git binding and replay eligibility are checked separately.
 func (s *ParityCILedger) AppendManualControl(ctx context.Context, c ParityCIControl) (bool, error) {
-	if c.Kind != 9840 {
+	if c.Kind != int(wire.ManualTrigger) {
 		return false, errors.New("not a manual CI trigger")
 	}
 	return s.appendControl(ctx, s.claims.db, c)
@@ -53,7 +55,7 @@ func (s *ParityCILedger) appendControl(ctx context.Context, writer ciControlWrit
 // execution in the same transaction. A finished run wins a later control.
 // The caller must supply the current revision and verified maintainer authority.
 func (s *ParityCILedger) CancelRun(ctx context.Context, runID string, revision int64, control ParityCIControl) (bool, error) {
-	if control.Kind != 9846 && control.Kind != 9848 {
+	if control.Kind != int(wire.WorkflowCancel) && control.Kind != int(wire.WorkflowForce) {
 		return false, errors.New("not a workflow cancellation")
 	}
 	c := s.claims
@@ -80,11 +82,11 @@ func (s *ParityCILedger) CancelRun(ctx context.Context, runID string, revision i
 	}
 	var old int
 	if raw := document["cancel_kind"]; raw != nil {
-		if json.Unmarshal(raw, &old) != nil || (old != 9846 && old != 9848) {
+		if json.Unmarshal(raw, &old) != nil || (old != int(wire.WorkflowCancel) && old != int(wire.WorkflowForce)) {
 			return false, errors.New("invalid CI cancellation mode")
 		}
 	}
-	if old == 9848 || old == control.Kind {
+	if old == int(wire.WorkflowForce) || old == control.Kind {
 		return false, nil
 	}
 	document["cancel_kind"], _ = json.Marshal(control.Kind)

@@ -19,7 +19,7 @@ type currentRoles struct {
 func ConfirmedMaintainers(coord nostrauthz.RepositoryCoordinate, announcements []nostr.Event) map[string]bool {
 	latest := make(map[string]nostr.Event)
 	for _, ev := range announcements {
-		if ev.Kind != 30617 || ev.Tags.GetD() != coord.RepoID || nostrverify.ValidateEventIDAndSignature(&ev) != nil {
+		if ev.Kind != nostr.KindRepositoryAnnouncement || ev.Tags.GetD() != coord.RepoID || nostrverify.ValidateEventIDAndSignature(&ev) != nil {
 			continue
 		}
 		key := ev.PubKey.Hex()

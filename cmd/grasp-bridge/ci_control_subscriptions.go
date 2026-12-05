@@ -104,7 +104,7 @@ func runCIControlSubscriptions(ctx context.Context, logger *slog.Logger, admissi
 		}
 	}()
 	admission.RunConsumer(ctx, "nip-c1-targets:"+intake.PublicKey.Hex(), logger, func(ctx context.Context, item repoadmission.FeedItem) error {
-		if item.Event.Kind == 30617 || item.Event.Kind == 30618 {
+		if item.Event.Kind == nostr.KindRepositoryAnnouncement || item.Event.Kind == nostr.KindRepositoryState {
 			return reconcile(ctx)
 		}
 		return nil
@@ -113,7 +113,7 @@ func runCIControlSubscriptions(ctx context.Context, logger *slog.Logger, admissi
 
 func ciControlTargets(ctx context.Context, admission *repoadmission.Service, intake *graspci.Coordinator, local string) (map[ciControlTarget]bool, error) {
 	var announced []nostr.Event
-	if err := admission.WalkVisible(ctx, nostr.Filter{Kinds: []nostr.Kind{30617}}, func(ev nostr.Event) bool {
+	if err := admission.WalkVisible(ctx, nostr.Filter{Kinds: []nostr.Kind{nostr.KindRepositoryAnnouncement}}, func(ev nostr.Event) bool {
 		announced = append(announced, ev)
 		return true
 	}); err != nil {

@@ -25,6 +25,7 @@ import (
 	"github.com/sharegap/grasp-gitea/internal/clientip"
 	"github.com/sharegap/grasp-gitea/internal/config"
 	"github.com/sharegap/grasp-gitea/internal/graspci"
+	"github.com/sharegap/grasp-gitea/internal/graspci/wire"
 	"github.com/sharegap/grasp-gitea/internal/graspprivate"
 	"github.com/sharegap/grasp-gitea/internal/negserver"
 	"github.com/sharegap/grasp-gitea/internal/nostrauthz"
@@ -575,7 +576,7 @@ func wireEmbeddedAdmission(lifetime context.Context, r *khatru.Relay, admission 
 	}
 	// Ephemeral events never reach the durable write callback.
 	r.OnEvent = func(ctx context.Context, ev nostr.Event) (bool, string) {
-		if ev.Kind == 29846 && admission.LiveSecretEnabled() {
+		if ev.Kind == wire.SecretUpdate && admission.LiveSecretEnabled() {
 			if lifetime.Err() != nil || !drain.begin() {
 				return true, "blocked: relay shutting down"
 			}
@@ -620,7 +621,7 @@ func wireEmbeddedAdmission(lifetime context.Context, r *khatru.Relay, admission 
 			return true
 		}
 		defer drain.active.Done()
-		if ev.Kind == 29846 && admission.LiveSecretEnabled() {
+		if ev.Kind == wire.SecretUpdate && admission.LiveSecretEnabled() {
 			return false
 		}
 		_, visible, err := admission.Visible(ws.Context, ev)

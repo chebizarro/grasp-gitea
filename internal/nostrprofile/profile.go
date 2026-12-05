@@ -112,7 +112,7 @@ func fetchSnapshotFromRelay(ctx context.Context, pk nostr.PubKey, relayURL strin
 
 	filter := nostr.Filter{
 		Authors: []nostr.PubKey{pk},
-		Kinds:   []nostr.Kind{0},
+		Kinds:   []nostr.Kind{nostr.KindProfileMetadata},
 		Limit:   1,
 	}
 
@@ -124,7 +124,7 @@ func fetchSnapshotFromRelay(ctx context.Context, pk nostr.PubKey, relayURL strin
 
 	select {
 	case ev := <-sub.Events:
-		if ev.Kind != 0 {
+		if ev.Kind != nostr.KindProfileMetadata {
 			return nil, fmt.Errorf("relay %s returned kind %d for kind-0 query", relayURL, ev.Kind)
 		}
 		if ev.PubKey != pk {
