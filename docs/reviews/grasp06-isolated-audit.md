@@ -86,7 +86,33 @@ Rebased onto `origin/main` at `aa30a7b` (including W9); no keeper files changed.
 
 **Parity off:** The root path now allows only `Content-Type`, as required; canonical Git still allows `Git-Protocol`. Legacy proposal redirect refusal and full-ref validation, and rewrite of previously marked managed hooks on downgrade, are hardening changes outside the root CORS fix. The parity authority lookup, signed-release behavior, and mapped completion path do not run with all switches off.
 
+**Additional `/prs/` timing defect:** The interim `24560` run reached 61/1/0 (GRASP-01) and 10/1/1 (GRASP-06), exit 1. `prs_push_mirrors_to_announced_repo` stopped at its single visibility query 300 ms after `/prs/` acknowledged the push (`mirroring.rs:212–229`), before it tested the mirror. The `/prs/` path staged the data and woke a worker but did not itself attempt the matching promotion. It now invokes existing contributor admission for the exact signed events matching the pushed refs, outside the scratch lock and before replying. Git-first receipt is still hidden until a signed event arrives, and the existing sweep recovers interruptions. `TestGRASP06SubmissionMatrix` checks immediate visibility without the sweep or a running worker.
+
 **Nostr Protocol Smells review:** The follow-up does not add a relay poll, subscription-close timer, broad REQ, ignored protocol frame, or new relay dependency. It reconciles on a complete Git receive report and reuses the accepted-feed journal for durable repair. The read deadline bounds an upstream Git body; it does not stand in for Nostr event delivery. The diff review found two additional issues and both were fixed: a shared private socket is needed between Compose containers, and an unterminated report (including sideband) must not trigger completion. The socket has Go transport/restart tests; the Mode A + hardening Compose configuration also passed `docker compose config --quiet`. The audit uses the loopback listener, not the Compose socket.
+
+### Security follow-up qualification
+
+```sh
+ref=/Users/bizarro/Documents/Dev/ngit-grasp
+for p in 24600 24610 24620; do
+  timeout 280 scripts/grasp-audit-local.sh "$ref" 02,06,lifecycle "$p" >"w14-sec-$p.json" 2>"w14-sec-$p.log"
+done
+timeout 280 scripts/grasp-audit-local.sh "$ref" off 24630 >w14-sec-24630.json 2>w14-sec-24630.log
+```
+
+| Run | Exit | GRASP-01 pass/fail/skip | GRASP-06 pass/fail/skip | Total pass/fail/skip |
+|---|---:|---:|---:|---:|
+| Before security changes, target `3e2d369` (owner rerun) | 1 | 61/1/0 | 11/0/1 | 72/1/1 |
+| Before security changes, off (prior qualification) | 1 | 14/48/0 | 1/0/11 | 15/48/11 |
+| Interim `24560`, `isolated-f131476e` | 1 | 61/1/0 | 10/1/1 | 71/2/1 |
+| Final target `24600`, `isolated-37b4893f` | 1 | 61/1/0 | 11/0/1 | 72/1/1 |
+| Final target `24610`, `isolated-b876f0c6` | 1 | 61/1/0 | 11/0/1 | 72/1/1 |
+| Final target `24620`, `isolated-0d844c22` | 1 | 61/1/0 | 11/0/1 | 72/1/1 |
+| Final off `24630`, `isolated-9845cb8b` | 1 | 14/48/0 | 1/0/11 | 15/48/11 |
+
+The three final target runs on bridge code `5482b34` matched all 74 `(spec, check ID, outcome)` tuples. `test_push_rejected_wrong_commit`, `test_push_to_nostr_ref_with_wrong_commit_after_event_received_rejected`, and both forward mirror checks passed. The only failure was `close_subscription`, left unchanged on the owner's instruction; the only skip was the GRASP-06-disabled namespace check, which was not applicable. The on-profile audit is still exit 1, not a clean pass. The off counts matched the prior qualification and all per-check outcomes matched the security checkpoint on port `24590`. No audit containers, labelled volumes, or `grasp-audit-local.*` trees remained. The reference checkout remained clean at `9807a7a`.
+
+**Go gates on `5482b34`:** `go vet ./...` = **0**; `go vet -tags full ./...` = **0**; `go test -count=1 ./...` = **0**; `go test -tags full -count=1 ./...` = **0**.
 
 ## W14 follow-up: maintainer discovery and inert states
 
