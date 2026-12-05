@@ -302,6 +302,110 @@ func TestSessionKhatruNegentropyAndFallback(t *testing.T) {
 	}
 }
 
+func TestSessionNegentropyBlockedWithTrailingField(t *testing.T) {
+	for _, tc := range []struct {
+		name, verb string
+		trailing   any
+	}{
+		{"numeric", "NEG-ERR", 100},
+		{"non-numeric", "NEG-ERR", "ignored"},
+		{"alias", "NEG-ERROR", 100},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			key := nostr.Generate()
+			history := testEvent(t, key, 200, 1)
+			live := testEvent(t, key, 201, 2)
+			handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				ws, err := websocket.Accept(w, r, nil)
+				if err != nil {
+					return
+				}
+				defer ws.CloseNow()
+				ctx := r.Context()
+				var liveID string
+				for _, want := range []string{"REQ", "NEG-OPEN", "NEG-CLOSE", "REQ"} {
+					_, raw, err := ws.Read(ctx)
+					if err != nil {
+						return
+					}
+					var msg []json.RawMessage
+					var verb, id string
+					if json.Unmarshal(raw, &msg) != nil || len(msg) < 2 || json.Unmarshal(msg[0], &verb) != nil || json.Unmarshal(msg[1], &id) != nil || verb != want {
+						t.Errorf("expected %s, got %s", want, raw)
+						return
+					}
+					switch {
+					case verb == "NEG-OPEN":
+						err = writeTestFrame(ctx, ws, tc.verb, id, "blocked: too many records", tc.trailing)
+					case verb == "REQ" && liveID == "":
+						liveID = id
+						err = writeTestFrame(ctx, ws, "EOSE", id)
+					case verb == "REQ":
+						var f nostr.Filter
+						if len(msg) != 3 || json.Unmarshal(msg[2], &f) != nil || f.Limit != 64 || !slices.Equal(f.IDs, []nostr.ID{history.ID}) {
+							t.Errorf("expected scoped paged REQ, got %s", raw)
+							return
+						}
+						if err = writeTestFrame(ctx, ws, "EVENT", id, history); err == nil {
+							err = writeTestFrame(ctx, ws, "EOSE", id)
+						}
+						if err == nil {
+							err = writeTestFrame(ctx, ws, "EVENT", liveID, live)
+						}
+					}
+					if err != nil {
+						return
+					}
+				}
+				for {
+					if _, _, err := ws.Read(ctx); err != nil {
+						return
+					}
+				}
+			})
+			ctx, s, _, _ := testConnect(t, handler, nil)
+			sub, err := s.Subscribe(ctx, nostr.Filter{Kinds: []nostr.Kind{live.Kind}, Authors: []nostr.PubKey{live.PubKey}, LimitZero: true})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer sub.Close()
+			if f, err := sub.Next(ctx); err != nil || f.Type != "EOSE" {
+				t.Fatalf("live boundary: %+v, %v", f, err)
+			}
+			var received []nostr.ID
+			var saved Frontier
+			err = s.CatchUp(ctx, nostr.Filter{IDs: []nostr.ID{history.ID}}, Capabilities{NIPs: []int{77}},
+				func(context.Context, nostr.Filter, func(nostr.Event) bool) error { return nil },
+				func(_ context.Context, e nostr.Event) error { received = append(received, e.ID); return nil },
+				func(_ context.Context, f Frontier) error { saved = f; return nil })
+			if err != nil || !saved.HistoryComplete || !slices.Equal(received, []nostr.ID{history.ID}) {
+				t.Fatalf("expected paged REQ fallback: got %v, frontier %+v, error %v", received, saved, err)
+			}
+			if f, err := sub.Next(ctx); err != nil || f.Type != "EVENT" || f.Event.ID != live.ID {
+				t.Fatalf("live subscription after refusal: %+v, %v", f, err)
+			}
+			if err := s.Err(); err != nil {
+				t.Fatalf("session canceled: %v", err)
+			}
+		})
+	}
+}
+
+func TestSessionRejectsMalformedRefusal(t *testing.T) {
+	for _, raw := range []string{
+		`["NEG-ERR","sub"]`,
+		`["NEG-ERR",1,"blocked: too many records"]`,
+		`["NEG-ERR",null,"blocked: too many records"]`,
+		`["NEG-ERR","sub",null]`,
+		`["CLOSED","sub","blocked: too many records",100]`,
+	} {
+		var s Session
+		if err := s.route([]byte(raw)); err == nil || err.Error() != "malformed relay refusal" {
+			t.Errorf("route(%s) = %v; want malformed relay refusal", raw, err)
+		}
+	}
+}
+
 func TestSessionGuardRejectsLoopback(t *testing.T) {
 	var called atomic.Bool
 	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { called.Store(true) }))
