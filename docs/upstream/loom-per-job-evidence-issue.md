@@ -4,7 +4,8 @@ phase1-b33.18. Not filed. Paste everything below the horizontal rule into the
 Loom tracker. Sources were read on 2026-12-05:
   loom-protocol SPECIFICATION.md (Version 1.0.0, last updated 2025-12-01)
   hive-ci-protocol SPECIFICATION.md (header says 0.2.0, footer says 0.1.0)
-  loom-worker: upstream origin/main e189e18, Cascadia fork cascadia/main a2c7f99
+  loom-worker: upstream origin/main e189e18, Cascadia fork a2c7f99 (profile behaviour below)
+    and e4278cb (the `loom-ci` command, added in ca4c39f on 2026-09-19)
   ngit-ci NIP.md at 8b2b769
   nektos/act v0.2.99 (9ae6f10) as investigated in docs/analysis/act-structured-evidence-spike.md
 -->
@@ -80,7 +81,7 @@ A worker that returns act's whole-workflow exit code, or its whole-workflow JSON
 
 - Upstream loom-worker (`origin/main`, `e189e18`) has no CI profile.
 - A Cascadia fork (`cascadia/main`, `a2c7f99`, `docs/hive-ci-profile.md`) adds a `ci/workflow-run` profile. It accepts `repo`, `ref`, `workflow`, `job`, `event`, `actor` and `input`, runs `git clone --depth=1 --branch <ref>` and then `act <event> -W <workflow> -j <job>`, and reports through the ordinary 30100 and 5101. Its `job` option selects a job but not a single matrix cell, and the outcome is still act's exit code. `git clone --branch` takes a branch or tag name, not a commit id, so we do not think this profile can run an exact commit.
-- grasp-gitea has an unmerged change that sends `cmd=loom-ci` with `args=[run, --repo, <clone-url>, --ref, <commit>, --workflow, <path>, --event, <event>, --actor, <pubkey>]` and expects the runner to read the run id from the request's `e` tag. That change assumes a `loom-ci` executable advertised as `S` software. We could not find it in either loom-worker revision available to us, so it may be in a newer fork build. The proposal below works for whichever runner is current.
+- The fork now exposes that profile as a spec-shaped command (`ca4c39f`, `src/ci/loom-ci.ts`): the worker advertises `["S", "loom-ci", "<version>", "loom-ci"]` and accepts `cmd=loom-ci` with `args=[run, --repo, <clone-url>, --ref, <commit>, --workflow, <path>, --event, <event>, --actor, <pubkey>]`, reading the run id from the request's `e` tag. grasp-gitea sends exactly this form by default. The older `ci/workflow-run` selector is still accepted until every requester has migrated. The proposal below attaches to `loom-ci`.
 
 ## Proposal
 
@@ -287,7 +288,7 @@ The adapter supports only shell `run` steps, static string matrices and literal 
 3. What does a cancelled job's 5101 carry? The cancellation section mentions a `status` of `cancelled` on the Job Result, but 5101 defines only `success`. Should cancellation be `success=false` with `["error", "cancelled"]`, or a new tag?
 4. Is time spent after termination, publishing the remaining records and uploading logs, billable? It affects whether a requester can rely on records for units cut off by the timeout.
 5. Capability advertisement: should the specification adopt a `feature` tag, or the `capabilities` object that the Cascadia fork puts in 10100 `content`?
-6. Which CI runner is current: the fork's `ci/workflow-run` profile, or a `loom-ci` executable taking `run --repo --ref --workflow --event --actor`? The capability should attach to whichever is maintained.
+6. Should the capability attach only to the `loom-ci` command, or also to the legacy `ci/workflow-run` selector while it is still accepted?
 
 ## The other half of this change (grasp-gitea)
 
