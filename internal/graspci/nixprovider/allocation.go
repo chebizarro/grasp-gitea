@@ -7,6 +7,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 
 	"fiatjaf.com/nostr"
 	"fiatjaf.com/nostr/nip44"
@@ -176,13 +177,13 @@ func BuildAllocation(now nostr.Timestamp, selected Candidate, r AllocationReques
 	tags = append(tags, nostr.Tag{"expiration", strconv.FormatInt(int64(expiry), 10)})
 	ev := nostr.Event{Kind: wire.Allocation, CreatedAt: now, Tags: tags}
 	if len(j.Secrets) > 0 {
-		values := make(map[string]string, len(j.Secrets))
+		values := make(map[string][]byte, len(j.Secrets))
 		for _, name := range j.Secrets {
 			value, ok := r.Secrets[name]
 			if !ok || len(value) == 0 || len(value) > 16<<10 {
 				return result, fmt.Errorf("required allocation secret missing or oversized")
 			}
-			values[name] = string(value)
+			values[name] = value
 		}
 		for _, name := range slices.Sorted(maps.Keys(values)) {
 			ev.Tags = append(ev.Tags, nostr.Tag{"secret", name})
@@ -241,7 +242,7 @@ func appendArtifactPaths(tags nostr.Tags, paths map[string]workflow.Artifact, st
 	return tags
 }
 
-func encryptSecrets(ev *nostr.Event, recipient, coordinator, repository, commit, run, job string, values map[string]string) error {
+func encryptSecrets(ev *nostr.Event, recipient, coordinator, repository, commit, run, job string, values map[string][]byte) error {
 	receiver, err := nostr.PubKeyFromHex(recipient)
 	if err != nil {
 		return err
@@ -257,22 +258,24 @@ func encryptSecrets(ev *nostr.Event, recipient, coordinator, repository, commit,
 		return err
 	}
 	defer clear(conv[:])
-	data, err := json.Marshal(struct {
-		Coordinator string            `json:"coordinator"`
-		CreatedAt   nostr.Timestamp   `json:"created_at"`
-		Repository  string            `json:"repository"`
-		Commit      string            `json:"commit"`
-		WorkflowRun string            `json:"workflow_run"`
-		Job         string            `json:"job"`
-		Secrets     map[string]string `json:"secrets"`
-	}{coordinator, ev.CreatedAt, repository, commit, run, job, values})
+	header, err := json.Marshal(struct {
+		Coordinator string          `json:"coordinator"`
+		CreatedAt   nostr.Timestamp `json:"created_at"`
+		Repository  string          `json:"repository"`
+		Commit      string          `json:"commit"`
+		WorkflowRun string          `json:"workflow_run"`
+		Job         string          `json:"job"`
+	}{coordinator, ev.CreatedAt, repository, commit, run, job})
+	if err != nil {
+		return err
+	}
+	data, err := encodeGrantSecrets(header, values)
 	if err != nil {
 		return err
 	}
 	defer clear(data)
-	if len(data) > 65535 {
-		return fmt.Errorf("allocation plaintext exceeds protocol limit")
-	}
+	// The pinned NIP-44 API takes a string; its internal copy cannot be
+	// wiped here. Keep our values and serialization buffer mutable.
 	ciphertext, err := nip44.Encrypt(string(data), conv)
 	if err != nil {
 		return err
@@ -283,6 +286,79 @@ func encryptSecrets(ev *nostr.Event, recipient, coordinator, repository, commit,
 	ev.Content = ciphertext
 	ev.Tags = append(ev.Tags, nostr.Tag{"sender", sender.Hex()}, nostr.Tag{"recipient", recipient}, nostr.Tag{"encryption", "nip44-v2"})
 	return nil
+}
+
+// encodeGrantSecrets appends the secret object into one bounded buffer,
+// so a grow operation never leaves a superseded plaintext copy behind.
+func encodeGrantSecrets(header []byte, values map[string][]byte) (result []byte, err error) {
+	const field = `,"secrets":{`
+	const hex = "0123456789abcdef"
+	data := make([]byte, 0, 65535)
+	defer func() {
+		if err != nil {
+			clear(data)
+		}
+	}()
+	tooLarge := fmt.Errorf("allocation plaintext exceeds protocol limit")
+	if len(header)+len(field)+2 > cap(data) {
+		return nil, tooLarge
+	}
+	data = append(data, header[:len(header)-1]...)
+	data = append(data, field...)
+	for i, name := range slices.Sorted(maps.Keys(values)) {
+		value := values[name]
+		if !utf8.Valid(value) {
+			return nil, fmt.Errorf("secret contains invalid UTF-8")
+		}
+		nameJSON, _ := json.Marshal(name)
+		if len(data)+len(nameJSON)+4 > cap(data) {
+			return nil, tooLarge
+		}
+		if i > 0 {
+			data = append(data, ',')
+		}
+		data = append(data, nameJSON...)
+		data = append(data, ':', '"')
+		for _, b := range value {
+			n := 1
+			var short byte
+			switch b {
+			case '\b':
+				short = 'b'
+			case '\f':
+				short = 'f'
+			case '\n':
+				short = 'n'
+			case '\r':
+				short = 'r'
+			case '\t':
+				short = 't'
+			case '"', '\\':
+				short = b
+			}
+			if short != 0 {
+				n = 2
+			} else if b < 32 {
+				n = 6
+			}
+			if len(data)+n+3 > cap(data) {
+				return nil, tooLarge
+			}
+			switch n {
+			case 6:
+				data = append(data, '\\', 'u', '0', '0', hex[b>>4], hex[b&15])
+			case 2:
+				data = append(data, '\\', short)
+			default:
+				data = append(data, b)
+			}
+		}
+		if len(data)+3 > cap(data) {
+			return nil, tooLarge
+		}
+		data = append(data, '"')
+	}
+	return append(data, '}', '}'), nil
 }
 
 // BuildCancellation retains the original signed body. The outer cancellation

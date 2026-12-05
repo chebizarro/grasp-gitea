@@ -1,6 +1,7 @@
 package graspci
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"encoding/json"
@@ -8,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -558,5 +560,76 @@ func TestCIBunkerFanoutUsesOneSignedRequest(t *testing.T) {
 		}
 	case <-ctx.Done():
 		t.Fatal("silent relay suppressed the valid response")
+	}
+}
+
+func TestCIBoundScopeRejectsOperatorOverride(t *testing.T) {
+	f, b := newTestBunker(t)
+	s, _ := bunkerFrontier(t, b)
+	bunkerApply(t, s, 1, map[string]string{bunkerSecret: f.url(), "TOKEN": "sealed"})
+	f.mode.Store(1)
+	got, err := s.Release(t.Context(), Trigger{Event: nostr.Event{Kind: 30618}}, []string{"scope"}, []string{"TOKEN"},
+		map[string][]byte{"TOKEN": []byte("operator")}, func(context.Context, Trigger, string) (bool, error) { return true, nil })
+	if got != nil || !errors.Is(err, ErrSecretStartupFailure) || f.decrypts.Load() != 0 {
+		t.Fatal("bound scope allowed an operator override")
+	}
+}
+
+func TestCIPrivateBunkerRequiresProvisionedCredential(t *testing.T) {
+	f, b := newTestBunker(t)
+	credential, _, err := b.enroll(t.Context(), f.url())
+	if err != nil {
+		t.Fatal(err)
+	}
+	b.EstablishedOnly = true
+	if _, _, err := b.enroll(t.Context(), f.url()); !errors.Is(err, ErrSecretStartupFailure) {
+		t.Fatal("private mode allowed pairing without an approved client identity")
+	}
+	if got, _, err := b.enroll(t.Context(), credential); err != nil || got != credential || f.pairings.Load() != 1 {
+		t.Fatalf("provisioned credential was not reused: %v", err)
+	}
+}
+
+func TestCISQLiteResealScrubsLiveFiles(t *testing.T) {
+	f, b := newTestBunker(t)
+	s, path := bunkerFrontier(t, b)
+	bunkerApply(t, s, 1, map[string]string{"TOKEN": "old value"})
+	rows, err := s.Store.SecretFrontier(t.Context(), "scope")
+	if err != nil || len(rows) != 1 {
+		t.Fatal("missing pre-bind ciphertext")
+	}
+	prior := rows[0].Ciphertext
+	if err := s.Store.(*store.ParityCILedger).ScrubCISecretWAL(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	main, err := os.ReadFile(path)
+	if err != nil || !bytes.Contains(main, prior) {
+		t.Fatal("fixture did not put the pre-bind ciphertext in the main database")
+	}
+	bunkerApply(t, s, 2, map[string]string{bunkerSecret: f.url()})
+	for _, file := range []string{path, path + "-wal"} {
+		raw, err := os.ReadFile(file)
+		if err != nil && !(file != path && os.IsNotExist(err)) {
+			t.Fatal(err)
+		}
+		if bytes.Contains(raw, prior) {
+			t.Fatalf("superseded ciphertext remains in %s", filepath.Base(file))
+		}
+		if file != path && len(raw) != 0 {
+			t.Fatal("WAL was not truncated")
+		}
+	}
+}
+
+func TestBunkerResponseChecksTypesAndEscapedAuthURL(t *testing.T) {
+	check := func([]byte) bool { return true }
+	r := bunkerResponse{Result: json.RawMessage(`"valid"`), Error: json.RawMessage(`{"unexpected":"shape"}`)}
+	defer r.clear()
+	if answered, _ := r.outcome(check); answered {
+		t.Fatal("malformed error field became a terminal response")
+	}
+	r = bunkerResponse{Result: json.RawMessage(`"auth_\u0075rl"`)}
+	if answered, refused := r.outcome(check); !answered || !refused {
+		t.Fatal("escaped auth_url was accepted as a result")
 	}
 }

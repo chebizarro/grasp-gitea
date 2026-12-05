@@ -6,10 +6,15 @@ package store
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"slices"
 	"strings"
+	"time"
 )
 
 type CISecretOperation struct {
@@ -69,10 +74,8 @@ func (s *ParityCILedger) applySecretFrontier(ctx context.Context, receipt CISecr
 	}
 	defer tx.Rollback()
 	// SQLiteStore uses sqliteStoreDSN's immediate transaction mode.
-	if !c.sqlite {
-		if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock(hashtextextended($1,0))`, "parity-ci-secret:"+receipt.Coordinate); err != nil {
-			return 0, err
-		}
+	if err := s.lockSecretScope(ctx, tx, receipt.Coordinate); err != nil {
+		return 0, err
 	}
 	if ordinary {
 		var bound bool
@@ -137,6 +140,13 @@ func (s *ParityCILedger) applySecretFrontier(ctx context.Context, receipt CISecr
 	if err := tx.Commit(); err != nil {
 		return 0, err
 	}
+	if c.sqlite && (len(rewrites) > 0 || slices.ContainsFunc(operations, func(op CISecretOperation) bool { return op.Name == "WORKFLOW_SECRETS_DECRYPTION_BUNKER" && !op.Remove })) {
+		// Once committed, scrub superseded WAL frames. This cannot sanitize
+		// snapshots/backups, and a busy reader can prevent truncation.
+		if err := s.ScrubCISecretWAL(context.WithoutCancel(ctx)); err != nil {
+			return applied, err
+		}
+	}
 	return applied, nil
 }
 
@@ -168,4 +178,183 @@ func (s *ParityCILedger) readSecretFrontier(ctx context.Context, q interface {
 	}
 	slices.SortFunc(values, func(a, b CISecretValue) int { return strings.Compare(a.Name, b.Name) })
 	return values, rows.Err()
+}
+
+func (s *ParityCILedger) lockSecretScope(ctx context.Context, tx *sql.Tx, coordinate string) error {
+	if s.claims.sqlite {
+		return nil
+	} // BEGIN IMMEDIATE already owns the writer slot.
+	_, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock(hashtextextended($1,0))`, "parity-ci-secret:"+coordinate)
+	return err
+}
+
+// CISecretRevision fingerprints the ordered encrypted rows, never plaintext.
+// Including the stored representation detects reseals that preserve receipts.
+func CISecretRevision(rows []CISecretValue) string {
+	h := sha256.New()
+	enc := json.NewEncoder(h)
+	for _, row := range rows {
+		_ = enc.Encode(row)
+	}
+	return hex.EncodeToString(h.Sum(nil))
+}
+
+var ErrCINixStaleGrant = errors.New("stale unsent CI secret grant invalidated")
+var ErrCINixSecretSendDenied = errors.New("CI secret grant has no current publication authority")
+
+// PublishNixSecretGrant fences the actual bounded relay send against scope
+// commits. A durable intent precedes I/O: a crash or an ambiguous ACK must
+// not turn a possibly delivered allocation into a fresh executable attempt.
+func (s *ParityCILedger) nixSecretGrant(ctx context.Context, lease ParityCILease, allocation, token string, intent bool, send func() error) error {
+	c := s.claims
+	tx, err := c.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	ok, err := s.lockNixRun(ctx, tx, lease, true)
+	if err != nil {
+		return err
+	}
+	if !ok {
+		return ErrCINixSecretSendDenied
+	}
+	var coordinate, revision, job, firstToken string
+	var firstFence int64
+	var possiblySent int
+	var acknowledged bool
+	err = tx.QueryRowContext(ctx, c.query(`SELECT r.coordinate,g.revision,a.job_id,g.possibly_sent,g.first_token,g.first_fence,a.acknowledged_at IS NOT NULL
+ FROM ci_nix_secret_grants g JOIN ci_allocations a ON a.allocation_id=g.allocation_id
+ JOIN ci_runs r ON r.run_id=a.run_id
+ WHERE g.allocation_id=$1 AND a.run_id=$2 AND a.accepted_result_id IS NULL AND a.cancellation_state='none'`), allocation, lease.RunID).Scan(&coordinate, &revision, &job, &possiblySent, &firstToken, &firstFence, &acknowledged)
+	if errors.Is(err, sql.ErrNoRows) || acknowledged {
+		return ErrCINixSecretSendDenied
+	}
+	if err != nil {
+		return err
+	}
+	if err = s.lockSecretScope(ctx, tx, coordinate); err != nil {
+		return err
+	}
+	rows, err := s.readSecretFrontier(ctx, tx, coordinate)
+	if err != nil {
+		return err
+	}
+	ours := token != "" && firstToken == token && firstFence == lease.Fence
+	if revision != CISecretRevision(rows) {
+		if possiblySent != 0 && !ours {
+			return ErrCINixSecretSendDenied
+		}
+		if _, err = tx.ExecContext(ctx, c.query(`DELETE FROM ci_nix_secret_grants WHERE allocation_id=$1`), allocation); err != nil {
+			return err
+		}
+		if _, err = tx.ExecContext(ctx, c.query(`DELETE FROM ci_allocations WHERE allocation_id=$1`), allocation); err != nil {
+			return err
+		}
+		if _, err = tx.ExecContext(ctx, c.query(`DELETE FROM ci_groups WHERE run_id=$1 AND job_id=$2`), lease.RunID, job); err != nil {
+			return err
+		}
+		ok, err := ciChanged(tx.ExecContext(ctx, c.query(`UPDATE ci_jobs SET state='pending' WHERE run_id=$1 AND job_id=$2 AND state='allocated'`), lease.RunID, job))
+		if err != nil {
+			return err
+		}
+		if !ok {
+			return ErrCINixSecretSendDenied
+		}
+		if err = tx.Commit(); err != nil {
+			return err
+		}
+		return ErrCINixStaleGrant
+	}
+	if intent {
+		if firstToken != "" && firstFence == lease.Fence {
+			return ErrCINixSecretSendDenied
+		}
+		if possiblySent != 0 {
+			return nil
+		}
+		if _, err = tx.ExecContext(ctx, c.query(`UPDATE ci_nix_secret_grants SET possibly_sent=1,first_token=$2,first_fence=$3 WHERE allocation_id=$1`), allocation, token, lease.Fence); err != nil {
+			return err
+		}
+		return tx.Commit()
+	}
+	if err = ctx.Err(); err != nil {
+		return err
+	}
+	if send == nil {
+		return nil
+	}
+	return send() // Scope lock remains held until the bounded send returns.
+}
+
+func (s *ParityCILedger) CheckNixSecretGrant(ctx context.Context, lease ParityCILease, allocation string) error {
+	return s.nixSecretGrant(ctx, lease, allocation, "", false, nil)
+}
+
+func (s *ParityCILedger) PublishNixSecretGrant(ctx context.Context, lease ParityCILease, allocation string, send func() error) error {
+	token := rand.Text()
+	if err := s.nixSecretGrant(ctx, lease, allocation, token, true, nil); err != nil {
+		return err
+	}
+	attempted := false
+	err := s.nixSecretGrant(ctx, lease, allocation, token, false, func() error {
+		attempted = true
+		return send()
+	})
+	// Only the owner of this launch token can prove it did not enter the
+	// wire callback. A dead process leaves the conservative durable intent.
+	cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Second)
+	defer cancel()
+	c := s.claims
+	if attempted {
+		_, _ = c.db.ExecContext(cleanup, c.query(`UPDATE ci_nix_secret_grants SET first_token='',first_fence=0 WHERE allocation_id=$1 AND first_token=$2`), allocation, token)
+	} else {
+		tx, beginErr := c.db.BeginTx(cleanup, nil)
+		if beginErr == nil {
+			defer tx.Rollback()
+			if owned, _ := s.lockNixRun(cleanup, tx, lease, true); owned {
+				if _, clearErr := tx.ExecContext(cleanup, c.query(`UPDATE ci_nix_secret_grants SET possibly_sent=0,first_token='',first_fence=0 WHERE allocation_id=$1 AND first_token=$2`), allocation, token); clearErr == nil {
+					_ = tx.Commit()
+				}
+			}
+		}
+	}
+	return err
+}
+
+func (s *ParityCILedger) MarkNixSecretStartupFailure(ctx context.Context, lease ParityCILease) error {
+	c := s.claims
+	tx, err := c.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	ok, err := s.lockNixRun(ctx, tx, lease, true)
+	if err != nil {
+		return err
+	}
+	if !ok {
+		return ErrCINixSecretSendDenied
+	}
+	set := `json_set(binding_doc,char(36)||'.nix_secret_startup_failure',json('true'))`
+	if !c.sqlite {
+		set = `jsonb_set(binding_doc::jsonb,'{nix_secret_startup_failure}','true'::jsonb)::text`
+	}
+	if _, err = tx.ExecContext(ctx, c.query(`UPDATE ci_runs SET binding_doc=`+set+` WHERE run_id=$1`), lease.RunID); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func (s *ParityCILedger) ScrubCISecretWAL(ctx context.Context) error {
+	if !s.claims.sqlite {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	var busy, frames, copied int
+	if err := s.claims.db.QueryRowContext(ctx, "PRAGMA wal_checkpoint(TRUNCATE)").Scan(&busy, &frames, &copied); err != nil || busy != 0 {
+		return errors.New("CI secret SQLite WAL truncation incomplete")
+	}
+	return nil
 }

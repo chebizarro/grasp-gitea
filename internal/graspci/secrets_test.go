@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -221,5 +222,113 @@ func TestCISecretAdvertisementOnlyNamesReadyInbox(t *testing.T) {
 		if row.Name == "TOKEN" && !strings.HasPrefix(row.KeyID, sealedKeyPrefix) {
 			t.Fatal("live binding did not seal previously accepted value")
 		}
+	}
+}
+
+func TestCIBunkerEnrollmentReplayAndBudgets(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	inbox := SecretInbox{ads: map[string]secretAdvertisement{"ad": {}}}
+	start := time.Unix(1730000000, 0)
+	refused := ErrSecretStartupFailure
+	began, finish := make(chan struct{}), make(chan struct{})
+	results := make(chan error, 2)
+	var calls atomic.Int32
+	id := nostr.ID{1}
+	go func() {
+		_, err := inbox.enroll(ctx, id, "ad", "scope", start, func() (int, error) {
+			calls.Add(1)
+			close(began)
+			<-finish
+			return 0, refused
+		})
+		results <- err
+	}()
+	select {
+	case <-began:
+	case <-ctx.Done():
+		t.Fatal("enrollment did not start")
+	}
+	never := func() (int, error) { calls.Add(1); return 0, refused }
+	go func() { _, err := inbox.enroll(ctx, id, "ad", "scope", start, never); results <- err }()
+	if _, err := inbox.enroll(ctx, nostr.ID{2}, "ad", "scope", start, never); !errors.Is(err, ErrInvalidSecretUpdate) {
+		t.Fatal("second in-flight pairing for one scope")
+	}
+	close(finish)
+	for range 2 {
+		select {
+		case err := <-results:
+			if !errors.Is(err, refused) {
+				t.Fatal(err)
+			}
+		case <-ctx.Done():
+			t.Fatal("replay did not coalesce")
+		}
+	}
+	if _, err := inbox.enroll(ctx, id, "ad", "scope", start.Add(2*time.Minute), never); !errors.Is(err, refused) || calls.Load() != 1 {
+		t.Fatal("failed event was allowed to pair again")
+	}
+	if _, err := inbox.enroll(ctx, nostr.ID{2}, "ad", "scope", start, never); !errors.Is(err, refused) {
+		t.Fatal(err)
+	}
+	if _, err := inbox.enroll(ctx, nostr.ID{3}, "ad", "scope", start, never); !errors.Is(err, ErrInvalidSecretUpdate) || calls.Load() != 2 {
+		t.Fatal("per-scope budget did not cap pairing")
+	}
+	active := make(chan struct{}, 4)
+	done := make(chan struct{}, 4)
+	for i := range 4 {
+		go func() {
+			_, _ = inbox.enroll(ctx, nostr.ID{10 + byte(i)}, "ad", string(rune('A'+i)), start, func() (int, error) {
+				active <- struct{}{}
+				<-ctx.Done()
+				return 0, refused
+			})
+			done <- struct{}{}
+		}()
+	}
+	for range 4 {
+		select {
+		case <-active:
+		case <-ctx.Done():
+			t.Fatal("fixture failed to fill enrollment budget")
+		}
+	}
+	if _, err := inbox.enroll(ctx, nostr.ID{20}, "ad", "overflow", start, never); !errors.Is(err, ErrInvalidSecretUpdate) || calls.Load() != 2 {
+		t.Fatal("global budget did not cap pairing")
+	}
+	cancel()
+	for range 4 {
+		<-done
+	}
+	now := start.Add(3 * time.Minute)
+	for i := range 16 {
+		if _, err := inbox.enroll(t.Context(), nostr.ID{30 + byte(i)}, "ad", string(rune('A'+i)), now, never); !errors.Is(err, refused) {
+			t.Fatalf("rate budget unexpectedly refused enrollment %d: %v", i, err)
+		}
+	}
+	if _, err := inbox.enroll(t.Context(), nostr.ID{100}, "ad", "global-rate", now, never); !errors.Is(err, ErrInvalidSecretUpdate) || calls.Load() != 18 {
+		t.Fatal("global rate budget did not cap sequential pairing")
+	}
+}
+
+func TestCIExpiredAdvertisementDoesNotFreeLiveEnrollmentBudget(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	start := time.Unix(1730000000, 0)
+	active := &enrollment{scope: "scope", ad: "old", expired: true, started: start, done: make(chan struct{})}
+	inbox := SecretInbox{
+		ads:         map[string]secretAdvertisement{"new": {}},
+		enrollments: map[nostr.ID]*enrollment{{1}: active},
+	}
+	never := func() (int, error) { t.Error("still in-flight enrollment stopped counting"); return 0, nil }
+	if _, err := inbox.enroll(ctx, nostr.ID{2}, "new", "scope", start.Add(2*time.Minute), never); !errors.Is(err, ErrInvalidSecretUpdate) {
+		t.Fatal("concurrent enrollment admitted")
+	}
+	close(active.done)
+	if _, err := inbox.enroll(ctx, nostr.ID{3}, "new", "scope", start.Add(2*time.Minute), func() (int, error) { return 1, nil }); err != nil {
+		t.Fatal(err)
+	}
+	if _, found := inbox.enrollments[nostr.ID{1}]; found {
+		t.Fatal("finished expired entry was not pruned")
 	}
 }

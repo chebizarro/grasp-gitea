@@ -139,6 +139,11 @@ func TestDurableSignetSignerResumesPersistedClientKey(t *testing.T) {
 	if len(calls) != 2 {
 		t.Fatalf("expected 2 connects, got %d", len(calls))
 	}
+	clientKey, err := nostr.SecretKeyFromHex(firstClientKey)
+	if err != nil || s2.ClientPublicKey() != clientKey.Public() || s2.ClientPublicKey() != s1.ClientPublicKey() {
+		t.Fatal("active bridge client public identity does not match its persisted key")
+	}
+	clear(clientKey[:])
 	if calls[1].clientKey != firstClientKey {
 		t.Fatalf("restart must reuse the authorized client key: %s != %s", calls[1].clientKey, firstClientKey)
 	}

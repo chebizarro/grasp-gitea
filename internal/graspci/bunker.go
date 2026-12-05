@@ -4,6 +4,7 @@
 package graspci
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
@@ -27,10 +28,11 @@ import (
 // SecretBunker uses guarded relay sessions and only the NIP-46 methods
 // needed for enrollment and scope-key release.
 type SecretBunker struct {
-	Connect      func(context.Context, string, relay.AuthSigner) (*relay.Session, error)
-	PermitClient func(nostr.SecretKey) bool
-	PermitUser   func(nostr.PubKey) bool
-	Now          func() nostr.Timestamp
+	EstablishedOnly bool
+	Connect         func(context.Context, string, relay.AuthSigner) (*relay.Session, error)
+	PermitClient    func(nostr.SecretKey) bool
+	PermitUser      func(nostr.PubKey) bool
+	Now             func() nostr.Timestamp
 }
 
 type bunkerConnection struct {
@@ -185,6 +187,9 @@ func (b *SecretBunker) enroll(ctx context.Context, raw string) (string, nostr.Pu
 		return "", nostr.PubKey{}, err
 	}
 	defer clear(c.client[:])
+	if b == nil || (b.EstablishedOnly && c.pairing) {
+		return "", nostr.PubKey{}, ErrSecretStartupFailure
+	}
 	durable, err := c.credential()
 	if err != nil {
 		return "", nostr.PubKey{}, err
@@ -192,15 +197,15 @@ func (b *SecretBunker) enroll(ctx context.Context, raw string) (string, nostr.Pu
 	var user nostr.PubKey
 	err = b.session(ctx, &c, func(rpc bunkerRPC) error {
 		if c.pairing {
-			err := rpc("connect", []string{c.remote.Hex(), c.secret, "get_public_key,nip44_decrypt", `{"name":"GRASP CI secrets"}`}, func(ack string) bool {
-				return ack == "ack" || (c.secret != "" && ack == c.secret)
+			err := rpc("connect", []string{c.remote.Hex(), c.secret, "get_public_key,nip44_decrypt", `{"name":"GRASP CI secrets"}`}, func(ack []byte) bool {
+				return bytes.Equal(ack, []byte("ack")) || (c.secret != "" && bytes.Equal(ack, []byte(c.secret)))
 			})
 			if err != nil {
 				return ErrSecretStartupFailure
 			}
 		}
-		err := rpc("get_public_key", []string{}, func(result string) bool {
-			pk, err := bunkerPubkey(result)
+		err := rpc("get_public_key", []string{}, func(result []byte) bool {
+			pk, err := bunkerPubkey(string(result))
 			if err != nil || pk == c.client.Public() || (b.PermitUser != nil && !b.PermitUser(pk)) {
 				return false
 			}
@@ -217,7 +222,7 @@ func (b *SecretBunker) enroll(ctx context.Context, raw string) (string, nostr.Pu
 
 // accept validates a successful result on the caller goroutine. A refusal
 // is terminal; a malformed result on one relay need not discard another path.
-type bunkerRPC func(method string, params []string, accept func(string) bool) error
+type bunkerRPC func(method string, params []string, accept func([]byte) bool) error
 
 func (b *SecretBunker) session(ctx context.Context, c *bunkerConnection, run func(bunkerRPC) error) error {
 	if b == nil || c.client.Public() == c.remote || (b.PermitClient != nil && !b.PermitClient(c.client)) {
@@ -238,7 +243,7 @@ func (b *SecretBunker) session(ctx context.Context, c *bunkerConnection, run fun
 		return ErrSecretStartupFailure
 	}
 	defer clear(key[:])
-	return run(func(method string, params []string, accept func(string) bool) error {
+	return run(func(method string, params []string, accept func([]byte) bool) error {
 		now := b.Now
 		if now == nil {
 			now = nostr.Now
@@ -263,16 +268,28 @@ func (b *SecretBunker) session(ctx context.Context, c *bunkerConnection, run fun
 		// Fan out the same signed event and request ID, never distinct
 		// unwrap calls. Each path subscribes through EOSE before it sends.
 		callCtx, endCall := context.WithTimeout(ctx, 20*time.Second)
-		replies := make(chan *nip46.Response, len(c.relays))
+		replies := make(chan *bunkerResponse, len(c.relays))
 		acks := make(chan bool, len(c.relays))
 		var attempts sync.WaitGroup
 		// All paths race independently. Once acknowledged and answered,
 		// cancel unfinished paths without waiting for their deadlines.
-		defer func() { endCall(); attempts.Wait() }()
-		emit := func(response *nip46.Response) {
+		defer func() {
+			endCall()
+			attempts.Wait()
+			close(replies)
+			for response := range replies {
+				if response != nil {
+					response.clear()
+				}
+			}
+		}()
+		emit := func(response *bunkerResponse) {
 			select {
 			case replies <- response:
 			case <-callCtx.Done():
+				if response != nil {
+					response.clear()
+				}
 			}
 		}
 		for _, ep := range c.relays {
@@ -304,9 +321,9 @@ func (b *SecretBunker) session(ctx context.Context, c *bunkerConnection, run fun
 				<-published
 			})
 		}
-		var first *nip46.Response
+		var answered, refused bool
 		acknowledged := false
-		for sending, receiving := len(c.relays), len(c.relays); (acknowledged || sending > 0) && (first != nil || receiving > 0); {
+		for sending, receiving := len(c.relays), len(c.relays); (acknowledged || sending > 0) && (answered || receiving > 0); {
 			select {
 			case <-callCtx.Done():
 				return ErrSecretStartupFailure
@@ -316,12 +333,15 @@ func (b *SecretBunker) session(ctx context.Context, c *bunkerConnection, run fun
 			case response := <-replies:
 				if response == nil {
 					receiving--
-				} else if first == nil && (response.Error != "" || response.Result == "auth_url" || accept(response.Result)) {
-					first = response
+				} else {
+					if !answered {
+						answered, refused = response.outcome(accept)
+					}
+					response.clear()
 				}
 			}
-			if acknowledged && first != nil {
-				if callCtx.Err() != nil || first.Error != "" || first.Result == "" || first.Result == "auth_url" {
+			if acknowledged && answered {
+				if callCtx.Err() != nil || refused {
 					return ErrSecretStartupFailure
 				}
 				return nil
@@ -331,7 +351,45 @@ func (b *SecretBunker) session(ctx context.Context, c *bunkerConnection, run fun
 	})
 }
 
-func bunkerReplies(ctx context.Context, sub *relay.Subscription, id string, key [32]byte, emit func(*nip46.Response)) {
+type bunkerResponse struct {
+	ID     string          `json:"id"`
+	Result json.RawMessage `json:"result"`
+	Error  json.RawMessage `json:"error"`
+}
+
+func (r *bunkerResponse) clear() { clear(r.Result); clear(r.Error) }
+func validBunkerResponseField(field []byte) bool {
+	return len(field) == 0 || bytes.Equal(field, []byte("null")) || (len(field) >= 2 && field[0] == '"' && field[len(field)-1] == '"')
+}
+
+func (r *bunkerResponse) outcome(check func([]byte) bool) (answered, refused bool) {
+	if !validBunkerResponseField(r.Error) || !validBunkerResponseField(r.Result) {
+		return false, false
+	}
+	if len(r.Error) > 0 && !bytes.Equal(r.Error, []byte(`""`)) && !bytes.Equal(r.Error, []byte("null")) {
+		return true, true
+	}
+	if len(r.Result) < 3 || r.Result[0] != '"' {
+		return false, false
+	}
+	value := r.Result[1 : len(r.Result)-1]
+	if bytes.ContainsRune(value, '\\') {
+		// The standard decoder requires a string for escaped JSON. Typical
+		// hex keys stay on the mutable fast path.
+		var decoded string
+		if json.Unmarshal(r.Result, &decoded) != nil {
+			return false, false
+		}
+		value = []byte(decoded)
+		defer clear(value)
+	}
+	if bytes.Equal(value, []byte("auth_url")) {
+		return true, true
+	}
+	return check(value), false
+}
+
+func bunkerReplies(ctx context.Context, sub *relay.Subscription, id string, key [32]byte, emit func(*bunkerResponse)) {
 	defer clear(key[:])
 	for {
 		frame, err := sub.Next(ctx)
@@ -349,10 +407,16 @@ func bunkerReplies(ctx context.Context, sub *relay.Subscription, id string, key 
 			if err != nil {
 				continue
 			}
-			var response nip46.Response
-			if json.Unmarshal([]byte(plain), &response) == nil && response.ID == id &&
-				(response.Result != "" || response.Error != "") {
+			// NIP-44 returns an immutable string; wipe every owned JSON
+			// buffer and every parsed result, including rejected replies.
+			raw := []byte(plain)
+			var response bunkerResponse
+			err = json.Unmarshal(raw, &response)
+			clear(raw)
+			if err == nil && response.ID == id {
 				emit(&response)
+			} else {
+				response.clear()
 			}
 		}
 	}

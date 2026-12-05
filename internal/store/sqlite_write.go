@@ -35,5 +35,7 @@ func sqliteStoreDSN(path string) (string, error) {
 	// handler waits for competing writers here, not on a WAL snapshot upgrade
 	// that can never succeed. Keep pooled stand-alone WAL reads concurrent.
 	options.Set("_txlock", "immediate")
+	// Apply per connection: deleted/replaced secret-frontier cells must be zeroed.
+	options.Set("_secure_delete", "on")
 	return name + "?" + options.Encode(), nil
 }

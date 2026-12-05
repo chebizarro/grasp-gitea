@@ -4,10 +4,12 @@
 package store
 
 import (
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/mattn/go-sqlite3"
 )
@@ -104,5 +106,97 @@ func TestCISecretResealCrashRecovery(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestNixSecretGrantInvalidatedAcrossLeaseChange(t *testing.T) {
+	t.Run("recovered", func(t *testing.T) { testNixSecretGrantInvalidated(t, false) })
+	t.Run("binding wins before the first wire write", func(t *testing.T) { testNixSecretGrantInvalidated(t, true) })
+}
+
+func testNixSecretGrantInvalidated(t *testing.T, ownIntent bool) {
+	ctx := t.Context()
+	path := filepath.Join(t.TempDir(), "stale.db")
+	db, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { db.Close() }()
+	l, err := db.ParityCILedger("fixture")
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := ParityCIRun{RunID: "run", ClaimKey: "run", Coordinate: "scope", Backend: "nix", Family: "nix", Binding: "{}", Plan: "{}"}
+	if ok, err := l.QueueNixWithGraph(ctx, r, nil, nil, []string{"job"}, nil); err != nil || !ok {
+		t.Fatalf("queue: %v %v", ok, err)
+	}
+	lease, ok, err := l.Claim(ctx, "run", 0, time.Minute)
+	if err != nil || !ok {
+		t.Fatalf("claim: %v %v", ok, err)
+	}
+	receipt := CISecretReceipt{"scope", "ordinary", "owner", "ad", 1}
+	if _, err = l.ApplyOrdinarySecretFrontier(ctx, receipt, []CISecretOperation{{Name: "TOKEN", KeyID: "ordinary", Ciphertext: []byte{1}}}); err != nil {
+		t.Fatal(err)
+	}
+	rows, err := l.SecretFrontier(ctx, "scope")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = db.db.ExecContext(ctx, `UPDATE ci_jobs SET state='allocated' WHERE job_id='job';
+ INSERT INTO ci_allocations(allocation_id,run_id,job_id,attempt,provider,advertisement_id,raw_advertisement,raw_allocation,inbox_relays,result_relays,start_deadline,cancellation_state,capacity_reserved) VALUES('old','run','job',1,'provider','offer',X'00',X'00','[]','[]',1,'none',1)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = db.db.ExecContext(ctx, `INSERT INTO ci_nix_secret_grants(allocation_id,revision) VALUES('old',?)`, CISecretRevision(rows)); err != nil {
+		t.Fatal(err)
+	}
+	const token = "first-launch"
+	if ownIntent {
+		if err = l.nixSecretGrant(ctx, lease, "old", token, true, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	receipt.CreatedAt, receipt.EventID = 2, "binding"
+	if _, err = l.ApplySealedSecretFrontier(ctx, receipt, []CISecretOperation{{Name: "WORKFLOW_SECRETS_DECRYPTION_BUNKER", KeyID: "binding", Ciphertext: []byte{2}}},
+		rows, []CISecretOperation{{Name: "TOKEN", KeyID: "sealed", Ciphertext: []byte{3}}}); err != nil {
+		t.Fatal(err)
+	}
+	send := func() error { t.Error("stale secret grant reached the wire"); return nil }
+	if ownIntent {
+		err = l.nixSecretGrant(ctx, lease, "old", token, false, send)
+	} else {
+		if err = l.ReleaseNixLease(ctx, lease); err != nil {
+			t.Fatal(err)
+		}
+		if err = db.Close(); err != nil {
+			t.Fatal(err)
+		}
+		db, err = Open(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		l, err = db.ParityCILedger("fixture")
+		if err != nil {
+			t.Fatal(err)
+		}
+		lease, ok, err = l.Recover(ctx, "run", lease.Revision, time.Minute)
+		if err != nil || !ok {
+			t.Fatalf("recover: %v %v", ok, err)
+		}
+		if ok, err := l.ResumeNixRun(ctx, lease); err != nil || !ok {
+			t.Fatalf("resume: %v %v", ok, err)
+		}
+
+		err = l.PublishNixSecretGrant(ctx, lease, "old", send)
+	}
+	if !errors.Is(err, ErrCINixStaleGrant) {
+		t.Fatalf("unsent grant not invalidated: %v", err)
+	}
+
+	jobs, err := l.NixJobs(ctx, "run")
+	if err != nil || len(jobs) != 1 || jobs[0].State != "pending" {
+		t.Fatalf("fresh release cannot resume: %v", err)
+	}
+	if allocations, err := l.NixAllocations(ctx, "run"); err != nil || len(allocations) != 0 {
+		t.Fatal("stale grant or its reservation survived")
 	}
 }

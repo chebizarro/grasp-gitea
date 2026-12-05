@@ -72,9 +72,34 @@ func (d NixAttemptDriver) Drive(ctx context.Context, lease store.ParityCILease, 
 		}
 		previous = &p
 	}
+	var envelope nostr.Event
+	if err := json.Unmarshal(a.Raw, &envelope); err != nil {
+		return err
+	}
+	secretBearing := envelope.Content != "" || tagValue(envelope, "secret") != ""
+	check := func(ctx context.Context, latest store.ParityCILease) error {
+		if !secretBearing || row.Acknowledged {
+			return nil
+		}
+		err := d.Ledger.CheckNixSecretGrant(ctx, latest, row.ID)
+		if errors.Is(err, store.ErrCINixStaleGrant) {
+			if d.Wake != nil {
+				d.Wake()
+			}
+			return ErrNixObservationLease
+		}
+		return err
+	}
+	latest, _, err := current(ctx)
+	if err != nil {
+		return err
+	}
+	if err = check(ctx, latest); err != nil && !errors.Is(err, store.ErrCINixSecretSendDenied) {
+		return err
+	}
 	delivery := nixprovider.Delivery{Dialer: d.Dialer, ObserverError: d.InvalidEvidence,
 		MayPublish: func(ctx context.Context) (bool, error) {
-			_, state, err := current(ctx)
+			latest, state, err := current(ctx)
 			if err != nil || state != "active" && state != "interrupted" {
 				return false, err
 			}
@@ -82,9 +107,21 @@ func (d NixAttemptDriver) Drive(ctx context.Context, lease store.ParityCILease, 
 			if err != nil || !allowed {
 				return false, err
 			}
+			if err := check(ctx, latest); err != nil {
+				if errors.Is(err, store.ErrCINixSecretSendDenied) {
+					return false, nil
+				}
+				return false, err
+			}
 			return d.Authorize(ctx, row)
 		},
 		Receipt: func(ctx context.Context, endpoint string, frame relay.Frame, err error) error {
+			if errors.Is(err, store.ErrCINixStaleGrant) {
+				if d.Wake != nil {
+					d.Wake()
+				}
+				return ErrNixObservationLease
+			}
 			if err != nil || !frame.OK {
 				return nil
 			}
@@ -153,6 +190,22 @@ func (d NixAttemptDriver) Drive(ctx context.Context, lease store.ParityCILease, 
 			}
 			return true, e.Terminal, nil
 		},
+	}
+	if secretBearing {
+		delivery.PublishFence = func(ctx context.Context, write func() error) error {
+			latest, _, err := current(ctx)
+			if err != nil {
+				return err
+			}
+			allowed, err := d.Authorize(ctx, row)
+			if err != nil {
+				return err
+			}
+			if !allowed {
+				return store.ErrCINixSecretSendDenied
+			}
+			return d.Ledger.PublishNixSecretGrant(ctx, latest, row.ID, write)
+		}
 	}
 	return delivery.Run(ctx, a, row.Acknowledged)
 }

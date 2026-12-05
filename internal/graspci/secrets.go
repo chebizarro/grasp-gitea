@@ -148,7 +148,7 @@ type sealedValue struct {
 	Ciphertext string    `json:"ciphertext"`
 }
 
-func sealNIP44(target nostr.PubKey, value string) (string, string, error) {
+func sealNIP44(target nostr.PubKey, value []byte) (string, string, error) {
 	ephemeral := nostr.Generate()
 	defer clear(ephemeral[:])
 	key, err := nip44.GenerateConversationKey(target, ephemeral)
@@ -156,7 +156,8 @@ func sealNIP44(target nostr.PubKey, value string) (string, string, error) {
 		return "", "", ErrSecretStartupFailure
 	}
 	defer clear(key[:])
-	ct, err := nip44.Encrypt(value, key)
+	// The NIP-44 library requires string input; that internal copy is not wipeable here.
+	ct, err := nip44.Encrypt(string(value), key)
 	if err != nil {
 		return "", "", ErrSecretStartupFailure
 	}
@@ -169,7 +170,7 @@ func newScopeSeal(user nostr.PubKey) (scopeSeal, error) {
 	var raw [64]byte
 	defer clear(raw[:])
 	hex.Encode(raw[:], key[:])
-	from, ct, err := sealNIP44(user, string(raw[:]))
+	from, ct, err := sealNIP44(user, raw[:])
 	return scopeSeal{Public: key.Public().Hex(), User: user.Hex(), Ephemeral: from, Ciphertext: ct}, err
 }
 
@@ -188,17 +189,16 @@ func (b *SecretBunker) unwrap(ctx context.Context, credential string, k scopeSea
 		return ErrSecretStartupFailure
 	}
 	defer clear(c.client[:])
-	if c.pairing {
+	user, err := bunkerPubkey(k.User)
+	if b == nil || c.pairing || err != nil || user == c.client.Public() || (b.PermitUser != nil && !b.PermitUser(user)) {
 		return ErrSecretStartupFailure
 	}
 	err = b.session(ctx, &c, func(rpc bunkerRPC) error {
-		err := rpc("nip44_decrypt", []string{k.Ephemeral, k.Ciphertext}, func(result string) bool {
+		err := rpc("nip44_decrypt", []string{k.Ephemeral, k.Ciphertext}, func(result []byte) bool {
 			if len(result) != 64 {
 				return false
 			}
-			raw := []byte(result)
-			defer clear(raw)
-			if _, err := hex.Decode(key[:], raw); err != nil || !validBunkerScalar(*key) || key.Public().Hex() != k.Public {
+			if _, err := hex.Decode(key[:], result); err != nil || !validBunkerScalar(*key) || key.Public().Hex() != k.Public {
 				clear(key[:])
 				return false
 			}
@@ -236,7 +236,7 @@ func (r *SecretKeyring) openSecretJSON(row store.CISecretValue, out any) error {
 	return nil
 }
 
-func (r *SecretKeyring) writeSealed(receipt store.CISecretReceipt, name, value string, k scopeSeal) (store.CISecretOperation, error) {
+func (r *SecretKeyring) writeSealed(receipt store.CISecretReceipt, name string, value []byte, k scopeSeal) (store.CISecretOperation, error) {
 	pub, err := bunkerPubkey(k.Public)
 	if err != nil {
 		return store.CISecretOperation{}, err
@@ -262,6 +262,7 @@ func (v sealedValue) open(key nostr.SecretKey) ([]byte, error) {
 		return nil, ErrSecretStartupFailure
 	}
 	defer clear(shared[:])
+	// NIP-44 returns an immutable string. The caller owns the mutable copy.
 	plain, err := nip44.Decrypt(v.Ciphertext, shared)
 	if err != nil {
 		return nil, ErrSecretStartupFailure
@@ -275,6 +276,10 @@ func (s SecretFrontier) readBinding(row store.CISecretValue) (scopeBinding, erro
 		return b, nil
 	}
 	if s.Bunker == nil || strings.HasPrefix(row.KeyID, sealedKeyPrefix) || s.Keys.openSecretJSON(row, &b) != nil || b.Credential == "" || !b.Key.valid() {
+		return scopeBinding{}, ErrSecretStartupFailure
+	}
+	user, err := bunkerPubkey(b.Key.User)
+	if err != nil || (s.Bunker.PermitUser != nil && !s.Bunker.PermitUser(user)) {
 		return scopeBinding{}, ErrSecretStartupFailure
 	}
 	return b, nil
@@ -363,7 +368,9 @@ func (s SecretFrontier) prepareUpdate(ctx context.Context, receipt store.CISecre
 			ops = append(ops, s.Keys.encodeSecret(receipt, name, plain, false))
 			clear(plain)
 		} else {
-			op, err := s.Keys.writeSealed(receipt, name, value, current.Key)
+			plain := []byte(value) // Wire JSON decoding exposes its inputs as strings.
+			op, err := s.Keys.writeSealed(receipt, name, plain, current.Key)
+			clear(plain)
 			if err != nil {
 				return nil, nil, err
 			}
@@ -407,7 +414,7 @@ func (s SecretFrontier) reseal(ctx context.Context, snapshot []store.CISecretVal
 		if err != nil {
 			return nil, ErrSecretStartupFailure
 		}
-		op, err := s.Keys.writeSealed(row.CISecretReceipt, row.Name, string(value), current)
+		op, err := s.Keys.writeSealed(row.CISecretReceipt, row.Name, value, current)
 		clear(value)
 		if err != nil {
 			return nil, err
@@ -422,8 +429,9 @@ func (s SecretFrontier) reseal(ctx context.Context, snapshot []store.CISecretVal
 // A failed unwrap or changed sealing generation cannot trigger another RPC.
 // The owner must Close on every exit, including cancellation and lease loss.
 type RunSecretKeys struct {
-	scopes map[string]*runScopeKey
-	closed bool
+	scopes    map[string]*runScopeKey
+	revisions map[string]string
+	closed    bool
 }
 
 type runScopeKey struct {
@@ -436,6 +444,7 @@ func (keys *RunSecretKeys) Close() {
 		clear(k.secret[:])
 	}
 	clear(keys.scopes)
+	clear(keys.revisions)
 	keys.closed = true
 }
 
@@ -473,6 +482,13 @@ func (s SecretFrontier) releaseScope(ctx context.Context, keys *RunSecretKeys, c
 			return err
 		}
 		break
+	}
+	if binding.Credential != "" {
+		for _, name := range names {
+			if len(operator[name]) != 0 {
+				return ErrSecretStartupFailure
+			}
+		}
 	}
 	var key *runScopeKey
 	for _, row := range frontier {
@@ -545,6 +561,10 @@ func (s SecretFrontier) ReleaseForRun(ctx context.Context, keys *RunSecretKeys, 
 			cleanup()
 			return nil, ErrSecretStartupFailure
 		}
+		if keys.revisions == nil {
+			keys.revisions = make(map[string]string)
+		}
+		keys.revisions[scope] = store.CISecretRevision(frontier)
 		if err := s.releaseScope(ctx, keys, scope, frontier, names, values, operator); err != nil {
 			cleanup()
 			return nil, ErrSecretStartupFailure
@@ -572,6 +592,13 @@ func (s SecretFrontier) ReleaseForRun(ctx context.Context, keys *RunSecretKeys, 
 func (s SecretFrontier) AcceptUpdate(ctx context.Context, ev, ad *nostr.Event, recipient nostr.SecretKey, observedRelay string, now nostr.Timestamp,
 	authorize func(context.Context, string, nostr.PubKey) (bool, error), reserved func(string) bool,
 ) (int, error) {
+	return s.acceptUpdate(ctx, ev, ad, recipient, observedRelay, now, authorize, reserved, nil)
+}
+
+func (s SecretFrontier) acceptUpdate(ctx context.Context, ev, ad *nostr.Event, recipient nostr.SecretKey, observedRelay string, now nostr.Timestamp,
+	authorize func(context.Context, string, nostr.PubKey) (bool, error), reserved func(string) bool,
+	pair func(string, func() (int, error)) (int, error),
+) (int, error) {
 	envelope, err := wire.ParseSecretEnvelope(ev, ad, observedRelay, now)
 	if err != nil || recipient.Public() != envelope.Recipient || authorize == nil {
 		return 0, ErrInvalidSecretUpdate
@@ -587,6 +614,7 @@ func (s SecretFrontier) AcceptUpdate(ctx context.Context, ev, ad *nostr.Event, r
 	if err != nil {
 		return 0, ErrInvalidSecretUpdate
 	}
+	// The library owns the immutable decrypted string; wipe our decoded buffer.
 	plaintext, err := nip44.Decrypt(ev.Content, key)
 	clear(key[:])
 	if err != nil {
@@ -598,7 +626,13 @@ func (s SecretFrontier) AcceptUpdate(ctx context.Context, ev, ad *nostr.Event, r
 	if err != nil {
 		return 0, ErrInvalidSecretUpdate
 	}
-	return s.Apply(ctx, store.CISecretReceipt{Coordinate: envelope.Repository, EventID: ev.ID.Hex(), Author: ev.PubKey.Hex(), AdvertisementID: envelope.AdvertisementID, CreatedAt: int64(ev.CreatedAt) * 1000}, update)
+	apply := func() (int, error) {
+		return s.Apply(ctx, store.CISecretReceipt{Coordinate: envelope.Repository, EventID: ev.ID.Hex(), Author: ev.PubKey.Hex(), AdvertisementID: envelope.AdvertisementID, CreatedAt: int64(ev.CreatedAt) * 1000}, update)
+	}
+	if _, binding := update.Set[bunkerSecret]; pair != nil && binding {
+		return pair(envelope.Repository, apply)
+	}
+	return apply()
 }
 
 // SecretReleasePolicy uses the same current authority view for the selected

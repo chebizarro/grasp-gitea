@@ -343,6 +343,16 @@ func (w *NixWorker) driveRun(ctx context.Context, id string) error {
 		err error
 	}
 	keys := &RunSecretKeys{}
+	var required []string
+	for _, job := range plan.Jobs {
+		if job == nil {
+			return errors.New("invalid durable Nix job plan")
+		}
+		required = append(required, job.Secrets...)
+	}
+	slices.Sort(required)
+	required = slices.Compact(required)
+	preflightDone, preflightFailed := len(required) == 0, false
 	defer keys.Close() // Clear before waiting for observation goroutines on exit.
 	finish := make(chan attemptExit, 256)
 	observing := map[string]bool{}
@@ -370,12 +380,17 @@ func (w *NixWorker) driveRun(ctx context.Context, id string) error {
 			keys.Close()
 		}
 		var handoff struct {
-			Request *store.ParityCIControl `json:"nix_request"`
+			Request       *store.ParityCIControl `json:"nix_request"`
+			SecretFailure bool                   `json:"nix_secret_startup_failure"`
 		}
 		if err := json.Unmarshal([]byte(binding), &handoff); err != nil {
 			return err
 		}
 		request := handoff.Request
+		if handoff.SecretFailure {
+			preflightDone, preflightFailed = true, true
+			keys.Close()
+		}
 		if state == "interrupted" {
 			if ok, err := w.Ledger.ResumeNixRun(ctx, lease); err != nil || !ok {
 				return err
@@ -471,9 +486,49 @@ func (w *NixWorker) driveRun(ctx context.Context, id string) error {
 		if err != nil {
 			return err
 		}
+		if initialOwner && !preflightDone && permiss.Allowed && state == "active" {
+			ok, err := w.checkSecretLease(ctx, lease, keys)
+			if err != nil {
+				return err
+			}
+			if !ok {
+				continue
+			}
+			preflightFailed = b.PRBound || !permiss.Secrets || w.Secrets == nil
+			if !preflightFailed {
+				values, err := w.Secrets(ctx, b, keys, required)
+				for _, v := range values {
+					clear(v)
+				}
+				preflightFailed = err != nil
+			}
+			ok, err = w.checkSecretLease(ctx, lease, keys)
+			if err != nil {
+				return err
+			}
+			if !ok {
+				continue
+			}
+			preflightDone = true
+			if preflightFailed {
+				keys.Close()
+				if err := w.Ledger.MarkNixSecretStartupFailure(ctx, lease); err != nil {
+					return err
+				}
+			}
+		}
+		// A recovered owner without any effect cannot prove the original
+		// owner completed preflight. Do not start an independent job then.
+		if !initialOwner && !preflightDone && len(rows) == 0 && state == "active" {
+			preflightDone, preflightFailed = true, true
+			if err := w.Ledger.MarkNixSecretStartupFailure(ctx, lease); err != nil {
+				return err
+			}
+		}
 		activeJobs, changed, conclusion := 0, false, "success"
 		var quotes nostr.Tags
 		pendingSecrets := false
+	jobsLoop:
 		for _, j := range jobs {
 			if j.ResultID != "" {
 				proof, err := w.Ledger.NixProof(ctx, j.ResultID)
@@ -551,8 +606,8 @@ func (w *NixWorker) driveRun(ctx context.Context, id string) error {
 					changed = true
 					continue
 				}
-				if len(job.Secrets) > 0 {
-					if !initialOwner {
+				if preflightFailed || len(job.Secrets) > 0 {
+					if preflightFailed || !initialOwner {
 						// No key survives a lease boundary. Observe existing allocations,
 						// but never open a second bunker session for a pending grant.
 						if err := w.diagnostic(ctx, lease, b, j.ID, "failed", "startup_failure", false); err != nil {
@@ -598,6 +653,15 @@ func (w *NixWorker) driveRun(ctx context.Context, id string) error {
 					continue
 				}
 				reserved, err := w.reserve(ctx, lease, b, j, job, decision.Inputs, keys, byJob[j.ID])
+				if errors.Is(err, ErrSecretStartupFailure) {
+					preflightFailed = true
+					keys.Close()
+					if err := w.Ledger.MarkNixSecretStartupFailure(ctx, lease); err != nil {
+						return err
+					}
+					changed = true
+					break jobsLoop
+				}
 				if err != nil {
 					return err
 				}
@@ -625,6 +689,8 @@ func (w *NixWorker) driveRun(ctx context.Context, id string) error {
 			keys.Close()
 			if state == "cancelling" {
 				conclusion = "cancelled"
+			} else if preflightFailed {
+				conclusion = "startup_failure"
 			}
 			result, err := w.Publisher.Terminal(b, id, conclusion, request, quotes, last)
 			if err == nil {
@@ -908,7 +974,7 @@ func (w *NixWorker) reserve(ctx context.Context, l store.ParityCILease, b NixPla
 			return leaseErr == nil, leaseErr
 		}
 		if err != nil {
-			return true, w.diagnostic(ctx, l, b, row.ID, "failed", "startup_failure", false)
+			return false, ErrSecretStartupFailure
 		}
 		// A bunker round trip may have outlasted the authorization decision.
 		auth, err = w.Authorize(ctx, b)
@@ -934,6 +1000,13 @@ func (w *NixWorker) reserve(ctx context.Context, l store.ParityCILease, b NixPla
 			group = job.Concurrency.Group
 		}
 		ok, err := w.Catalog.ReserveCurrent(candidate.ID, nostr.Now(), func() (bool, error) {
+			if len(job.Secrets) != 0 {
+				revision := keys.revisions[b.Trigger.Coordinate.String()]
+				if revision == "" {
+					return false, ErrSecretStartupFailure
+				}
+				return w.Ledger.ReserveNixSecretAllocation(ctx, l, a.Raw, a.Advertisement, completion, completion.Add(2*time.Minute), group, auth.Request, revision)
+			}
 			return w.Ledger.ReserveNixGroupAllocation(ctx, l, a.Raw, a.Advertisement, completion, completion.Add(2*time.Minute), group, auth.Request)
 		})
 		if errors.Is(err, store.ErrCINixGroupBusy) {

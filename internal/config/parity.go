@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -651,7 +652,18 @@ func (c Config) CIReservedSigningKeys() []nostr.PubKey {
 
 // OpenCIStorageKey rechecks decoded key separation using the actual bytes
 // read at worker startup, not file identity or filename alone.
-func (c Config) OpenCIStorageKey() ([32]byte, error) {
+// CIStoragePublicKey detects key reuse without exposing secret storage bytes.
+func CIStoragePublicKey(key [32]byte) nostr.PubKey {
+	defer clear(key[:])
+	var scalar btcec.ModNScalar
+	defer scalar.Zero()
+	if scalar.SetByteSlice(key[:]) || scalar.IsZero() {
+		return nostr.PubKey{}
+	}
+	return nostr.SecretKey(key).Public()
+}
+
+func (c Config) OpenCIStorageKey(activeBridgeKeys ...nostr.PubKey) ([32]byte, error) {
 	keyFile, err := os.OpenFile(c.GRASPCISecretStorageKeyFile, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
 	if err != nil {
 		return [32]byte{}, fmt.Errorf("cannot open CI secret storage key")
@@ -681,6 +693,10 @@ func (c Config) OpenCIStorageKey() ([32]byte, error) {
 
 	if key == ([32]byte{}) {
 		return [32]byte{}, fmt.Errorf("CI secret storage key must not be zero")
+	}
+	if pub := CIStoragePublicKey(key); pub != (nostr.PubKey{}) && slices.Contains(activeBridgeKeys, pub) {
+		clear(key[:])
+		return [32]byte{}, fmt.Errorf("CI secret storage key must not reuse an active bridge signing identity")
 	}
 	if typ, decoded, err := nip19.Decode(c.BridgeNsec); err == nil && typ == "nsec" {
 		if signer, ok := decoded.(nostr.SecretKey); ok && subtle.ConstantTimeCompare(signer[:], key[:]) == 1 {

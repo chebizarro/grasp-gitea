@@ -17,6 +17,7 @@ import (
 	"github.com/sharegap/grasp-gitea/internal/nostrauthz"
 	"github.com/sharegap/grasp-gitea/internal/nostrstate"
 	"github.com/sharegap/grasp-gitea/internal/policy"
+	"github.com/sharegap/grasp-gitea/internal/publisher"
 	"github.com/sharegap/grasp-gitea/internal/relay"
 	"github.com/sharegap/grasp-gitea/internal/repoadmission"
 	"net/http"
@@ -177,15 +178,29 @@ func ciStatusPlacement(sqlite *store.SQLiteStore) func(context.Context, string) 
 	}
 }
 
-func openCISecretInbox(cfg config.Config, intake *graspci.Coordinator, ledger *store.ParityCILedger) (*graspci.SecretInbox, error) {
+func openCISecretInbox(ctx context.Context, cfg config.Config, intake *graspci.Coordinator, ledger *store.ParityCILedger, bridge publisher.ServerSigner) (*graspci.SecretInbox, error) {
 	if intake == nil || cfg.GRASPCISecretStorageKeyFile == "" {
 		return nil, nil
 	}
-	key, err := cfg.OpenCIStorageKey()
+	var activeBridgeKeys []nostr.PubKey
+	if bridge != nil {
+		user, err := nostr.PubKeyFromHex(bridge.PublicKey())
+		if err != nil {
+			return nil, errors.New("invalid active bridge signer identity")
+		}
+		activeBridgeKeys = append(activeBridgeKeys, user)
+		if remote, ok := bridge.(interface{ ClientPublicKey() nostr.PubKey }); ok {
+			activeBridgeKeys = append(activeBridgeKeys, remote.ClientPublicKey())
+		}
+	}
+	key, err := cfg.OpenCIStorageKey(activeBridgeKeys...)
 	if err != nil {
 		return nil, err
 	}
 	defer clear(key[:])
+	if err := ledger.ScrubCISecretWAL(ctx); err != nil {
+		return nil, err
+	}
 	digest := sha256.Sum256(key[:])
 	id := hex.EncodeToString(digest[:])
 	ring, err := graspci.NewSecretKeyring(id, map[string][32]byte{id: key})
@@ -202,7 +217,7 @@ func openCISecretInbox(cfg config.Config, intake *graspci.Coordinator, ledger *s
 			inboxes = append(inboxes, normalized)
 		}
 	}
-	bunker, err := openCISecretBunker(cfg, digest)
+	bunker, err := openCISecretBunker(cfg, digest, config.CIStoragePublicKey(key), activeBridgeKeys...)
 	if err != nil {
 		return nil, err
 	}
@@ -221,8 +236,9 @@ func openCISecretInbox(cfg config.Config, intake *graspci.Coordinator, ledger *s
 	}, nil
 }
 
-func openCISecretBunker(cfg config.Config, storageDigest [32]byte) (*graspci.SecretBunker, error) {
-	reserved := cfg.CIReservedSigningKeys()
+func openCISecretBunker(cfg config.Config, storageDigest [32]byte, storagePub nostr.PubKey, activeBridgeKeys ...nostr.PubKey) (*graspci.SecretBunker, error) {
+	reserved := append(cfg.CIReservedSigningKeys(), activeBridgeKeys...)
+	reserved = append(reserved, storagePub)
 	bunker := &graspci.SecretBunker{
 		PermitClient: func(key nostr.SecretKey) bool {
 			defer clear(key[:])
@@ -241,6 +257,7 @@ func openCISecretBunker(cfg config.Config, storageDigest [32]byte) (*graspci.Sec
 		}
 		approved = append(approved, endpoint)
 	}
+	bunker.EstablishedOnly = true
 	bunker.Connect = func(ctx context.Context, endpoint string, sign relay.AuthSigner) (*relay.Session, error) {
 		if !slices.Contains(approved, endpoint) {
 			return nil, graspci.ErrSecretStartupFailure

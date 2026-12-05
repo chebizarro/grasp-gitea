@@ -24,7 +24,9 @@ type Delivery struct {
 	// MayPublish is evaluated again immediately before any retransmission.
 	MayPublish        func(context.Context) (bool, error)
 	AuthorizationWake func() <-chan struct{}
-	ObserverError     func(error)
+	// PublishFence protects the wire write after connection and policy checks.
+	PublishFence  func(context.Context, func() error) error
+	ObserverError func(error)
 }
 
 type subscriptionNotice struct {
@@ -232,7 +234,7 @@ func (d Delivery) publish(ctx context.Context, endpoint string, raw []byte, dead
 	if err := ctx.Err(); err != nil {
 		return relay.Frame{}, err
 	}
-	return s.PublishSignedJSON(ctx, raw)
+	return s.PublishSignedJSONFenced(ctx, raw, d.PublishFence)
 }
 
 // WatchLateResults keeps one scoped retained/live result stream for a chunk

@@ -72,7 +72,7 @@ func TestNixRenewalDetectsRemoteForcedCancellation(t *testing.T) {
 }
 
 func TestNixSchedulerScriptedProvider(t *testing.T) {
-	for _, scenario := range []string{"three secret jobs", "lease takeover", "maintainer revoked"} {
+	for _, scenario := range []string{"three secret jobs", "lease takeover", "maintainer revoked", "preflight refusal", "binding before send"} {
 		t.Run(scenario, func(t *testing.T) { testNixSchedulerScriptedProvider(t, scenario) })
 	}
 }
@@ -183,7 +183,7 @@ func testNixSchedulerScriptedProvider(t *testing.T, scenario string) {
 					}
 				}
 				conclusion := "success"
-				if tagValue(a, "job") == "build" && builds.Add(1) == 1 {
+				if tagValue(a, "job") == "build" && builds.Add(1) == 1 && scenario != "binding before send" {
 					conclusion = "failure"
 				}
 				tags = append(tags, nostr.Tag{"q", a.ID.Hex(), endpoint, coord.Public().Hex(), "job-allocation"}, nostr.Tag{"conclusion", conclusion}, nostr.Tag{"started_at", fmt.Sprint(a.CreatedAt)})
@@ -349,11 +349,30 @@ jobs:
 	}}
 	signer := NixWorkflowPublisher{Key: coord.Public(), Sign: func(ev *nostr.Event) error { return ev.Sign(coord) }}
 	bunker, bunkerClient := newTestBunker(t)
-	frontier, _ := bunkerFrontier(t, bunkerClient)
-	bunkerApply(t, frontier, 1, map[string]string{bunkerSecret: bunker.url(), "TOKEN": "scheduler-fixture-secret"})
+	ring, err := NewSecretKeyring("v1", map[string][32]byte{"v1": {1}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	frontier := SecretFrontier{Keys: ring, Bunker: bunkerClient, Store: ledger}
+	receipt := bunkerReceipt(1)
+	receipt.Coordinate = repository.String()
+	values := map[string]string{"TOKEN": "scheduler-fixture-secret"}
+	if scenario != "binding before send" {
+		values[bunkerSecret] = bunker.url()
+	}
+	if n, err := frontier.Apply(ctx, receipt, wire.SecretOperations{Set: values}); n != len(values) || err != nil {
+		t.Fatalf("bind preflight fixture: %d %v", n, err)
+	}
+	if scenario == "preflight refusal" {
+		bunker.mode.Store(1)
+	}
 	var maintainer atomic.Bool
 	maintainer.Store(true)
 	var lastRunKey atomic.Pointer[runScopeKey]
+	var bindOnce sync.Once
+	var bindErr error
+	bound := make(chan struct{})
+	var fixtureRunID string
 	checked := make(chan struct{}, 1)
 	worker := &NixWorker{Ledger: ledger, Catalog: catalog, Dialer: client, Publisher: signer, Prefix: "test", renewEvery: 100 * time.Millisecond, Authorize: func(ctx context.Context, b NixPlanBinding) (NixAuthorization, error) {
 		if b.Trigger.Manual != nil {
@@ -367,11 +386,29 @@ jobs:
 			}
 			return NixAuthorization{}, err
 		}
+		if scenario == "binding before send" {
+			rows, e := ledger.NixAllocations(ctx, fixtureRunID)
+			if e != nil {
+				return NixAuthorization{}, e
+			}
+			if slices.ContainsFunc(rows, func(a store.CINixAllocation) bool { return a.JobID == "test" }) {
+				bindOnce.Do(func() {
+					bunker.mode.Store(1)
+					r := receipt
+					r.CreatedAt, r.EventID = 2, "pre-publish-binding"
+					_, bindErr = frontier.Apply(ctx, r, wire.SecretOperations{Set: map[string]string{bunkerSecret: bunker.url()}})
+					close(bound)
+				})
+				if bindErr != nil {
+					return NixAuthorization{}, bindErr
+				}
+			}
+		}
 		return NixAuthorization{Allowed: true, CacheWrite: maintainer.Load(), Secrets: maintainer.Load(), Request: &req}, err
 	}, Secrets: func(ctx context.Context, b NixPlanBinding, keys *RunSecretKeys, names []string) (map[string][]byte, error) {
-		values, err := frontier.ReleaseForRun(ctx, keys, b.Trigger, []string{"scope"}, names, nil,
+		values, err := frontier.ReleaseForRun(ctx, keys, b.Trigger, []string{repository.String()}, names, nil,
 			func(context.Context, Trigger, string) (bool, error) { return maintainer.Load(), nil })
-		lastRunKey.Store(keys.scopes["scope"])
+		lastRunKey.Store(keys.scopes[repository.String()])
 		return values, err
 	}, Report: func(err error) { t.Log(err) }}
 	intake := Coordinator{PublicKey: coord.Public(), Ledger: ledger, Plan: p.Plan, PlanRestart: p.PlanRestart, PrepareQueued: signer.PrepareQueued, WakeBackend: worker.Wake, StatusPrefix: "test", ResolveScope: func(context.Context, nostrauthz.RepositoryCoordinate) (Scope, error) {
@@ -387,6 +424,7 @@ jobs:
 		t.Fatalf("plan: %v %v", len(plans), err)
 	}
 	run := WorkflowRunID(coord.Public(), source, plans[0])
+	fixtureRunID = run
 	if err := intake.HandleAccepted(ctx, trigger, repository, Provenance{}); err != nil {
 		t.Fatal(err)
 	}
@@ -422,6 +460,67 @@ jobs:
 	default:
 	}
 	request := control(wire.ServiceRequest, now)
+	if scenario == "preflight refusal" || scenario == "binding before send" {
+		if scenario == "binding before send" {
+			select {
+			case <-bound:
+				if bindErr != nil {
+					t.Fatal(bindErr)
+				}
+			case <-ctx.Done():
+				t.Fatal("test did not bind its reserved grant")
+			}
+		}
+		for {
+			wake := worker.changedChannel()
+			r, _, err := ledger.Run(ctx, run)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if r.State == "concluded" {
+				break
+			}
+			select {
+			case <-wake:
+			case allocation := <-events:
+				if scenario != "binding before send" || tagValue(allocation, "job") != "build" {
+					t.Fatal("stale secret grant escaped")
+				}
+			case <-ctx.Done():
+				t.Fatal("bunker refusal did not fail run")
+			}
+		}
+		out, err := ledger.DueRelayDeliveries(ctx, 128)
+		if err != nil || !slices.ContainsFunc(out, func(d store.RelayDelivery) bool {
+			var event nostr.Event
+			return json.Unmarshal(d.Payload, &event) == nil && event.Kind == wire.WorkflowResult && tagValue(event, "conclusion") == "startup_failure"
+		}) {
+			t.Fatal("bunker failure did not conclude the workflow startup_failure")
+		}
+		allocations, err := ledger.NixAllocations(ctx, run)
+		wantAllocations := 0
+		if scenario == "binding before send" {
+			wantAllocations = 1
+		}
+		if err != nil || len(allocations) != wantAllocations || bunker.decrypts.Load() != 1 {
+			t.Fatal("refusal did not stop every allocation")
+		}
+		jobs, err := ledger.NixJobs(ctx, run)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, j := range jobs {
+			if scenario == "binding before send" && j.ID == "build" {
+				continue
+			}
+			proof, err := ledger.NixProof(ctx, j.ResultID)
+			var ev nostr.Event
+			if err != nil || json.Unmarshal(proof.Raw, &ev) != nil || tagValue(ev, "conclusion") != "startup_failure" {
+				t.Fatalf("unexpected job result %s", j.ID)
+			}
+		}
+		return
+	}
 	expected := []string{"build", "build", "test"}
 	if scenario == "three secret jobs" {
 		expected = append(expected, "watch", "finish")

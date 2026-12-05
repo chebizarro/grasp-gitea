@@ -936,7 +936,7 @@ func main() {
 		logger.Error("could not start CI intake", "error", err)
 		os.Exit(1)
 	}
-	inbox, err := openCISecretInbox(cfg, ciIntake, ciLedger)
+	inbox, err := openCISecretInbox(ctx, cfg, ciIntake, ciLedger, serverSigner)
 	if err != nil {
 		logger.Error("could not open CI secret inbox", "error", err)
 		os.Exit(1)

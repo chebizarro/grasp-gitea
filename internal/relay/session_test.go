@@ -354,3 +354,35 @@ func TestAuthResultVisibleBeforeReaderCancellation(t *testing.T) {
 		t.Fatalf("waiter lost exact AUTH result: %v", err)
 	}
 }
+
+func TestFencedSignedPublicationReleasesFenceBeforeOK(t *testing.T) {
+	ev := testEvent(t, nostr.Generate(), 200, 1)
+	raw, err := json.Marshal(ev)
+	if err != nil {
+		t.Fatal(err)
+	}
+	released := make(chan struct{})
+	ctx, s, _, _ := testConnect(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		ws, err := websocket.Accept(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer ws.CloseNow()
+		if _, _, err = ws.Read(r.Context()); err != nil {
+			return
+		}
+		select {
+		case <-r.Context().Done():
+			return
+		case <-released:
+		}
+		_ = writeTestFrame(r.Context(), ws, "OK", ev.ID.Hex(), true, "")
+	}), nil)
+	f, err := s.PublishSignedJSONFenced(ctx, raw, func(_ context.Context, write func() error) error {
+		defer close(released)
+		return write()
+	})
+	if err != nil || !f.OK {
+		t.Fatalf("ACK was not delivered outside the write fence: %v", err)
+	}
+}

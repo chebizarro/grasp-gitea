@@ -115,6 +115,17 @@ func (s *ParityCILedger) ReserveNixAllocation(ctx context.Context, lease ParityC
 var ErrCINixGroupBusy = errors.New("Nix concurrency group is protected by an outstanding allocation")
 
 func (s *ParityCILedger) ReserveNixGroupAllocation(ctx context.Context, lease ParityCILease, raw, advertisement []byte, completion, cleanup time.Time, group string, request ...*ParityCIControl) (bool, error) {
+	return s.reserveNixGroupAllocation(ctx, lease, raw, advertisement, completion, cleanup, group, "", request...)
+}
+
+func (s *ParityCILedger) ReserveNixSecretAllocation(ctx context.Context, lease ParityCILease, raw, advertisement []byte, completion, cleanup time.Time, group string, request *ParityCIControl, revision string) (bool, error) {
+	if revision == "" {
+		return false, errors.New("missing CI secret frontier revision")
+	}
+	return s.reserveNixGroupAllocation(ctx, lease, raw, advertisement, completion, cleanup, group, revision, request)
+}
+
+func (s *ParityCILedger) reserveNixGroupAllocation(ctx context.Context, lease ParityCILease, raw, advertisement []byte, completion, cleanup time.Time, group, revision string, request ...*ParityCIControl) (bool, error) {
 	var alloc, ad nostr.Event
 	if json.Unmarshal(raw, &alloc) != nil || json.Unmarshal(advertisement, &ad) != nil || alloc.PubKey.Hex() != s.coordinator || len(raw) > 256<<10 || len(advertisement) > 64<<10 {
 		return false, fmt.Errorf("invalid CI Nix allocation identity")
@@ -216,6 +227,11 @@ func (s *ParityCILedger) ReserveNixGroupAllocation(ctx context.Context, lease Pa
  VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,'none',1)`), alloc.ID.Hex(), lease.RunID, binding.Job, attempt, binding.Provider, ad.ID.Hex(), advertisement, raw, string(inboxes), string(results), binding.Expires.Time().UnixMilli(), completion.UnixMilli(), cleanup.UnixMilli())
 	if err != nil {
 		return false, err
+	}
+	if revision != "" {
+		if _, err := tx.ExecContext(ctx, c.query(`INSERT INTO ci_nix_secret_grants(allocation_id,revision,possibly_sent) VALUES($1,$2,0)`), alloc.ID.Hex(), revision); err != nil {
+			return false, err
+		}
 	}
 	if err := tx.Commit(); err != nil {
 		return false, err
