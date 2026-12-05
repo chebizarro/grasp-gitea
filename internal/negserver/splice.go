@@ -1,0 +1,423 @@
+package negserver
+
+import (
+	"bufio"
+	"context"
+	"encoding/binary"
+	"encoding/json"
+	"errors"
+	"io"
+	"net"
+	"net/http"
+	"strings"
+	"sync/atomic"
+
+	"fiatjaf.com/nostr"
+	"fiatjaf.com/nostr/khatru"
+)
+
+// Khatru returns a handler that serves rl through next and answers NIP-77
+// frames itself. rl.Negentropy must stay false: khatru then never parses a
+// NEG-* frame, and its own decoder path is unreachable.
+//
+// The adapter only sees the client's bytes. On a websocket upgrade it wraps
+// the hijacked connection; a data message whose first frame begins with the
+// label NEG-OPEN, NEG-MSG or NEG-CLOSE is removed from the stream and handed
+// to the server, and every other byte reaches khatru unchanged and in order.
+// Replies are written with khatru's own serialized writer. Call Khatru once,
+// before serving; it chains rl.OnConnect.
+func (s *Server) Khatru(rl *khatru.Relay, next http.Handler) http.Handler {
+	prev := rl.OnConnect
+	rl.OnConnect = func(ctx context.Context) {
+		if prev != nil {
+			prev(ctx)
+		}
+		ws := khatru.GetConnection(ctx)
+		if ws == nil || ws.Request == nil {
+			return
+		}
+		sp, _ := ws.Request.Context().Value(spliceKey{}).(*splice)
+		if sp == nil {
+			return
+		}
+		var authorize Authorize
+		if onRequest := rl.OnRequest; onRequest != nil {
+			authorize = func(_ context.Context, f nostr.Filter) (string, bool) {
+				reject, msg := onRequest(khatru.SetNegentropy(ctx), f)
+				if !reject {
+					return "", true
+				}
+				reason := normalizeReason(msg)
+				if strings.HasPrefix(reason, "auth-required:") {
+					khatru.RequestAuth(ctx)
+				}
+				return reason, false
+			}
+		}
+		sp.ws = ws
+		sp.conn.Store(s.Open(ws.Context, func(b []byte) error { return ws.WriteJSON(json.RawMessage(b)) }, authorize))
+	}
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// khatru dispatches upgrades on exactly this header value.
+		if r.Header.Get("Upgrade") != "websocket" {
+			next.ServeHTTP(w, r)
+			return
+		}
+		sp := &splice{limit: s.limits.MaxFrameBytes}
+		next.ServeHTTP(&hijacker{ResponseWriter: w, sp: sp}, r.WithContext(context.WithValue(r.Context(), spliceKey{}, sp)))
+	})
+}
+
+type spliceKey struct{}
+
+type splice struct {
+	limit int
+	ws    *khatru.WebSocket    // set by OnConnect, before khatru's first read
+	conn  atomic.Pointer[Conn] // nil until attached; frames pass through until then
+}
+
+type hijacker struct {
+	http.ResponseWriter
+	sp *splice
+}
+
+func (h *hijacker) Unwrap() http.ResponseWriter { return h.ResponseWriter }
+
+func (h *hijacker) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	conn, brw, err := http.NewResponseController(h.ResponseWriter).Hijack()
+	if err != nil {
+		return nil, nil, err
+	}
+	var src io.Reader = conn
+	if n := brw.Reader.Buffered(); n > 0 {
+		src = io.MultiReader(io.LimitReader(brw.Reader, int64(n)), conn)
+	}
+	sc := &spliceConn{Conn: conn, src: src, sp: h.sp}
+	return sc, bufio.NewReadWriter(bufio.NewReader(sc), brw.Writer), nil
+}
+
+const (
+	// classifyMax bounds how much of a first frame is held to read its label.
+	// A label later than this (only possible with padding whitespace) is not
+	// recognized, and khatru answers the frame as an unknown label.
+	classifyMax = 256
+	maxHeader   = 14
+)
+
+type frameMode uint8
+
+const (
+	modePass frameMode = iota
+	modeClassify
+	modeSwallow
+)
+
+var (
+	errProtocol = errors.New("negentropy: websocket protocol violation inside a NEG-* message")
+)
+
+// spliceConn filters client-to-server websocket frames. It is read only by
+// khatru's single reader goroutine; writes and deadlines go to the
+// underlying connection unchanged.
+type spliceConn struct {
+	net.Conn
+	src io.Reader
+	sp  *splice
+
+	buf    []byte // read scratch
+	in     []byte // unprocessed input
+	out    []byte // bytes ready for khatru
+	outPos int
+	err    error // read error, returned once buffered input is delivered
+	fatal  error // the splice ended the connection
+
+	hdr     []byte // header bytes of the frame being parsed
+	inFrame bool
+	mode    frameMode
+	fin     bool
+	left    uint64 // payload bytes left in the current frame
+	mask    [4]byte
+	off     uint64 // payload offset in the current frame
+
+	hold      []byte // raw bytes of a frame held for classification
+	head      []byte // unmasked payload prefix of that frame
+	negMsg    bool   // inside a removed message, awaiting continuations
+	payload   []byte // unmasked payload of the removed message
+	truncated bool
+}
+
+func (c *spliceConn) Read(p []byte) (int, error) {
+	for {
+		if c.outPos < len(c.out) {
+			n := copy(p, c.out[c.outPos:])
+			c.outPos += n
+			if c.outPos == len(c.out) {
+				c.out, c.outPos = c.out[:0], 0
+			}
+			return n, nil
+		}
+		if c.fatal != nil {
+			return 0, c.fatal
+		}
+		// Payload of a frame that passes through is copied straight out.
+		if c.inFrame && c.mode == modePass && len(c.in) > 0 {
+			n := min(uint64(len(p)), uint64(len(c.in)), c.left)
+			copy(p, c.in[:n])
+			c.in = c.in[n:]
+			c.left -= n
+			if c.left == 0 {
+				c.endFrame()
+			}
+			return int(n), nil
+		}
+		if len(c.in) > 0 {
+			c.process()
+			continue
+		}
+		if c.err != nil {
+			if len(c.hdr)+len(c.hold) > 0 {
+				// An incomplete held frame reaches khatru, which then sees
+				// the same truncated stream it would have seen directly.
+				c.out = append(append(c.out, c.hdr...), c.hold...)
+				c.hdr, c.hold = c.hdr[:0], c.hold[:0]
+				continue
+			}
+			return 0, c.err
+		}
+		if c.buf == nil {
+			c.buf = make([]byte, 4096)
+		}
+		n, err := c.src.Read(c.buf)
+		c.in, c.err = c.buf[:n], err
+	}
+}
+
+// process consumes input until it is exhausted, a pass-through payload
+// begins (Read copies that directly), or the splice fails the connection.
+func (c *spliceConn) process() {
+	for len(c.in) > 0 {
+		if c.fatal != nil {
+			c.in = nil
+			return
+		}
+		if !c.inFrame {
+			c.header() // consumes header bytes; may set fatal
+			continue
+		}
+		switch c.mode {
+		case modePass:
+			return
+		case modeClassify:
+			n := min(uint64(len(c.in)), c.left, uint64(classifyMax-len(c.head)))
+			c.hold = append(c.hold, c.in[:n]...)
+			for _, b := range c.in[:n] {
+				c.head = append(c.head, b^c.mask[c.off&3])
+				c.off++
+			}
+			c.in, c.left = c.in[n:], c.left-n
+			c.classify()
+		case modeSwallow:
+			n := min(uint64(len(c.in)), c.left)
+			for _, b := range c.in[:n] {
+				if !c.truncated {
+					c.payload = append(c.payload, b^c.mask[c.off&3])
+				}
+				c.off++
+			}
+			c.in, c.left = c.in[n:], c.left-n
+			if !c.truncated && len(c.payload) > c.sp.limit {
+				c.truncated = true
+				c.submit(c.payload[:c.sp.limit], false)
+			}
+		}
+		if c.left == 0 && c.inFrame {
+			c.endFrame()
+		}
+	}
+}
+
+// header accumulates and decodes one frame header. It returns false when
+// more input is needed.
+func (c *spliceConn) header() bool {
+	need := 2
+	for {
+		if len(c.hdr) >= 2 {
+			need = 2 + 4*int(c.hdr[1]>>7)
+			switch c.hdr[1] & 0x7f {
+			case 126:
+				need += 2
+			case 127:
+				need += 8
+			}
+		}
+		if len(c.hdr) >= need {
+			break
+		}
+		if len(c.in) == 0 {
+			return false
+		}
+		k := min(need-len(c.hdr), len(c.in))
+		c.hdr = append(c.hdr, c.in[:k]...)
+		c.in = c.in[k:]
+	}
+	h := c.hdr
+	c.fin = h[0]&0x80 != 0
+	rsv := h[0] & 0x70
+	opcode := h[0] & 0x0f
+	masked := h[1]&0x80 != 0
+	pos := 2
+	switch length := uint64(h[1] & 0x7f); length {
+	case 126:
+		c.left = uint64(binary.BigEndian.Uint16(h[2:4]))
+		pos = 4
+	case 127:
+		c.left = binary.BigEndian.Uint64(h[2:10])
+		pos = 10
+	default:
+		c.left = length
+	}
+	if masked {
+		copy(c.mask[:], h[pos:pos+4])
+	} else {
+		c.mask = [4]byte{}
+	}
+	c.inFrame, c.off = true, 0
+	control := opcode&0x08 != 0
+	switch {
+	case control:
+		c.mode = modePass
+	case c.negMsg:
+		if opcode != 0 || rsv != 0 || !masked {
+			c.protocolError()
+			return false
+		}
+		c.mode = modeSwallow
+	case (opcode == 1 || opcode == 2) && rsv == 0 && masked && c.sp.conn.Load() != nil:
+		c.mode = modeClassify
+		c.head = c.head[:0]
+	default:
+		c.mode = modePass
+	}
+	switch c.mode {
+	case modePass:
+		c.out = append(c.out, c.hdr...)
+	case modeClassify:
+		c.hold = append(c.hold[:0], c.hdr...)
+	}
+	c.hdr = c.hdr[:0]
+	if c.mode == modeClassify {
+		c.classify()
+	}
+	if c.left == 0 && c.inFrame {
+		c.endFrame()
+	}
+	return true
+}
+
+// classify decides a held first frame once its label is known, the frame
+// ends, or classifyMax bytes have been read.
+func (c *spliceConn) classify() {
+	verdict := label(c.head, c.left == 0 || len(c.head) >= classifyMax)
+	switch verdict {
+	case 0:
+		return
+	case 1:
+		c.hold = c.hold[:0]
+		c.mode = modeSwallow
+		c.negMsg = true
+		c.truncated = false
+		c.payload = append(make([]byte, 0, len(c.head)+int(min(c.left, 4096))), c.head...)
+	default:
+		c.out = append(c.out, c.hold...)
+		c.hold = c.hold[:0]
+		c.mode = modePass
+	}
+}
+
+func (c *spliceConn) endFrame() {
+	c.inFrame = false
+	if c.mode == modeSwallow && c.fin {
+		if !c.truncated {
+			c.submit(c.payload, true)
+		}
+		c.negMsg, c.payload, c.truncated = false, nil, false
+	}
+}
+
+func (c *spliceConn) submit(payload []byte, complete bool) {
+	conn := c.sp.conn.Load()
+	frame := append([]byte(nil), payload...)
+	if err := conn.Submit(frame, complete); err != nil {
+		// The connection cannot keep up with its own NEG-* traffic.
+		c.closeWith(1008, "negentropy backlog exceeded")
+		c.fatal = err
+	}
+}
+
+func (c *spliceConn) protocolError() {
+	// Matches what the websocket library does on a protocol error.
+	c.closeWith(1002, "")
+	c.fatal = errProtocol
+}
+
+func (c *spliceConn) closeWith(code uint16, text string) {
+	if c.sp.ws == nil {
+		return
+	}
+	msg := binary.BigEndian.AppendUint16(nil, code)
+	_ = c.sp.ws.WriteMessage(8, append(msg, text...))
+}
+
+func isSpace(b byte) bool { return b == ' ' || b == '\t' || b == '\n' || b == '\r' }
+
+var negLabels = []string{"NEG-OPEN", "NEG-MSG", "NEG-CLOSE"}
+
+// label reports 1 when p starts a JSON array whose first element is the
+// string label NEG-OPEN, NEG-MSG or NEG-CLOSE, -1 when it cannot, and 0 when
+// more bytes are needed. final means no more bytes will be offered.
+func label(p []byte, final bool) int {
+	undecided := 0
+	if final {
+		undecided = -1
+	}
+	i := 0
+	for i < len(p) && isSpace(p[i]) {
+		i++
+	}
+	if i == len(p) {
+		return undecided
+	}
+	if p[i] != '[' {
+		return -1
+	}
+	i++
+	for i < len(p) && isSpace(p[i]) {
+		i++
+	}
+	if i == len(p) {
+		return undecided
+	}
+	if p[i] != '"' {
+		return -1
+	}
+	i++
+	start := i
+	for i < len(p) && p[i] != '"' {
+		i++
+	}
+	got := string(p[start:i])
+	if i < len(p) {
+		for _, l := range negLabels {
+			if got == l {
+				return 1
+			}
+		}
+		return -1
+	}
+	for _, l := range negLabels {
+		if strings.HasPrefix(l, got) {
+			return undecided
+		}
+	}
+	return -1
+}

@@ -14,6 +14,7 @@ import (
 
 	"fiatjaf.com/nostr"
 	"github.com/coder/websocket"
+	"github.com/sharegap/grasp-gitea/internal/negserver"
 	"github.com/sharegap/grasp-gitea/internal/nostrverify"
 	"github.com/sharegap/grasp-gitea/internal/relay"
 )
@@ -27,6 +28,9 @@ type Gate struct {
 	Lifetime context.Context
 	// Relay handles a WebSocket upgrade over an in-memory connection.
 	Relay http.Handler
+	// Negentropy, when set, answers NIP-77 frames of authenticated sessions.
+	// They are never forwarded to Relay.
+	Negentropy *negserver.Server
 }
 
 type authenticatedKey struct{}
@@ -213,6 +217,14 @@ func (g Gate) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		})
 	}()
 	defer func() { cancel(); upstream.CloseNow(); <-readDone; <-writeDone }()
+	var neg *negserver.Conn
+	negReply := func(frame []byte) error {
+		if !output.add(message{typ: websocket.MessageText, data: frame}) {
+			cancel()
+			return errSessionBudget
+		}
+		return nil
+	}
 	for {
 		typ, message, err := ws.Read(ctx)
 		if err != nil {
@@ -235,6 +247,15 @@ func (g Gate) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 					return
 				}
 			} else if writeFrame(ctx, ws, "OK", ev.ID.Hex(), true, "") != nil {
+				return
+			}
+			continue
+		}
+		if g.Negentropy != nil && (label == "NEG-OPEN" || label == "NEG-MSG" || label == "NEG-CLOSE") {
+			if neg == nil {
+				neg = g.Negentropy.Open(ctx, negReply, nil)
+			}
+			if neg.Submit(message, true) != nil {
 				return
 			}
 			continue

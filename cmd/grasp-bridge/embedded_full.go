@@ -25,6 +25,7 @@ import (
 	"github.com/sharegap/grasp-gitea/internal/config"
 	"github.com/sharegap/grasp-gitea/internal/graspci"
 	"github.com/sharegap/grasp-gitea/internal/graspprivate"
+	"github.com/sharegap/grasp-gitea/internal/negserver"
 	"github.com/sharegap/grasp-gitea/internal/nostrauthz"
 	"github.com/sharegap/grasp-gitea/internal/nostrverify"
 	"github.com/sharegap/grasp-gitea/internal/policy"
@@ -411,8 +412,13 @@ func startEmbeddedRelay(ctx context.Context, cfg config.Config, policies *policy
 		if keys := cfg.AdmissionOwnerKeys(); len(keys) > 0 {
 			r.Info.PubKey = &keys[0]
 		}
-		// Do not enable native NIP-77 on this pin: raw NEG-MSG bypasses
-		// OnRequest, and the decoder allocates from unchecked wire lengths.
+		// khatru's own NIP-77 stays off (r.Negentropy is never set): on this
+		// pin it decodes unchecked wire lengths and can panic while parsing a
+		// short frame. NIP-77 is answered by negserver, which validates every
+		// message, bounds sessions and reconciles over the visible set.
+		if len(profiles) > 0 && profiles[0] != nil {
+			serveEmbeddedNegentropy(profiles[0], r, private, embeddedNegentropySnapshot(ctx, drain, admission))
+		}
 	}
 	workerCtx, stop := context.WithCancel(ctx)
 	workerDone := make(chan struct{})
@@ -481,6 +487,39 @@ func startEmbeddedRelay(ctx context.Context, cfg config.Config, policies *policy
 
 	started = true
 	return localURL, relayRootHandler, shutdown, admission, nil
+}
+
+// serveEmbeddedNegentropy answers NIP-77 for the embedded relay, through the
+// khatru ingress adapter in public mode and through the gate in private mode,
+// and records that it is served so NIP-11 can advertise it.
+func serveEmbeddedNegentropy(registry *profileRegistry, r *khatru.Relay, private *graspprivate.Gate, snapshot negserver.Snapshot) *negserver.Server {
+	neg := negserver.New(negserver.DefaultLimits(), snapshot)
+	if private != nil {
+		private.Negentropy = neg
+	} else {
+		registry.publicRelay = neg.Khatru(r, r)
+	}
+	registry.negentropy = neg
+	return neg
+}
+
+// embeddedNegentropySnapshot reads a NEG-OPEN set under the same drain and
+// lifetime guards as REQ, through the admission visibility predicate.
+func embeddedNegentropySnapshot(lifetime context.Context, drain *embeddedRelayDrain, admission *repoadmission.Service) negserver.Snapshot {
+	return func(ctx context.Context, f nostr.Filter, limit int, visit func(nostr.Event) bool) error {
+		if err := lifetime.Err(); err != nil {
+			return err
+		}
+		if !drain.begin() {
+			return context.Canceled
+		}
+		defer drain.active.Done()
+		ctx, cancel := context.WithCancel(ctx)
+		defer cancel()
+		stop := context.AfterFunc(lifetime, cancel)
+		defer stop()
+		return admission.Snapshot(ctx, f, limit, visit)
+	}
 }
 
 func wireEmbeddedAdmission(lifetime context.Context, r *khatru.Relay, admission *repoadmission.Service, localURL string, liveCI ...bool) *embeddedRelayDrain {
@@ -592,6 +631,10 @@ func graspNIP11Handler(relayHandler *khatru.Relay, cfg config.Config, policies *
 			}
 			return
 		}
+		if len(profiles) > 0 && profiles[0] != nil && profiles[0].publicRelay != nil {
+			profiles[0].publicRelay.ServeHTTP(w, r)
+			return
+		}
 		relayHandler.ServeHTTP(w, r)
 	})
 }
@@ -609,7 +652,8 @@ func writeGRASPNIP11(w http.ResponseWriter, relayHandler *khatru.Relay, cfg conf
 	if relayHandler.Count != nil {
 		info.AddSupportedNIP("45")
 	}
-	if !cfg.GRASP02Enabled && relayHandler.Negentropy {
+	if negentropyServed(profiles) {
+		info.SupportedNIPs = append([]any(nil), info.SupportedNIPs...)
 		info.AddSupportedNIP("77")
 	}
 

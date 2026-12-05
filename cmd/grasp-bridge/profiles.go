@@ -1,11 +1,13 @@
 package main
 
 import (
+	"net/http"
 	"slices"
 	"sync/atomic"
 
 	"github.com/sharegap/grasp-gitea/internal/grasp06"
 	"github.com/sharegap/grasp-gitea/internal/graspprivate"
+	"github.com/sharegap/grasp-gitea/internal/negserver"
 )
 
 // profileRegistry is boot wiring plus runtime worker readiness, not an
@@ -18,6 +20,14 @@ type profileRegistry struct {
 	private     *graspprivate.Gate // assigned before any private listener is served
 	submissions *grasp06.Service
 	contributor atomic.Bool
+	// negentropy is set before serving only when NIP-77 is actually served:
+	// by publicRelay in public mode, by the private gate in private mode.
+	negentropy  *negserver.Server
+	publicRelay http.Handler
+}
+
+func negentropyServed(registry []*profileRegistry) bool {
+	return len(registry) > 0 && registry[0] != nil && registry[0].negentropy != nil
 }
 
 func (p *profileRegistry) relayReady(live, retained bool) {
