@@ -182,14 +182,14 @@ func fetchProfileEvent(ctx context.Context, pubkey nostr.PubKey, relayURL string
 		return nil, fmt.Errorf("connect to relay %s: %w", relayURL, err)
 	}
 	defer relay.Close()
-	sub, err := relay.Subscribe(fetchCtx, nostr.Filter{Authors: []nostr.PubKey{pubkey}, Kinds: []nostr.Kind{0}, Limit: 1}, nostr.SubscriptionOptions{})
+	sub, err := relay.Subscribe(fetchCtx, nostr.Filter{Authors: []nostr.PubKey{pubkey}, Kinds: []nostr.Kind{nostr.KindProfileMetadata}, Limit: 1}, nostr.SubscriptionOptions{})
 	if err != nil {
 		return nil, fmt.Errorf("subscribe for kind 0 on %s: %w", relayURL, err)
 	}
 	defer sub.Unsub()
 	select {
 	case ev := <-sub.Events:
-		if ev.Kind != 0 || ev.PubKey != pubkey {
+		if ev.Kind != nostr.KindProfileMetadata || ev.PubKey != pubkey {
 			return nil, fmt.Errorf("relay %s returned an unexpected kind:0 event", relayURL)
 		}
 		if err := nostrverify.ValidateEventIDAndSignature(&ev); err != nil {

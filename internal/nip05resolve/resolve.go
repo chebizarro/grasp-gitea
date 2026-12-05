@@ -145,7 +145,7 @@ func resolveFromRelay(ctx context.Context, pubkey string, relayURL string) (stri
 
 	sub, err := relay.Subscribe(ctx, nostr.Filter{
 		Authors: []nostr.PubKey{pk},
-		Kinds:   []nostr.Kind{0},
+		Kinds:   []nostr.Kind{nostr.KindProfileMetadata},
 		Limit:   1,
 	}, nostr.SubscriptionOptions{})
 	if err != nil {
@@ -164,7 +164,7 @@ func resolveFromRelay(ctx context.Context, pubkey string, relayURL string) (stri
 	if ev == nil {
 		return "", "", nil // no profile on this relay
 	}
-	if ev.Kind != 0 {
+	if ev.Kind != nostr.KindProfileMetadata {
 		return "", "", fmt.Errorf("relay %s returned kind %d for kind-0 query", relayURL, ev.Kind)
 	}
 	if ev.PubKey != pk {

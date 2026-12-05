@@ -152,7 +152,7 @@ func preparePrivateHooks(st *store.SQLiteStore, installer *hooks.Installer) erro
 func privateStatusAuthority(admission *repoadmission.Service) func(context.Context, store.Mapping, nostr.PubKey) (bool, error) {
 	return func(ctx context.Context, mapping store.Mapping, actor nostr.PubKey) (bool, error) {
 		var pool []nostr.Event
-		err := admission.WalkVisible(ctx, nostr.Filter{Kinds: []nostr.Kind{30617}, Tags: nostr.TagMap{"d": {mapping.RepoID}}}, func(ev nostr.Event) bool { pool = append(pool, ev); return true })
+		err := admission.WalkVisible(ctx, nostr.Filter{Kinds: []nostr.Kind{nostr.KindRepositoryAnnouncement}, Tags: nostr.TagMap{"d": {mapping.RepoID}}}, func(ev nostr.Event) bool { pool = append(pool, ev); return true })
 		if err != nil {
 			return false, err
 		}

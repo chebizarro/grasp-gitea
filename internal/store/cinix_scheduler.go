@@ -9,6 +9,7 @@ import (
 
 	"fiatjaf.com/nostr"
 	"github.com/jackc/pgx/v5/stdlib"
+	"github.com/sharegap/grasp-gitea/internal/graspci/wire"
 )
 
 // PreviousNixState returns the previous committed view of this exact
@@ -573,7 +574,7 @@ func (s *ParityCILedger) FinishNixJob(ctx context.Context, l ParityCILease, job,
 		return false, errors.New("invalid Nix job diagnostic")
 	}
 	var event nostr.Event
-	if json.Unmarshal(out[0].Payload, &event) != nil || event.PubKey.Hex() != s.coordinator || event.Kind != 9841 || !event.CheckID() || !event.VerifySignature() {
+	if json.Unmarshal(out[0].Payload, &event) != nil || event.PubKey.Hex() != s.coordinator || event.Kind != wire.JobResult || !event.CheckID() || !event.VerifySignature() {
 		return false, errors.New("invalid signed Nix diagnostic")
 	}
 	c := s.claims
@@ -617,7 +618,7 @@ func (s *ParityCILedger) setNixProgress(ctx context.Context, tx *sql.Tx, run str
 		return nil
 	}
 	var ev nostr.Event
-	if json.Unmarshal(out[0].Payload, &ev) != nil || ev.Kind != 39842 {
+	if json.Unmarshal(out[0].Payload, &ev) != nil || ev.Kind != wire.WorkflowProgress {
 		return errors.New("invalid Nix progress publication")
 	}
 	c := s.claims

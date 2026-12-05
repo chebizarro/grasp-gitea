@@ -38,7 +38,7 @@ func (p Publisher) advertisement(ctx context.Context, kind nostr.Kind, now time.
 	if ev.PubKey != p.PublicKey {
 		return nostr.Event{}, errors.New("CI publisher used an unexpected signer")
 	}
-	if kind != 5 {
+	if kind != nostr.KindDeletion {
 		if _, err := wire.ParseAdvertisement(&ev, ev.CreatedAt); err != nil {
 			return nostr.Event{}, err
 		}
@@ -99,7 +99,7 @@ func (p Publisher) WithdrawRepository(ctx context.Context, now time.Time, reposi
 	if oldID != "" {
 		tags = append(tags, nostr.Tag{"e", oldID})
 	}
-	return p.advertisement(ctx, 5, now, tags, destinations)
+	return p.advertisement(ctx, nostr.KindDeletion, now, tags, destinations)
 }
 
 // RunCoordinatorAdvertisement refreshes discovery while no execution backend

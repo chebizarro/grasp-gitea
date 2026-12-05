@@ -12,8 +12,8 @@ import (
 )
 
 const (
-	KindMailboxProfile nostr.Kind = 0
-	KindMailboxRelays  nostr.Kind = 10002
+	KindMailboxProfile nostr.Kind = nostr.KindProfileMetadata
+	KindMailboxRelays  nostr.Kind = nostr.KindRelayListMetadata
 )
 
 func IsMailboxIdentity(kind nostr.Kind) bool {

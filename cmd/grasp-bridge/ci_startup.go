@@ -98,7 +98,7 @@ func openCIIntake(cfg config.Config, sqlite *store.SQLiteStore, postgres *store.
 		}
 		var announcements []nostr.Event
 		var policyErr error
-		err = admission.WalkVisible(ctx, nostr.Filter{Kinds: []nostr.Kind{30617}, Tags: nostr.TagMap{"d": []string{coord.RepoID}}}, func(ev nostr.Event) bool {
+		err = admission.WalkVisible(ctx, nostr.Filter{Kinds: []nostr.Kind{nostr.KindRepositoryAnnouncement}, Tags: nostr.TagMap{"d": []string{coord.RepoID}}}, func(ev nostr.Event) bool {
 			source := nostrauthz.RepositoryCoordinate{OwnerPubkey: ev.PubKey.Hex(), RepoID: ev.Tags.GetD()}
 			var allowed bool
 			allowed, policyErr = sqlite.RepositoryAutomationEligible(ctx, source.String())
@@ -430,7 +430,7 @@ func openCINix(cfg config.Config, sqlite *store.SQLiteStore, admission *repoadmi
 			if t.Manual != nil || root == "" {
 				return graspci.NixAuthorization{}, nil
 			}
-			ev, err := ciNixFindEvent(ctx, admission, root, 1621)
+			ev, err := ciNixFindEvent(ctx, admission, root, nostr.KindIssue)
 			if err != nil || ev.PubKey != t.Event.PubKey {
 				return graspci.NixAuthorization{}, err
 			}
@@ -525,7 +525,7 @@ func resolveCINixSource(ctx context.Context, cfg config.Config, sqlite *store.SQ
 		return nil, err
 	}
 	base := graspci.NixSource{Trusted: maintainers[t.Event.PubKey.Hex()], GitDir: path}
-	err = admission.WalkVisible(ctx, nostr.Filter{Kinds: []nostr.Kind{30617}, Authors: []nostr.PubKey{key}, Tags: nostr.TagMap{"d": {t.Coordinate.RepoID}}}, func(ev nostr.Event) bool {
+	err = admission.WalkVisible(ctx, nostr.Filter{Kinds: []nostr.Kind{nostr.KindRepositoryAnnouncement}, Authors: []nostr.PubKey{key}, Tags: nostr.TagMap{"d": {t.Coordinate.RepoID}}}, func(ev nostr.Event) bool {
 		for _, tag := range ev.Tags {
 			if len(tag) < 2 {
 				continue
@@ -628,13 +628,13 @@ func resolveCINixSource(ctx context.Context, cfg config.Config, sqlite *store.SQ
 		}
 		return []graspci.NixSource{s}, nil
 	}
-	if t.Event.Kind == 1618 || t.Event.Kind == 1619 {
+	if t.Event.Kind == nostr.KindGitPullRequest || t.Event.Kind == nostr.KindGitPullRequestUpdate {
 		if t.Event.CreatedAt < nostr.Now()-1800 {
 			return nil, nil
 		}
 		root := t.Event.ID.Hex()
 		activity := "opened"
-		if t.Event.Kind == 1619 {
+		if t.Event.Kind == nostr.KindGitPullRequestUpdate {
 			root = ""
 			activity = "synchronize"
 			for _, tag := range t.Event.Tags {
@@ -687,36 +687,36 @@ func resolveCINixSource(ctx context.Context, cfg config.Config, sqlite *store.SQ
 		}
 		return []graspci.NixSource{s}, nil
 	}
-	if t.Event.Kind == 1621 || t.Event.Kind >= 1630 && t.Event.Kind <= 1632 {
+	if t.Event.Kind == nostr.KindIssue || t.Event.Kind >= nostr.KindStatusOpen && t.Event.Kind <= nostr.KindStatusClosed {
 		if t.Event.CreatedAt < nostr.Now()-1800 {
 			return nil, nil
 		}
 		rootID := t.Event.ID.Hex()
 		action, reason := "opened", ""
-		if t.Event.Kind != 1621 {
+		if t.Event.Kind != nostr.KindIssue {
 			rootID = ciNixRoot(t.Event)
 			switch t.Event.Kind {
-			case 1630:
+			case nostr.KindStatusOpen:
 				action = "reopened"
-			case 1631:
+			case nostr.KindStatusApplied:
 				action, reason = "closed", "completed"
-			case 1632:
+			case nostr.KindStatusClosed:
 				action, reason = "closed", "not_planned"
 			}
 		}
-		root, err := ciNixFindEvent(ctx, admission, rootID, 1621)
+		root, err := ciNixFindEvent(ctx, admission, rootID, nostr.KindIssue)
 		if err != nil {
 			return nil, err
 		}
 		if root.ID == (nostr.ID{}) || !ciNixContains(root, "a", t.Coordinate.String()) || root.PubKey != t.Event.PubKey && !maintainers[t.Event.PubKey.Hex()] {
 			return nil, nil
 		}
-		if t.Event.Kind != 1621 {
+		if t.Event.Kind != nostr.KindIssue {
 			prior, err := sqlite.PreviousNixIssueActivity(ctx, t.Coordinate.String(), t.Event.ID.Hex(), rootID)
 			if err != nil {
 				return nil, err
 			}
-			if prior == int(t.Event.Kind) || prior == 0 && t.Event.Kind == 1630 {
+			if prior == int(t.Event.Kind) || prior == 0 && t.Event.Kind == nostr.KindStatusOpen {
 				return nil, nil
 			}
 		}
@@ -734,7 +734,7 @@ func resolveCINixSource(ctx context.Context, cfg config.Config, sqlite *store.SQ
 		}
 		return []graspci.NixSource{s}, nil
 	}
-	if t.Event.Kind != 30618 {
+	if t.Event.Kind != nostr.KindRepositoryState {
 		return nil, nil
 	}
 	refs, _, err := nostrstate.ParseParitySignedRefs(t.Event)
@@ -875,7 +875,7 @@ func ciNixRoot(ev nostr.Event) string {
 }
 func ciNixDefaultState(ctx context.Context, a *repoadmission.Service, c nostrauthz.RepositoryCoordinate, maintainers map[string]bool) (nostr.Event, error) {
 	var best nostr.Event
-	err := a.WalkVisible(ctx, nostr.Filter{Kinds: []nostr.Kind{30618}, Tags: nostr.TagMap{"d": {c.RepoID}}}, func(ev nostr.Event) bool {
+	err := a.WalkVisible(ctx, nostr.Filter{Kinds: []nostr.Kind{nostr.KindRepositoryState}, Tags: nostr.TagMap{"d": {c.RepoID}}}, func(ev nostr.Event) bool {
 		// Owner state is unambiguously rooted in this perspective; other same-d
 		// states must explicitly bind the repository as well as the maintainer.
 		if ev.PubKey.Hex() != c.OwnerPubkey && (!maintainers[ev.PubKey.Hex()] || !ciNixContains(ev, "a", c.String())) {
@@ -958,8 +958,8 @@ func ciNixPRThread(ctx context.Context, a *repoadmission.Service, coordinate, ro
 		return nil, "", "", nil
 	}
 	var root, parent nostr.Event
-	err := a.WalkVisible(ctx, nostr.Filter{Kinds: []nostr.Kind{1618, 1619}, IDs: []nostr.ID{rootKey, parentKey}}, func(ev nostr.Event) bool {
-		if ev.ID == rootKey && ev.Kind == 1618 {
+	err := a.WalkVisible(ctx, nostr.Filter{Kinds: []nostr.Kind{nostr.KindGitPullRequest, nostr.KindGitPullRequestUpdate}, IDs: []nostr.ID{rootKey, parentKey}}, func(ev nostr.Event) bool {
+		if ev.ID == rootKey && ev.Kind == nostr.KindGitPullRequest {
 			root = ev
 		}
 		if ev.ID == parentKey {

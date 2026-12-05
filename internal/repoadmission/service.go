@@ -19,6 +19,7 @@ import (
 	"fiatjaf.com/nostr/eventstore"
 	"fiatjaf.com/nostr/eventstore/codec/betterbinary"
 	"fiatjaf.com/nostr/nip70"
+	"github.com/sharegap/grasp-gitea/internal/graspci/wire"
 	"github.com/sharegap/grasp-gitea/internal/nostrauthz"
 	"github.com/sharegap/grasp-gitea/internal/nostrverify"
 	"github.com/sharegap/grasp-gitea/internal/purgatory"
@@ -322,7 +323,7 @@ func (s *Service) RouteLiveSecret(ctx context.Context, in Input) error {
 	s.liveSecretMu.RLock()
 	handle := s.liveSecret
 	s.liveSecretMu.RUnlock()
-	if handle == nil || in.Origin != Client || in.Event.Kind != 29846 {
+	if handle == nil || in.Origin != Client || in.Event.Kind != wire.SecretUpdate {
 		return rejected("blocked: live secret routing unavailable")
 	}
 	if len(in.Event.Content) > 100*1024 || nostrverify.ValidateEventIDAndSignature(&in.Event) != nil || expired(in.Event, s.now()) {
@@ -1028,7 +1029,7 @@ func (s *Service) Promote(ctx context.Context, broadcast func(nostr.Event)) erro
 // existing status. It is not wired by default; W8 owns general deletion,
 // preemptive tombstones, history, and wire admission of kind 5.
 func (s *Service) ApplyCIStatusWithdrawal(ctx context.Context, deletion nostr.Event) error {
-	if deletion.Kind != 5 || nostrverify.ValidateEventIDAndSignature(&deletion) != nil {
+	if deletion.Kind != nostr.KindDeletion || nostrverify.ValidateEventIDAndSignature(&deletion) != nil {
 		return rejected("invalid: CI status withdrawal")
 	}
 	idTag, coordTag := deletion.Tags.Find("e"), deletion.Tags.Find("a")
@@ -1041,7 +1042,7 @@ func (s *Service) ApplyCIStatusWithdrawal(ctx context.Context, deletion nostr.Ev
 	}
 	s.writer.Lock()
 	defer s.writer.Unlock()
-	for status := range s.backend.QueryEvents(nostr.Filter{Kinds: []nostr.Kind{39844}, IDs: []nostr.ID{id}}, 1) {
+	for status := range s.backend.QueryEvents(nostr.Filter{Kinds: []nostr.Kind{wire.RepositoryStatus}, IDs: []nostr.ID{id}}, 1) {
 		address := "39844:" + status.PubKey.Hex() + ":" + status.Tags.GetD()
 		if status.ID == id && status.PubKey == deletion.PubKey && address == coordTag[1] && status.CreatedAt <= deletion.CreatedAt {
 			err := s.ledger.SuppressCIRepositoryStatus(ctx, id.Hex())

@@ -53,7 +53,7 @@ func runActTrigger(ctx context.Context, parityOwner bool, parity, legacy func(co
 func resolveActReplayRef(ctx context.Context, t graspci.Trigger, current nostr.Event, commit string, maintainers map[string]bool, peel func(string) (string, error), history func(context.Context, string, func(nostr.Event) bool) (bool, error)) (string, error) {
 	var ref string
 	match := func(state nostr.Event) bool {
-		if state.Kind != 30618 || !maintainers[state.PubKey.Hex()] || !state.VerifySignature() {
+		if state.Kind != nostr.KindRepositoryState || !maintainers[state.PubKey.Hex()] || !state.VerifySignature() {
 			return false
 		}
 		if !slices.ContainsFunc(state.Tags, func(tag nostr.Tag) bool { return len(tag) > 1 && tag[0] == "d" && tag[1] == t.Coordinate.RepoID }) {
