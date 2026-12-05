@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -71,6 +72,12 @@ func TestNixRenewalDetectsRemoteForcedCancellation(t *testing.T) {
 }
 
 func TestNixSchedulerScriptedProvider(t *testing.T) {
+	for _, scenario := range []string{"three secret jobs", "lease takeover", "maintainer revoked"} {
+		t.Run(scenario, func(t *testing.T) { testNixSchedulerScriptedProvider(t, scenario) })
+	}
+}
+
+func testNixSchedulerScriptedProvider(t *testing.T, scenario string) {
 	ctx, cancel := context.WithTimeout(t.Context(), 12*time.Second)
 	defer cancel()
 	coord, provider, recipient := nostr.Generate(), nostr.Generate(), nostr.Generate()
@@ -188,6 +195,14 @@ func TestNixSchedulerScriptedProvider(t *testing.T) {
 					t.Error(err)
 					return
 				}
+				if scenario != "three secret jobs" && tagValue(a, "job") == "test" {
+					select {
+					case held <- result:
+					case <-ctx.Done():
+						return
+					}
+					continue
+				}
 				if tagValue(a, "job") == "watch" {
 					watchOnce.Do(func() { close(watchStarted) })
 				}
@@ -300,8 +315,10 @@ jobs:
     secrets: [TOKEN]
   watch:
     needs: [test#unit]
+    secrets: [TOKEN]
     inputs: {test#unit: {artifacts: {report: required}}}
   finish:
+    secrets: [TOKEN]
     concurrency: {group: finishing}
     needs: [test, test#unit]
     inputs:
@@ -331,10 +348,16 @@ jobs:
 		return []NixSource{{GitDir: filepath.Join(dir, ".git"), Commit: commit, Trigger: workflow.Trigger{Kind: kind, Ref: "refs/heads/main", Activity: activity}, Thread: thread, Clones: []string{"https://git.example/repo.git"}, ResultRelays: []string{endpoint}}}, nil
 	}}
 	signer := NixWorkflowPublisher{Key: coord.Public(), Sign: func(ev *nostr.Event) error { return ev.Sign(coord) }}
+	bunker, bunkerClient := newTestBunker(t)
+	frontier, _ := bunkerFrontier(t, bunkerClient)
+	bunkerApply(t, frontier, 1, map[string]string{bunkerSecret: bunker.url(), "TOKEN": "scheduler-fixture-secret"})
+	var maintainer atomic.Bool
+	maintainer.Store(true)
+	var lastRunKey atomic.Pointer[runScopeKey]
 	checked := make(chan struct{}, 1)
 	worker := &NixWorker{Ledger: ledger, Catalog: catalog, Dialer: client, Publisher: signer, Prefix: "test", renewEvery: 100 * time.Millisecond, Authorize: func(ctx context.Context, b NixPlanBinding) (NixAuthorization, error) {
 		if b.Trigger.Manual != nil {
-			return NixAuthorization{Allowed: true}, nil
+			return NixAuthorization{Allowed: true, Secrets: maintainer.Load()}, nil
 		}
 		req, found, err := StandingRequest(ctx, ledger, repository.String(), map[string]bool{coord.Public().Hex(): true}, nil)
 		if !found {
@@ -344,9 +367,12 @@ jobs:
 			}
 			return NixAuthorization{}, err
 		}
-		return NixAuthorization{Allowed: true, CacheWrite: true, Secrets: true, Request: &req}, err
-	}, Secrets: func(context.Context, NixPlanBinding, []string) (map[string][]byte, error) {
-		return map[string][]byte{"TOKEN": []byte("scheduler-fixture-secret")}, nil
+		return NixAuthorization{Allowed: true, CacheWrite: maintainer.Load(), Secrets: maintainer.Load(), Request: &req}, err
+	}, Secrets: func(ctx context.Context, b NixPlanBinding, keys *RunSecretKeys, names []string) (map[string][]byte, error) {
+		values, err := frontier.ReleaseForRun(ctx, keys, b.Trigger, []string{"scope"}, names, nil,
+			func(context.Context, Trigger, string) (bool, error) { return maintainer.Load(), nil })
+		lastRunKey.Store(keys.scopes["scope"])
+		return values, err
 	}, Report: func(err error) { t.Log(err) }}
 	intake := Coordinator{PublicKey: coord.Public(), Ledger: ledger, Plan: p.Plan, PlanRestart: p.PlanRestart, PrepareQueued: signer.PrepareQueued, WakeBackend: worker.Wake, StatusPrefix: "test", ResolveScope: func(context.Context, nostrauthz.RepositoryCoordinate) (Scope, error) {
 		return Scope{Eligible: true, Maintainers: map[string]bool{coord.Public().Hex(): true}}, nil
@@ -396,7 +422,13 @@ jobs:
 	default:
 	}
 	request := control(wire.ServiceRequest, now)
-	for index, expect := range []string{"build", "build", "test", "watch", "finish"} {
+	expected := []string{"build", "build", "test"}
+	if scenario == "three secret jobs" {
+		expected = append(expected, "watch", "finish")
+	}
+	senders := map[string]bool{}
+	var firstSecretAllocation string
+	for index, expect := range expected {
 		select {
 		case <-ctx.Done():
 			t.Fatalf("did not dispatch %s", expect)
@@ -413,9 +445,17 @@ jobs:
 				if changed, err := catalog.Observe(ctx, rotated, endpoint, nostr.Now()); err != nil || !changed {
 					t.Fatalf("rotate: %v %v", changed, err)
 				}
+				ad = rotated
 			}
-			if expect == "test" && (a.Content == "" || strings.Contains(a.Content, "scheduler-fixture-secret") || tagValue(a, "recipient") != recipient.Public().Hex()) {
-				t.Fatal("secret-bearing allocation was not encrypted to the approved recipient")
+			if expect != "build" {
+				sender := tagValue(a, "sender")
+				if sender == "" || senders[sender] || a.Content == "" || strings.Contains(a.Content, "scheduler-fixture-secret") || tagValue(a, "recipient") != recipient.Public().Hex() {
+					t.Fatal("secret-bearing allocation did not use a unique sender and approved recipient")
+				}
+				senders[sender] = true
+				if firstSecretAllocation == "" {
+					firstSecretAllocation = a.ID.Hex()
+				}
 			}
 			if expect == "watch" {
 				found := false
@@ -441,6 +481,81 @@ jobs:
 			}
 		}
 	}
+	if scenario != "three secret jobs" {
+		var result nostr.Event
+		select {
+		case result = <-held:
+		case <-ctx.Done():
+			t.Fatal("did not reach first secret allocation")
+		}
+		var secretAllocation store.CINixAllocation
+		for {
+			wake := worker.changedChannel()
+			rows, err := ledger.NixAllocations(ctx, run)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if i := slices.IndexFunc(rows, func(a store.CINixAllocation) bool { return a.JobID == "test" && a.Acknowledged }); i >= 0 {
+				secretAllocation = rows[i]
+				break
+			}
+			select {
+			case <-wake:
+			case <-ctx.Done():
+				t.Fatal("secret allocation ACK not persisted")
+			}
+		}
+
+		if scenario == "lease takeover" {
+			job := &workflow.Job{System: "x86_64-linux", Secrets: []string{"TOKEN"}}
+			if allowed, err := worker.authorizeAllocation(ctx, NixPlanBinding{}, job, secretAllocation); err != nil || !allowed {
+				t.Fatalf("initial owner did not authorize the current secret provider: %v %v", allowed, err)
+			}
+			stopWorker()
+			<-finished
+			finished = nil
+			if key := lastRunKey.Load(); key == nil || key.secret != (nostr.SecretKey{}) {
+				t.Fatal("old owner retained its scope key across lease release")
+			}
+			for len(resultSubscriptions) > 0 {
+				<-resultSubscriptions
+			}
+			newLedger, err := db.ParityCILedger(coord.Public().Hex())
+			if err != nil {
+				t.Fatal(err)
+			}
+			worker.Ledger = newLedger
+			// This owner may observe existing allocations, but the provider
+			// is no longer secret-approved in its configuration.
+			stricter, err := nixprovider.NewCatalog([]nostr.PubKey{provider.Public()}, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if changed, err := stricter.Observe(ctx, ad, endpoint, nostr.Now()); err != nil || !changed {
+				t.Fatalf("seed recovery provider catalog: %v %v", changed, err)
+			}
+			worker.Catalog = stricter
+			if allowed, err := worker.authorizeAllocation(ctx, NixPlanBinding{}, job, secretAllocation); err != nil || allowed {
+				t.Fatalf("recovery authorized resend to revoked secret provider: %v %v", allowed, err)
+			}
+			workerCtx, stopWorker = context.WithCancel(ctx)
+			defer stopWorker()
+			finished = make(chan error, 1)
+			go func() { finished <- worker.Run(workerCtx) }()
+			for ready := false; !ready; {
+				select {
+				case id := <-resultSubscriptions:
+					ready = id == firstSecretAllocation
+				case <-ctx.Done():
+					t.Fatal("new bridge did not subscribe to existing secret allocation")
+				}
+			}
+		} else {
+			maintainer.Store(false)
+			worker.Wake()
+		}
+		broadcast(result)
+	}
 	for {
 		wake := worker.changedChannel()
 		r, ok, err := ledger.Run(ctx, run)
@@ -455,6 +570,30 @@ jobs:
 			t.Fatal("run did not finalize")
 		case <-wake:
 		}
+	}
+	if bunker.decrypts.Load() != 1 {
+		t.Fatalf("expected exactly one bunker unwrap, got %d", bunker.decrypts.Load())
+	}
+	if scenario != "three secret jobs" {
+		allocations, err := ledger.NixAllocations(ctx, run)
+		if err != nil || len(allocations) != 3 {
+			t.Fatal("pending secret jobs were allocated after revocation or takeover")
+		}
+		jobs, err := ledger.NixJobs(ctx, run)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, job := range jobs {
+			if job.ID != "watch" && job.ID != "finish" {
+				continue
+			}
+			proof, err := ledger.NixProof(ctx, job.ResultID)
+			var ev nostr.Event
+			if err != nil || json.Unmarshal(proof.Raw, &ev) != nil || tagValue(ev, "conclusion") != "startup_failure" {
+				t.Fatalf("pending job %s did not fail closed: %v", job.ID, err)
+			}
+		}
+		return
 	}
 	out, err := ledger.DueRelayDeliveries(ctx, 128)
 	if err != nil {

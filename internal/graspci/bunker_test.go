@@ -34,6 +34,9 @@ type testBunker struct {
 	mu                             sync.Mutex
 	clients                        map[nostr.PubKey]bool
 	now                            atomic.Int64
+	decryptRequests                chan nostr.Event
+	decryptWait                    <-chan struct{}
+	rejectDecryptPublish           bool
 }
 
 func newTestBunker(t *testing.T) (*testBunker, *SecretBunker) {
@@ -107,7 +110,11 @@ func newTestBunker(t *testing.T) (*testBunker, *SecretBunker) {
 					t.Error("invalid NIP-46 request")
 					return
 				}
-				if wsjson.Write(ctx, c, []any{"OK", ev.ID.Hex(), true, ""}) != nil {
+				accepted, reason := true, ""
+				if req.Method == "nip44_decrypt" && f.rejectDecryptPublish {
+					accepted, reason = false, "restricted: response mailbox is read-only"
+				}
+				if wsjson.Write(ctx, c, []any{"OK", ev.ID.Hex(), accepted, reason}) != nil {
 					return
 				}
 				response := nip46.Response{ID: req.ID}
@@ -136,6 +143,18 @@ func newTestBunker(t *testing.T) (*testBunker, *SecretBunker) {
 					}
 				case "nip44_decrypt":
 					f.decrypts.Add(1)
+					if f.decryptRequests != nil {
+						select {
+						case f.decryptRequests <- ev:
+						case <-ctx.Done():
+							return
+						}
+						select {
+						case <-f.decryptWait:
+						case <-ctx.Done():
+							return
+						}
+					}
 					f.mu.Lock()
 					allowed := f.clients[ev.PubKey]
 					f.mu.Unlock()
@@ -166,7 +185,11 @@ func newTestBunker(t *testing.T) (*testBunker, *SecretBunker) {
 				}
 				// A signed, correctly routed response with a stale correlation ID
 				// must not release a value or conclude the request.
-				for _, answer := range []nip46.Response{{ID: "unrelated", Result: "ignore"}, response} {
+				answers := []nip46.Response{{ID: "unrelated", Result: "ignore"}}
+				if req.Method == "nip44_decrypt" && response.Error == "" && f.mode.Load() == 0 {
+					answers = append(answers, nip46.Response{ID: req.ID, Result: "invalid matching result"})
+				}
+				for _, answer := range append(answers, response) {
 					raw, _ := json.Marshal(answer)
 					ct, err := nip44.Encrypt(string(raw), key)
 					if err != nil {
@@ -174,6 +197,11 @@ func newTestBunker(t *testing.T) (*testBunker, *SecretBunker) {
 					}
 					reply := nostr.Event{Kind: nostr.KindNostrConnect, CreatedAt: ev.CreatedAt, Tags: nostr.Tags{{"p", ev.PubKey.Hex()}}, Content: ct}
 					if reply.Sign(f.transport) != nil || wsjson.Write(ctx, c, []any{"EVENT", sub, reply}) != nil {
+						return
+					}
+				}
+				if (req.Method == "nip44_decrypt" && f.mode.Load() == 2) || (req.Method == "get_public_key" && f.mode.Load() == 4) {
+					if wsjson.Write(ctx, c, []any{"CLOSED", sub, "restricted: no matching key"}) != nil {
 						return
 					}
 				}
@@ -404,5 +432,131 @@ func TestCIBunkerResealRollback(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestCIBunkerFanoutUsesOneSignedRequest(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	f, working := newTestBunker(t)
+	f.decryptRequests = make(chan nostr.Event, 1)
+	allowReply := make(chan struct{})
+	f.decryptWait = allowReply
+	// ACK and the signed response come from different relay paths.
+	f.rejectDecryptPublish = true
+	silentRequests := make(chan nostr.Event, 1)
+	silent := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		ws, err := websocket.Accept(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer ws.CloseNow()
+		var frame []json.RawMessage
+		for wsjson.Read(ctx, ws, &frame) == nil {
+			switch string(frame[0]) {
+			case `"REQ"`:
+				var id string
+				if json.Unmarshal(frame[1], &id) != nil || wsjson.Write(ctx, ws, []any{"EOSE", id}) != nil {
+					return
+				}
+			case `"EVENT"`:
+				var ev nostr.Event
+				if json.Unmarshal(frame[1], &ev) != nil || wsjson.Write(ctx, ws, []any{"OK", ev.ID.Hex(), true, ""}) != nil {
+					return
+				}
+				key, err := nip44.GenerateConversationKey(ev.PubKey, f.transport)
+				if err != nil {
+					return
+				}
+				plain, err := nip44.Decrypt(ev.Content, key)
+				var req nip46.Request
+				if err != nil || json.Unmarshal([]byte(plain), &req) != nil {
+					t.Error("invalid bunker fanout ciphertext")
+					return
+				}
+				if req.Method == "nip44_decrypt" {
+					select {
+					case silentRequests <- ev:
+					case <-ctx.Done():
+						return
+					}
+				}
+			case `"CLOSE"`:
+				return
+			}
+		}
+	}))
+	t.Cleanup(silent.Close)
+	silentEndpoint := "wss" + strings.TrimPrefix(silent.URL, "https") + "/"
+	const stalled = "wss://stalled.fixture/"
+	stalledStarted := make(chan struct{})
+	stalledDone := make(chan struct{})
+	var trackStalled atomic.Bool
+	client := *working
+	client.Connect = func(ctx context.Context, ep string, sign relay.AuthSigner) (*relay.Session, error) {
+		if ep == stalled {
+			if trackStalled.Load() {
+				close(stalledStarted)
+				defer close(stalledDone)
+			}
+			<-ctx.Done()
+			return nil, ctx.Err()
+		}
+		if ep == silentEndpoint {
+			rel, err := relay.NewClientForEndpoint(ep, silent.Client().Transport, sign)
+			if err != nil {
+				return nil, err
+			}
+			return rel.Connect(ctx, ep)
+		}
+		return working.Connect(ctx, ep, sign)
+	}
+	s, _ := bunkerFrontier(t, &client)
+	binding := "bunker://" + f.transport.Public().Hex() + "?relay=" + url.QueryEscape(silentEndpoint) +
+		"&relay=" + url.QueryEscape(f.endpoint) + "&relay=" + url.QueryEscape(stalled) + "&secret=one-time-fixture"
+	bunkerApply(t, s, 1, map[string]string{bunkerSecret: binding, "TOKEN": "fanout-value"})
+	trackStalled.Store(true)
+	type result struct {
+		values map[string][]byte
+		err    error
+	}
+	finished := make(chan result, 1)
+	go func() {
+		values, err := bunkerRelease(ctx, s, "TOKEN")
+		finished <- result{values, err}
+	}()
+	var a, b nostr.Event
+	select {
+	case a = <-silentRequests:
+	case <-ctx.Done():
+		t.Fatal("no unwrap was published on the first, silent relay")
+	}
+	select {
+	case b = <-f.decryptRequests:
+	case <-ctx.Done():
+		t.Fatal("no unwrap was published on the responsive relay")
+	}
+	select {
+	case <-stalledStarted:
+	case <-ctx.Done():
+		t.Fatal("stalled path was not attempted")
+	}
+	close(allowReply)
+	if a.ID != b.ID || a.Content != b.Content || a.Sig != b.Sig {
+		t.Fatal("relay fanout minted a distinct unwrap request")
+	}
+	select {
+	case got := <-finished:
+		select {
+		case <-stalledDone:
+		default:
+			t.Fatal("winning RPC returned before cleanup of the stalled path")
+		}
+		defer clear(got.values["TOKEN"])
+		if got.err != nil || string(got.values["TOKEN"]) != "fanout-value" || f.decrypts.Load() != 1 {
+			t.Fatalf("responsive relay did not unlock the value: %v", got.err)
+		}
+	case <-ctx.Done():
+		t.Fatal("silent relay suppressed the valid response")
 	}
 }

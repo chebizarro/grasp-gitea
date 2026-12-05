@@ -191,19 +191,25 @@ func (b *SecretBunker) unwrap(ctx context.Context, credential string, k scopeSea
 	if c.pairing {
 		return ErrSecretStartupFailure
 	}
-	return b.session(ctx, &c, func(rpc bunkerRPC) error {
-		result, err := rpc("nip44_decrypt", []string{k.Ephemeral, k.Ciphertext})
-		if err != nil || len(result) != 64 {
-			return ErrSecretStartupFailure
-		}
-		raw := []byte(result)
-		defer clear(raw)
-		if _, err = hex.Decode(key[:], raw); err != nil || !validBunkerScalar(*key) || key.Public().Hex() != k.Public {
-			clear(key[:])
-			return ErrSecretStartupFailure
-		}
-		return nil
+	err = b.session(ctx, &c, func(rpc bunkerRPC) error {
+		err := rpc("nip44_decrypt", []string{k.Ephemeral, k.Ciphertext}, func(result string) bool {
+			if len(result) != 64 {
+				return false
+			}
+			raw := []byte(result)
+			defer clear(raw)
+			if _, err := hex.Decode(key[:], raw); err != nil || !validBunkerScalar(*key) || key.Public().Hex() != k.Public {
+				clear(key[:])
+				return false
+			}
+			return true
+		})
+		return err
 	})
+	if err != nil {
+		clear(key[:])
+	}
+	return err
 }
 
 func (r *SecretKeyring) encodeSecret(receipt store.CISecretReceipt, name string, data []byte, sealed bool) store.CISecretOperation {
@@ -411,7 +417,51 @@ func (s SecretFrontier) reseal(ctx context.Context, snapshot []store.CISecretVal
 	return rewrites, nil
 }
 
-func (s SecretFrontier) releaseScope(ctx context.Context, frontier []store.CISecretValue, names []string, values, operator map[string][]byte) error {
+// RunSecretKeys is single-owner state, not a cross-run cache. Only the scope
+// private key and its public identifier are retained between job handoffs.
+// A failed unwrap or changed sealing generation cannot trigger another RPC.
+// The owner must Close on every exit, including cancellation and lease loss.
+type RunSecretKeys struct {
+	scopes map[string]*runScopeKey
+	closed bool
+}
+
+type runScopeKey struct {
+	public string
+	secret nostr.SecretKey
+}
+
+func (keys *RunSecretKeys) Close() {
+	for _, k := range keys.scopes {
+		clear(k.secret[:])
+	}
+	clear(keys.scopes)
+	keys.closed = true
+}
+
+func (keys *RunSecretKeys) scope(ctx context.Context, s SecretFrontier, coordinate string, binding scopeBinding) (*runScopeKey, error) {
+	if keys == nil || keys.closed || ctx.Err() != nil {
+		return nil, ErrSecretStartupFailure
+	}
+	if k := keys.scopes[coordinate]; k != nil {
+		if k.public != binding.Key.Public || k.secret == (nostr.SecretKey{}) {
+			return nil, ErrSecretStartupFailure
+		}
+		return k, nil
+	}
+	if keys.scopes == nil {
+		keys.scopes = make(map[string]*runScopeKey)
+	}
+	k := &runScopeKey{public: binding.Key.Public}
+	keys.scopes[coordinate] = k
+	if err := s.Bunker.unwrap(ctx, binding.Credential, binding.Key, &k.secret); err != nil || ctx.Err() != nil {
+		clear(k.secret[:])
+		return nil, ErrSecretStartupFailure
+	}
+	return k, nil
+}
+
+func (s SecretFrontier) releaseScope(ctx context.Context, keys *RunSecretKeys, coordinate string, frontier []store.CISecretValue, names []string, values, operator map[string][]byte) error {
 	var binding scopeBinding
 	for _, row := range frontier {
 		if row.Name != bunkerSecret {
@@ -424,8 +474,7 @@ func (s SecretFrontier) releaseScope(ctx context.Context, frontier []store.CISec
 		}
 		break
 	}
-	var key nostr.SecretKey
-	defer clear(key[:])
+	var key *runScopeKey
 	for _, row := range frontier {
 		if row.Remove || row.Name == bunkerSecret || !slices.Contains(names, row.Name) || values[row.Name] != nil || operator[row.Name] != nil {
 			continue
@@ -437,12 +486,13 @@ func (s SecretFrontier) releaseScope(ctx context.Context, frontier []store.CISec
 			if binding.Credential == "" || s.Keys.openSecretJSON(row, &v) != nil || v.Key != binding.Key {
 				return ErrSecretStartupFailure
 			}
-			if key == (nostr.SecretKey{}) {
-				if err := s.Bunker.unwrap(ctx, binding.Credential, binding.Key, &key); err != nil {
+			if key == nil {
+				key, err = keys.scope(ctx, s, coordinate, binding)
+				if err != nil {
 					return err
 				}
 			}
-			value, err = v.open(key)
+			value, err = v.open(key.secret)
 		} else {
 			if binding.Credential != "" {
 				return ErrSecretStartupFailure
@@ -463,13 +513,23 @@ func (s SecretFrontier) releaseScope(ctx context.Context, frontier []store.CISec
 func (s SecretFrontier) Release(ctx context.Context, trigger Trigger, scopes, names []string, operator map[string][]byte,
 	authorize func(context.Context, Trigger, string) (bool, error),
 ) (map[string][]byte, error) {
+	keys := &RunSecretKeys{}
+	defer keys.Close()
+	return s.ReleaseForRun(ctx, keys, trigger, scopes, names, operator, authorize)
+}
+
+// ReleaseForRun rechecks the frontier and authority on every handoff. Only
+// the returned named values are plaintext; their caller owns clearing them.
+func (s SecretFrontier) ReleaseForRun(ctx context.Context, keys *RunSecretKeys, trigger Trigger, scopes, names []string, operator map[string][]byte,
+	authorize func(context.Context, Trigger, string) (bool, error),
+) (map[string][]byte, error) {
 	values := make(map[string][]byte, len(names))
 	cleanup := func() {
 		for _, value := range values {
 			clear(value)
 		}
 	}
-	if authorize == nil || len(scopes) == 0 || prBound(trigger) {
+	if keys == nil || keys.closed || ctx.Err() != nil || authorize == nil || len(scopes) == 0 || prBound(trigger) {
 		return nil, ErrSecretStartupFailure
 	}
 	for _, scope := range scopes {
@@ -485,7 +545,7 @@ func (s SecretFrontier) Release(ctx context.Context, trigger Trigger, scopes, na
 			cleanup()
 			return nil, ErrSecretStartupFailure
 		}
-		if err := s.releaseScope(ctx, frontier, names, values, operator); err != nil {
+		if err := s.releaseScope(ctx, keys, scope, frontier, names, values, operator); err != nil {
 			cleanup()
 			return nil, ErrSecretStartupFailure
 		}

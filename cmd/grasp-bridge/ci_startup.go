@@ -421,11 +421,11 @@ func openCINix(cfg config.Config, sqlite *store.SQLiteStore, admission *repoadmi
 		return a, nil
 	}
 	if inbox != nil {
-		worker.Secrets = func(ctx context.Context, b graspci.NixPlanBinding, names []string) (map[string][]byte, error) {
+		worker.Secrets = func(ctx context.Context, b graspci.NixPlanBinding, keys *graspci.RunSecretKeys, names []string) (map[string][]byte, error) {
 			if b.PRBound {
 				return nil, graspci.ErrSecretStartupFailure
 			}
-			return inbox.Frontier.Release(ctx, b.Trigger, []string{b.Trigger.Coordinate.String()}, names, nil, func(ctx context.Context, t graspci.Trigger, coordinate string) (bool, error) {
+			return inbox.Frontier.ReleaseForRun(ctx, keys, b.Trigger, []string{b.Trigger.Coordinate.String()}, names, nil, func(ctx context.Context, t graspci.Trigger, coordinate string) (bool, error) {
 				current, err := intake.ResolveScope(ctx, t.Coordinate)
 				return err == nil && coordinate == t.Coordinate.String() && current.Eligible && current.Maintainers[t.Event.PubKey.Hex()] && intake.RepositoryReady(coordinate), err
 			})

@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 
@@ -191,20 +192,22 @@ func (b *SecretBunker) enroll(ctx context.Context, raw string) (string, nostr.Pu
 	var user nostr.PubKey
 	err = b.session(ctx, &c, func(rpc bunkerRPC) error {
 		if c.pairing {
-			ack, err := rpc("connect", []string{c.remote.Hex(), c.secret, "get_public_key,nip44_decrypt", `{"name":"GRASP CI secrets"}`})
-			if err != nil || (ack != "ack" && (c.secret == "" || ack != c.secret)) {
+			err := rpc("connect", []string{c.remote.Hex(), c.secret, "get_public_key,nip44_decrypt", `{"name":"GRASP CI secrets"}`}, func(ack string) bool {
+				return ack == "ack" || (c.secret != "" && ack == c.secret)
+			})
+			if err != nil {
 				return ErrSecretStartupFailure
 			}
 		}
-		result, err := rpc("get_public_key", []string{})
-		if err != nil {
-			return err
-		}
-		user, err = bunkerPubkey(result)
-		if err != nil || user == c.client.Public() || (b.PermitUser != nil && !b.PermitUser(user)) {
-			return ErrSecretStartupFailure
-		}
-		return nil
+		err := rpc("get_public_key", []string{}, func(result string) bool {
+			pk, err := bunkerPubkey(result)
+			if err != nil || pk == c.client.Public() || (b.PermitUser != nil && !b.PermitUser(pk)) {
+				return false
+			}
+			user = pk
+			return true
+		})
+		return err
 	})
 	if err != nil {
 		return "", nostr.PubKey{}, err
@@ -212,14 +215,14 @@ func (b *SecretBunker) enroll(ctx context.Context, raw string) (string, nostr.Pu
 	return durable, user, nil
 }
 
-type bunkerRPC func(string, []string) (string, error)
+// accept validates a successful result on the caller goroutine. A refusal
+// is terminal; a malformed result on one relay need not discard another path.
+type bunkerRPC func(method string, params []string, accept func(string) bool) error
 
 func (b *SecretBunker) session(ctx context.Context, c *bunkerConnection, run func(bunkerRPC) error) error {
 	if b == nil || c.client.Public() == c.remote || (b.PermitClient != nil && !b.PermitClient(c.client)) {
 		return ErrSecretStartupFailure
 	}
-	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
-	defer cancel()
 	sign := func(ev *nostr.Event) error { return ev.Sign(c.client) }
 	connect := b.Connect
 	if connect == nil {
@@ -235,81 +238,124 @@ func (b *SecretBunker) session(ctx context.Context, c *bunkerConnection, run fun
 		return ErrSecretStartupFailure
 	}
 	defer clear(key[:])
-	for _, ep := range c.relays {
-		if ctx.Err() != nil {
-			break
+	return run(func(method string, params []string, accept func(string) bool) error {
+		now := b.Now
+		if now == nil {
+			now = nostr.Now
 		}
-		s, err := connect(ctx, ep, sign)
+		var nonce [16]byte
+		rand.Read(nonce[:])
+		id := hex.EncodeToString(nonce[:])
+		raw, err := json.Marshal(nip46.Request{ID: id, Method: method, Params: params})
 		if err != nil {
-			continue
+			return ErrSecretStartupFailure
 		}
-		sub, err := s.Subscribe(ctx, filter)
+		content, err := nip44.Encrypt(string(raw), key)
+		clear(raw)
 		if err != nil {
-			s.Close()
-			continue
+			return ErrSecretStartupFailure
 		}
-		if !bunkerReady(ctx, sub) {
-			sub.Close()
-			s.Close()
-			continue
+		request := nostr.Event{Kind: nostr.KindNostrConnect, CreatedAt: now(), Tags: nostr.Tags{{"p", c.remote.Hex()}}, Content: content}
+		if sign(&request) != nil {
+			return ErrSecretStartupFailure
 		}
-		defer s.Close()
-		defer sub.Close()
-		// Do not resend an RPC on another relay after publication: a pairing
-		// may be consumed, and a release must issue exactly one unwrap.
-		return run(func(method string, params []string) (string, error) {
-			now := b.Now
-			if now == nil {
-				now = nostr.Now
+
+		// Fan out the same signed event and request ID, never distinct
+		// unwrap calls. Each path subscribes through EOSE before it sends.
+		callCtx, endCall := context.WithTimeout(ctx, 20*time.Second)
+		replies := make(chan *nip46.Response, len(c.relays))
+		acks := make(chan bool, len(c.relays))
+		var attempts sync.WaitGroup
+		// All paths race independently. Once acknowledged and answered,
+		// cancel unfinished paths without waiting for their deadlines.
+		defer func() { endCall(); attempts.Wait() }()
+		emit := func(response *nip46.Response) {
+			select {
+			case replies <- response:
+			case <-callCtx.Done():
 			}
-			idBytes := [16]byte{}
-			rand.Read(idBytes[:])
-			id := hex.EncodeToString(idBytes[:])
-			raw, err := json.Marshal(nip46.Request{ID: id, Method: method, Params: params})
-			if err != nil {
-				return "", ErrSecretStartupFailure
-			}
-			content, err := nip44.Encrypt(string(raw), key)
-			clear(raw)
-			if err != nil {
-				return "", ErrSecretStartupFailure
-			}
-			request := nostr.Event{Kind: nostr.KindNostrConnect, CreatedAt: now(), Tags: nostr.Tags{{"p", c.remote.Hex()}}, Content: content}
-			if sign(&request) != nil {
-				return "", ErrSecretStartupFailure
-			}
-			if _, err = s.Publish(ctx, request); err != nil {
-				return "", ErrSecretStartupFailure
-			}
-			for {
-				frame, err := sub.Next(ctx)
+		}
+		for _, ep := range c.relays {
+			attempts.Go(func() {
+				defer emit(nil) // This response path cannot produce any more replies.
+				s, err := connect(callCtx, ep, sign)
 				if err != nil {
-					return "", ErrSecretStartupFailure
+					acks <- false
+					return
 				}
-				switch frame.Type {
-				case "CLOSED":
-					if sub.RetryAuth(ctx, frame.Reason) != nil {
-						return "", ErrSecretStartupFailure
-					}
-				case "EVENT":
-					// Session checks event ID, signature, kind, author and #p.
-					plain, err := nip44.Decrypt(frame.Event.Content, key)
-					if err != nil {
-						continue
-					}
-					var response nip46.Response
-					if json.Unmarshal([]byte(plain), &response) != nil || response.ID != id {
-						continue
-					}
-					if response.Error != "" || response.Result == "" || response.Result == "auth_url" {
-						return "", ErrSecretStartupFailure
-					}
-					return response.Result, nil
+				defer s.Close()
+				sub, err := s.Subscribe(callCtx, filter)
+				if err != nil {
+					acks <- false
+					return
+				}
+				defer sub.Close()
+				if !bunkerReady(callCtx, sub) {
+					acks <- false
+					return
+				}
+				published := make(chan struct{})
+				go func() {
+					defer close(published)
+					_, err := s.Publish(callCtx, request)
+					acks <- err == nil
+				}()
+				bunkerReplies(callCtx, sub, id, key, emit)
+				<-published
+			})
+		}
+		var first *nip46.Response
+		acknowledged := false
+		for sending, receiving := len(c.relays), len(c.relays); (acknowledged || sending > 0) && (first != nil || receiving > 0); {
+			select {
+			case <-callCtx.Done():
+				return ErrSecretStartupFailure
+			case ok := <-acks:
+				sending--
+				acknowledged = acknowledged || ok
+			case response := <-replies:
+				if response == nil {
+					receiving--
+				} else if first == nil && (response.Error != "" || response.Result == "auth_url" || accept(response.Result)) {
+					first = response
 				}
 			}
-		})
+			if acknowledged && first != nil {
+				if callCtx.Err() != nil || first.Error != "" || first.Result == "" || first.Result == "auth_url" {
+					return ErrSecretStartupFailure
+				}
+				return nil
+			}
+		}
+		return ErrSecretStartupFailure
+	})
+}
+
+func bunkerReplies(ctx context.Context, sub *relay.Subscription, id string, key [32]byte, emit func(*nip46.Response)) {
+	defer clear(key[:])
+	for {
+		frame, err := sub.Next(ctx)
+		if err != nil {
+			return
+		}
+		switch frame.Type {
+		case "CLOSED":
+			if sub.RetryAuth(ctx, frame.Reason) != nil {
+				return
+			}
+		case "EVENT":
+			// Session checks signature, event ID, kind, author and #p.
+			plain, err := nip44.Decrypt(frame.Event.Content, key)
+			if err != nil {
+				continue
+			}
+			var response nip46.Response
+			if json.Unmarshal([]byte(plain), &response) == nil && response.ID == id &&
+				(response.Result != "" || response.Error != "") {
+				emit(&response)
+			}
+		}
 	}
-	return ErrSecretStartupFailure
 }
 
 func bunkerReady(ctx context.Context, sub *relay.Subscription) bool {
