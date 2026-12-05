@@ -23,6 +23,8 @@ type ActPlanDocument struct {
 	Source         []byte `json:"workflow_bytes"`
 	Event          string `json:"act_event"`
 	RefusedRestart bool   `json:"refused_restart,omitempty"`
+	Ref            string `json:"verified_ref,omitempty"`
+	Activity       string `json:"verified_activity,omitempty"`
 }
 
 func (p ActPlanner) Plan(ctx context.Context, t Trigger) ([]WorkflowIntent, error) {
@@ -38,6 +40,10 @@ func (p ActPlanner) PlanRestart(ctx context.Context, t Trigger, _ nostr.Event) (
 	return p.plan(ctx, t, true)
 }
 
+func actSourceAuthorized(t Trigger, s NixSource) bool {
+	return s.Trusted || t.Manual == nil && s.PRBound && s.Trigger.Kind == workflow.PullRequest
+}
+
 func (p ActPlanner) plan(ctx context.Context, t Trigger, refuseRestart bool) ([]WorkflowIntent, error) {
 	if p.Resolve == nil {
 		return nil, errors.New("act planner has no admitted source resolver")
@@ -51,6 +57,9 @@ func (p ActPlanner) plan(ctx context.Context, t Trigger, refuseRestart bool) ([]
 	}
 	var plans []WorkflowIntent
 	for _, s := range sources {
+		if !actSourceAuthorized(t, s) {
+			continue
+		}
 		if len(s.ResultRelays) == 0 || len(s.Commits) == 0 || s.Commit != s.Commits[0] {
 			continue
 		}
@@ -102,7 +111,7 @@ func (p ActPlanner) plan(ctx context.Context, t Trigger, refuseRestart bool) ([]
 			if err != nil {
 				return nil, err
 			}
-			document, err := json.Marshal(ActPlanDocument{SchemaVersion: 1, Source: file.Content, Event: event, RefusedRestart: refuseRestart})
+			document, err := json.Marshal(ActPlanDocument{SchemaVersion: 1, Source: file.Content, Event: event, RefusedRestart: refuseRestart, Ref: s.Trigger.Ref, Activity: s.Trigger.Activity})
 			if err != nil {
 				return nil, err
 			}

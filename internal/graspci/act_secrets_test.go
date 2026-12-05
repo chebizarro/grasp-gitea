@@ -136,7 +136,7 @@ jobs:
 						t.Fatalf("commit binding before launch: %d %v", n, err)
 					}
 				}
-				err := launch(ctx, func() error {
+				err := launch.Start(ctx, func() error {
 					launches++
 					if !bytes.Equal(values["TOKEN"], []byte(token)) {
 						t.Fatal("launcher got incorrect secret")

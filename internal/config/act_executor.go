@@ -24,8 +24,9 @@ var actImageDigest = regexp.MustCompile(`^[a-z0-9][a-z0-9.-]*(?::[0-9]+)?/[a-z0-
 var actAbsolutePath = regexp.MustCompile(`^/[a-zA-Z0-9_./-]+$`)
 
 type ActExecutorManifest struct {
-	SchemaVersion int                        `json:"schema_version"`
-	Lanes         map[string]ActExecutorLane `json:"lanes"`
+	SchemaVersion   int                        `json:"schema_version"`
+	ContributorLane string                     `json:"contributor_lane,omitempty"`
+	Lanes           map[string]ActExecutorLane `json:"lanes"`
 }
 
 type ActExecutorLane struct {
@@ -122,6 +123,12 @@ func LoadActExecutorManifest(file string) (*ActExecutorManifest, error) {
 		}
 		if err := lane.validate(); err != nil {
 			return nil, fmt.Errorf("lane %s: %w", selector, err)
+		}
+	}
+	if m.ContributorLane != "" {
+		lane, ok := m.Lanes[m.ContributorLane]
+		if !ok || lane.Isolation != "hardware-vm" {
+			return nil, errors.New("contributor_lane must reference a hardware-vm lane")
 		}
 	}
 	return &m, nil

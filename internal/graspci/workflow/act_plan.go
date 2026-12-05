@@ -83,6 +83,17 @@ func ParseAct(raw []byte) (*ActPlan, error) {
 	} else if err := n.Decode(&p.Triggers); err != nil || len(p.Triggers) == 0 {
 		return nil, unsupportedAct("invalid or unsupported trigger declaration")
 	}
+	// The shared matcher implements the Nix reference semantics. Refuse
+	// Act ref exclusions rather than silently interpreting them as literals.
+	for _, filters := range p.Triggers {
+		for _, key := range []string{"branches", "branches-ignore", "tags", "tags-ignore"} {
+			for _, pattern := range filters[key] {
+				if strings.HasPrefix(pattern, "!") {
+					return nil, unsupportedAct("negated ref filter patterns")
+				}
+			}
+		}
+	}
 	jobs := fields["jobs"]
 	if jobs == nil || jobs.Kind != yaml.MappingNode || len(jobs.Content) == 0 || len(jobs.Content)/2 > maxActUnits {
 		return nil, unsupportedAct("invalid job count or mapping")
@@ -312,6 +323,9 @@ func validateActStep(n *yaml.Node, matrix map[string]string) error {
 			return unsupportedAct("invalid step environment")
 		}
 		for i := 0; i < len(e.Content); i += 2 {
+			if !actEnvName.MatchString(e.Content[i].Value) || strings.HasPrefix(e.Content[i].Value, "_GRASP_ACT_") {
+				return unsupportedAct("invalid or reserved step environment variable")
+			}
 			if e.Content[i+1].Tag != "!!str" {
 				return unsupportedAct("step environment values must be strings")
 			}
@@ -382,8 +396,54 @@ func (c ActCell) SecretNames() []string {
 
 // Manifest gives act one job and at most one matrix cell, preserving the job
 // identifier and matrix context while omitting outer policy handled by W11.
-func (c ActCell) Manifest(id, event string) ([]byte, error) {
-	j := map[string]any{"runs-on": c.Label, "steps": c.steps}
+func (c ActCell) Manifest(id, event string) ([]byte, error) { return c.manifest(id, event, c.steps) }
+
+var actEnvName = regexp.MustCompile(`^[a-zA-Z_][a-zA-Z0-9_]*$`)
+
+// IsolatedManifest runs the controlled shell as a different UID and in a
+// separate terminal session. Workflow-defined environment names are restored
+// only after the UID change, never in the loader of the trusted shell driver.
+func (c ActCell) IsolatedManifest(id, event string) ([]byte, error) {
+	steps := make([]map[string]any, 0, len(c.steps))
+	for _, node := range c.steps {
+		f, err := actFields(node, "run", "name", "id", "shell", "env")
+		if err != nil {
+			return nil, err
+		}
+		shell := "/bin/bash --noprofile --norc -eo pipefail"
+		if f["shell"] != nil && f["shell"].Value == "sh" {
+			shell = "/bin/sh -e"
+		}
+		step := map[string]any{"shell": "/usr/bin/setsid --wait /usr/bin/setpriv --reuid=65534 --regid=65534 --clear-groups --no-new-privs " + shell + " {0}"}
+		for _, key := range []string{"id", "name"} {
+			if f[key] != nil {
+				step[key] = f[key].Value
+			}
+		}
+		var script strings.Builder
+		script.WriteString("exec </dev/null >/dev/null 2>&1\n")
+		if env := f["env"]; env != nil {
+			renamed := map[string]string{}
+			for i := 0; i < len(env.Content); i += 2 {
+				name := env.Content[i].Value
+				if !actEnvName.MatchString(name) || strings.HasPrefix(name, "_GRASP_ACT_") {
+					return nil, unsupportedAct("unsafe step environment name")
+				}
+				alias := fmt.Sprintf("_GRASP_ACT_%d", i/2)
+				renamed[alias] = env.Content[i+1].Value
+				fmt.Fprintf(&script, "export %s=\"${%s}\"; unset %s\n", name, alias, alias)
+			}
+			step["env"] = renamed
+		}
+		script.WriteString(f["run"].Value)
+		step["run"] = script.String()
+		steps = append(steps, step)
+	}
+	return c.manifest(id, event, steps)
+}
+
+func (c ActCell) manifest(id, event string, steps any) ([]byte, error) {
+	j := map[string]any{"runs-on": c.Label, "steps": steps}
 	if len(c.Matrix) != 0 {
 		singleton := make(map[string][]string, len(c.Matrix))
 		for k, v := range c.Matrix {

@@ -14,6 +14,7 @@ import (
 	"github.com/sharegap/grasp-gitea/internal/config"
 	"github.com/sharegap/grasp-gitea/internal/graspci"
 	"github.com/sharegap/grasp-gitea/internal/graspci/workflow"
+	"github.com/sharegap/grasp-gitea/internal/nostrstate"
 	"github.com/sharegap/grasp-gitea/internal/repoadmission"
 	"github.com/sharegap/grasp-gitea/internal/store"
 )
@@ -47,6 +48,87 @@ func runActTrigger(ctx context.Context, parityOwner bool, parity, legacy func(co
 	return nil
 }
 
+// resolveActReplayRef only trusts signed states actually admitted for this
+// repository, never ancestry in the object store shared with PR submissions.
+func resolveActReplayRef(ctx context.Context, t graspci.Trigger, current nostr.Event, commit string, maintainers map[string]bool, peel func(string) (string, error), history func(context.Context, string, func(nostr.Event) bool) (bool, error)) (string, error) {
+	var ref string
+	match := func(state nostr.Event) bool {
+		if state.Kind != 30618 || !maintainers[state.PubKey.Hex()] || !state.VerifySignature() {
+			return false
+		}
+		if !slices.ContainsFunc(state.Tags, func(tag nostr.Tag) bool { return len(tag) > 1 && tag[0] == "d" && tag[1] == t.Coordinate.RepoID }) {
+			return false
+		}
+		if t.Manual.Ref != "" {
+			if ciNixManualInState(state, t.Manual.Ref, commit, t.Manual.Commits, peel) {
+				ref = t.Manual.Ref
+				return true
+			}
+			return false
+		}
+		refs, head, err := nostrstate.ParseParitySignedRefs(state)
+		if err != nil {
+			return false
+		}
+		if head != "" && ciNixManualInState(state, head, commit, t.Manual.Commits, peel) {
+			ref = head
+			return true
+		}
+		names := make([]string, 0, len(refs))
+		for name := range refs {
+			names = append(names, name)
+		}
+		slices.Sort(names)
+		for _, name := range names {
+			if ciNixManualInState(state, name, commit, t.Manual.Commits, peel) {
+				ref = name
+				return true
+			}
+		}
+		return false
+	}
+	if match(current) {
+		return ref, nil
+	}
+	_, err := history(ctx, t.Coordinate.String(), match)
+	return ref, err
+}
+
+// A maintainer issuing a replay does not elevate the author of the PR snapshot.
+func actContributorPR(thread nostr.Tags, maintainers map[string]bool) bool {
+	for _, tag := range thread {
+		if len(tag) > 1 && tag[0] == "P" {
+			return !maintainers[tag[1]]
+		}
+	}
+	return true
+}
+
+// actStatusGeneration serializes a ready-set change and its withdrawal
+// against publishing a repository status based on a previously read snapshot.
+type actStatusGeneration struct {
+	mu       sync.Mutex
+	revision uint64
+}
+
+func (g *actStatusGeneration) read() uint64 { g.mu.Lock(); defer g.mu.Unlock(); return g.revision }
+func (g *actStatusGeneration) change(update func() bool) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if update() {
+		g.revision++
+	}
+}
+func (g *actStatusGeneration) commit(revision uint64, publish func()) bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if revision != g.revision {
+		return false
+	}
+	publish()
+	return true
+}
+
 func isActWorkflow(path string) bool {
 	for _, root := range []string{workflow.ActPreferredRoot, workflow.ActLegacyRoot, ".gitea/workflows", ".github/workflows", ".hive/workflows"} {
 		if strings.HasPrefix(path, root+"/") {
@@ -75,25 +157,40 @@ func openCIAct(cfg config.Config, sqlite *store.SQLiteStore, admission *repoadmi
 		report(err)
 	}
 	ready := map[string]bool{}
-	var readyMu sync.Mutex
+	var readyMu, probeMu sync.Mutex
+	var projection actStatusGeneration
+	var withdrawPending bool // guarded by projection
 	changes := make(chan struct{}, 1)
 	setReady := func(ctx context.Context, selector string, value bool) {
-		readyMu.Lock()
-		old := ready[selector]
-		ready[selector] = value
-		readyMu.Unlock()
-		if old == value {
-			return
-		}
-		select {
-		case changes <- struct{}{}:
-		default:
-		}
-		if old && !value && intake.RepositoryStatus != nil {
-			if err := intake.RepositoryStatus.WithdrawAll(ctx, time.Now()); err != nil && report != nil {
-				report(err)
+		projection.change(func() bool {
+			readyMu.Lock()
+			old := ready[selector]
+			ready[selector] = value
+			readyMu.Unlock()
+			changed := old != value
+			if changed {
+				select {
+				case changes <- struct{}{}:
+				default:
+				}
 			}
-		}
+			withdrawPending = withdrawPending || (old && !value && intake.RepositoryStatus != nil)
+			if withdrawPending {
+				if err := intake.RepositoryStatus.WithdrawAll(ctx, time.Now()); err != nil {
+					if report != nil {
+						report(err)
+					}
+				} else {
+					withdrawPending = false
+				}
+			}
+			return changed
+		})
+	}
+	probe := func(ctx context.Context, selector string, lane config.ActExecutorLane) {
+		probeMu.Lock()
+		defer probeMu.Unlock()
+		setReady(ctx, selector, executor.Ready(ctx, lane) == nil)
 	}
 	capTags := func() nostr.Tags {
 		readyMu.Lock()
@@ -123,7 +220,7 @@ func openCIAct(cfg config.Config, sqlite *store.SQLiteStore, admission *repoadmi
 		if err != nil || !scope.Eligible {
 			return nil, err
 		}
-		sources, err := resolveCINixSource(ctx, cfg, sqlite, admission, t, scope.Maintainers)
+		sources, err := resolveCINixSource(ctx, cfg, sqlite, admission, t, scope.Maintainers, true)
 		if err != nil {
 			return nil, err
 		}
@@ -142,7 +239,7 @@ func openCIAct(cfg config.Config, sqlite *store.SQLiteStore, admission *repoadmi
 			report(err)
 		}
 	}}
-	w := graspci.ActWorker{Ledger: ledger, Publisher: graspci.NixWorkflowPublisher{Key: publisher.PublicKey, Sign: publisher.Sign}, ActKey: key.Public(), SignAct: func(e *nostr.Event) error { return e.Sign(key) }, RequestRequired: cfg.GRASPCIExecutionPolicy == "request-required"}
+	w := graspci.ActWorker{Refused: report, ContributorLane: cfg.GRASPCIActExecutor.ContributorLane, Ledger: ledger, Publisher: graspci.NixWorkflowPublisher{Key: publisher.PublicKey, Sign: publisher.Sign}, ActKey: key.Public(), SignAct: func(e *nostr.Event) error { return e.Sign(key) }, RequestRequired: cfg.GRASPCIExecutionPolicy == "request-required"}
 	w.Lane = func(selector string) (config.ActExecutorLane, bool) {
 		if executor == nil {
 			return config.ActExecutorLane{}, false
@@ -155,13 +252,16 @@ func openCIAct(cfg config.Config, sqlite *store.SQLiteStore, admission *repoadmi
 		}
 		return cfg.ActLane(selector)
 	}
+	if executor != nil {
+		w.Reap = executor.ReapSandbox
+	}
 	w.RunGuarded = func(ctx context.Context, l config.ActExecutorLane, id, event string, cell workflow.ActCell, archive []byte, secrets map[string][]byte, reserve graspci.ActLaunch) (graspci.ActInvocationEvidence, error) {
 		if executor == nil {
 			return graspci.ActInvocationEvidence{}, errors.New("act executor is unavailable")
 		}
 		result, err := executor.RunGuardedUnit(ctx, l, id, event, cell, archive, secrets, reserve)
 		if err != nil && !errors.Is(err, graspci.ErrSecretStartupFailure) && ctx.Err() == nil {
-			setReady(ctx, "act:"+cell.Label, executor.Ready(ctx, l) == nil)
+			probe(ctx, "act:"+cell.Label, l)
 		}
 		return result, err
 	}
@@ -188,8 +288,9 @@ func openCIAct(cfg config.Config, sqlite *store.SQLiteStore, admission *repoadmi
 		}
 		trusted := scope.Maintainers[t.Event.PubKey.Hex()]
 		if !trusted && (!b.PRBound || t.Manual != nil) {
-			return graspci.ActAuthorization{}, nil
+			return graspci.ActAuthorization{PermanentDenial: true}, nil
 		}
+		contributorPR := false
 		if b.PRBound || t.Manual != nil {
 			var commit string
 			for _, tag := range b.Common {
@@ -202,11 +303,15 @@ func openCIAct(cfg config.Config, sqlite *store.SQLiteStore, admission *repoadmi
 			if err != nil {
 				return graspci.ActAuthorization{}, err
 			}
-			if !slices.ContainsFunc(current, func(s graspci.NixSource) bool { return s.Commit == commit && s.PRBound == b.PRBound }) {
+			idx := slices.IndexFunc(current, func(s graspci.NixSource) bool { return s.Commit == commit && s.PRBound == b.PRBound })
+			if idx < 0 {
 				return graspci.ActAuthorization{}, nil
 			}
+			if b.PRBound {
+				contributorPR = actContributorPR(current[idx].Thread, scope.Maintainers)
+			}
 		}
-		a := graspci.ActAuthorization{Allowed: true, ConfirmedMaintainer: trusted}
+		a := graspci.ActAuthorization{Allowed: true, ConfirmedMaintainer: trusted, ContributorPR: contributorPR}
 		if t.Manual == nil && w.RequestRequired {
 			req, found, err := graspci.StandingRequest(ctx, ledger, t.Coordinate.String(), scope.Maintainers, nil)
 			if err != nil || !found {
@@ -232,29 +337,35 @@ func openCIAct(cfg config.Config, sqlite *store.SQLiteStore, admission *repoadmi
 		if intake.RepositoryStatus == nil {
 			return
 		}
-		tags := capTags()
-		if len(tags) == 0 {
-			return
-		}
+		generation := projection.read()
 		scope, err := intake.ResolveScope(ctx, b.Trigger.Coordinate)
 		if err != nil || !scope.Eligible {
 			return
 		}
-		var closure []string
-		for key, confirmed := range scope.Maintainers {
-			if confirmed {
-				closure = append(closure, "30617:"+key+":"+b.Trigger.Coordinate.RepoID)
+		projection.commit(generation, func() {
+			if withdrawPending {
+				return
 			}
-		}
-		for _, tag := range b.Common {
-			if len(tag) > 1 && tag[0] == "w" {
-				tags = append(tags, nostr.Tag{"workflow-path", tag[1]})
-				break
+			tags := capTags()
+			if len(tags) == 0 {
+				return
 			}
-		}
-		if err := intake.RepositoryStatus.StartActing(ctx, time.Now(), b.Trigger.Coordinate.String(), closure, tags, b.ResultRelays); err != nil && report != nil {
-			report(err)
-		}
+			var closure []string
+			for key, confirmed := range scope.Maintainers {
+				if confirmed {
+					closure = append(closure, "30617:"+key+":"+b.Trigger.Coordinate.RepoID)
+				}
+			}
+			for _, tag := range b.Common {
+				if len(tag) > 1 && tag[0] == "w" {
+					tags = append(tags, nostr.Tag{"workflow-path", tag[1]})
+					break
+				}
+			}
+			if err := intake.RepositoryStatus.StartActing(ctx, time.Now(), b.Trigger.Coordinate.String(), closure, tags, b.ResultRelays); err != nil && report != nil {
+				report(err)
+			}
+		})
 	}
 	previousPlan, previousQueued, previousWake, previousRestart := intake.Plan, intake.PrepareQueued, intake.WakeBackend, intake.PlanRestart
 	intake.Plan = func(ctx context.Context, t graspci.Trigger) ([]graspci.WorkflowIntent, error) {
@@ -317,7 +428,7 @@ func openCIAct(cfg config.Config, sqlite *store.SQLiteStore, admission *repoadmi
 				for _, selector := range cfg.GRASPCIActSelectors {
 					lane, ok := cfg.ActLane(selector)
 					if ok {
-						setReady(workerCtx, selector, executor.Ready(workerCtx, lane) == nil)
+						probe(workerCtx, selector, lane)
 					}
 				}
 				if first {

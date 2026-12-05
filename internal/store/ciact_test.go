@@ -32,6 +32,8 @@ func TestActLedgerKeepsReceiptsAndDoesNotRelaunch(t *testing.T) {
 		t.Fatal(err)
 	}
 	checkActLedger(t, a, b)
+	t.Run("staged-cancellation-and-recovery", func(t *testing.T) { checkActStagedCancellation(t, a, b) })
+	t.Run("deferred-queue-does-not-starve", func(t *testing.T) { checkActDeferredQueue(t, a) })
 }
 
 func TestActPostgresLedgerKeepsReceiptsAndDoesNotRelaunch(t *testing.T) {
@@ -64,7 +66,173 @@ func TestActPostgresLedgerKeepsReceiptsAndDoesNotRelaunch(t *testing.T) {
 		t.Fatal(err)
 	}
 	checkActLedger(t, a, b)
+	t.Run("staged-cancellation-and-recovery", func(t *testing.T) { checkActStagedCancellation(t, a, b) })
+	t.Run("deferred-queue-does-not-starve", func(t *testing.T) { checkActDeferredQueue(t, a) })
+	t.Run("frontier-lock-through-daemon-handoff", func(t *testing.T) { testActFrontierLockThroughHandoff(t, a, b) })
 	t.Run("lease-expires-while-waiting-for-scope", func(t *testing.T) { testActLeaseExpiryAtSecretStart(t, a, b) })
+}
+
+func checkActStagedCancellation(t *testing.T, a, b *ParityCILedger) {
+	ctx := t.Context()
+	r := ParityCIRun{RunID: "staged-run", ClaimKey: "staged-claim", Coordinate: "staged-coordinate", Family: "act", Backend: "act-local", Binding: `{"schema_version":1}`, Plan: `{"schema_version":1}`}
+	if ok, err := a.QueueActWithGraph(ctx, r, nil, nil, []string{"build"}, nil); err != nil || !ok {
+		t.Fatalf("queue: %v %v", ok, err)
+	}
+	l, ok, err := a.Claim(ctx, r.RunID, 0, time.Minute)
+	if err != nil || !ok {
+		t.Fatalf("claim: %v %v", ok, err)
+	}
+	box := ActSandbox{Name: "sandbox", Endpoint: "unix:///run/grasp-act/lab.sock", Engine: "engine-id", Ledger: a.CoordinatorIdentity(), RunID: r.RunID}
+	bad := box
+	bad.Ledger = "foreign"
+	if err := a.StageActSandbox(ctx, l, "build", bad); err == nil {
+		t.Fatal("foreign ledger staged")
+	}
+	if err := a.StageActSandbox(ctx, l, "build", box); err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := a.ReserveActCell(ctx, l, "build"); err != nil || !ok {
+		t.Fatalf("reserve: %v %v", ok, err)
+	}
+	if err := a.ConsumeActSandbox(ctx, l, "build", box); !errors.Is(err, ErrCIActLaunchDenied) {
+		t.Fatalf("unconfirmed creation consumed: %v", err)
+	}
+	box.Prepared = true
+	if err := a.PrepareActSandbox(ctx, l, "build", box); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.ConsumeActSandbox(ctx, l, "build", box); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.ConsumeActSandbox(ctx, l, "build", box); !errors.Is(err, ErrCIActLaunchDenied) {
+		t.Fatalf("one-shot reservation was reusable: %v", err)
+	}
+	c := b.claims
+	if _, err := c.db.ExecContext(ctx, c.query(`UPDATE ci_runs SET state='cancelling', revision=revision+1 WHERE run_id=$1`), r.RunID); err != nil {
+		t.Fatal(err)
+	}
+	started := false
+	if err := a.StartActSecretCell(ctx, l, "build", "", func() error { started = true; return nil }); !errors.Is(err, ErrCIActLaunchDenied) || started {
+		t.Fatalf("committed cancellation did not fence a secretless handoff: %v %v", err, started)
+	}
+	if _, err := c.db.ExecContext(ctx, c.query(`UPDATE ci_runs SET lease_until=0 WHERE run_id=$1`), r.RunID); err != nil {
+		t.Fatal(err)
+	}
+	recovery, ok, err := b.Recover(ctx, r.RunID, l.Revision+1, time.Minute)
+	if err != nil || !ok {
+		t.Fatalf("recover: %v %v", ok, err)
+	}
+	got, err := b.ActSandboxes(ctx, recovery)
+	if err != nil || len(got) != 1 || got["build"] != box {
+		t.Fatalf("missing recovery identity: %+v %v", got, err)
+	}
+	if err := a.ClearActSandbox(ctx, l, "build"); !errors.Is(err, ErrCIActLaunchDenied) {
+		t.Fatalf("stale owner erased identity: %v", err)
+	}
+	if err := b.ClearActSandbox(ctx, recovery, "build"); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok, err := b.Claim(ctx, r.RunID, recovery.Revision, time.Minute); err != nil || ok {
+		t.Fatalf("lost attempt relaunched: %v %v", ok, err)
+	}
+}
+
+func checkActDeferredQueue(t *testing.T, ledger *ParityCILedger) {
+	ctx := t.Context()
+	for i := 0; i <= 16; i++ {
+		id := fmt.Sprintf("deferred-%02d", i)
+		r := ParityCIRun{RunID: id, ClaimKey: id, Coordinate: "queue-coordinate", Family: "act", Backend: "act-local", Binding: `{"schema_version":1}`, Plan: `{"schema_version":1}`}
+		if ok, err := ledger.QueueActWithGraph(ctx, r, nil, nil, []string{"build"}, nil); err != nil || !ok {
+			t.Fatalf("queue: %v %v", ok, err)
+		}
+		if i < 16 {
+			snapshot, ok, err := ledger.Run(ctx, id)
+			if err != nil || !ok {
+				t.Fatal("cannot load blocked row")
+			}
+			if err := ledger.PostponeAct(ctx, snapshot, time.Minute); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	due, err := ledger.ActDue(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(due) != 1 || due[0] != "deferred-16" {
+		t.Fatalf("deferred rows starved eligible work: %v", due)
+	}
+}
+
+func testActFrontierLockThroughHandoff(t *testing.T, a, b *ParityCILedger) {
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	r := ParityCIRun{RunID: "handoff-run", ClaimKey: "handoff-claim", Coordinate: "handoff-coordinate", Family: "act", Backend: "act-local", Binding: `{"schema_version":1}`, Plan: `{"schema_version":1}`}
+	if ok, err := a.QueueActWithGraph(ctx, r, nil, nil, []string{"build"}, nil); err != nil || !ok {
+		t.Fatalf("queue: %v %v", ok, err)
+	}
+	l, ok, err := a.Claim(ctx, r.RunID, 0, time.Minute)
+	if err != nil || !ok {
+		t.Fatalf("claim: %v %v", ok, err)
+	}
+	if ok, err := a.ReserveActCell(ctx, l, "build"); err != nil || !ok {
+		t.Fatalf("reserve: %v %v", ok, err)
+	}
+	cli, ack := make(chan struct{}), make(chan struct{})
+	started := make(chan error, 1)
+	go func() {
+		started <- a.StartActSecretCell(ctx, l, "build", CISecretRevision(nil), func() error {
+			close(cli)
+			select {
+			case <-ack:
+				return nil
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		})
+	}()
+	select {
+	case <-cli:
+	case err := <-started:
+		t.Fatal(err)
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	writer, err := b.claims.db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer writer.Rollback()
+	var pid int
+	if err := writer.QueryRowContext(ctx, `SELECT pg_backend_pid()`).Scan(&pid); err != nil {
+		t.Fatal(err)
+	}
+	revoked := make(chan error, 1)
+	go func() { revoked <- b.lockSecretScope(ctx, writer, r.Coordinate) }()
+	for {
+		var blocked bool
+		if err := b.claims.db.QueryRowContext(ctx, `SELECT cardinality(pg_blocking_pids($1))>0`, pid).Scan(&blocked); err != nil {
+			t.Fatal(err)
+		}
+		if blocked {
+			break
+		}
+		select {
+		case err := <-revoked:
+			t.Fatalf("frontier could change after CLI startup but before daemon receipt: %v", err)
+		default:
+		}
+	}
+	close(ack)
+	if err := <-started; err != nil {
+		t.Fatal(err)
+	}
+	if err := <-revoked; err != nil {
+		t.Fatal(err)
+	}
+	if err := writer.Rollback(); err != nil {
+		t.Fatal(err)
+	}
 }
 
 func testActLeaseExpiryAtSecretStart(t *testing.T, a, b *ParityCILedger) {

@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"maps"
 	"slices"
+	"sync"
 	"time"
 
 	"fiatjaf.com/nostr"
@@ -20,23 +21,38 @@ import (
 // attempts must be handled by a separate receipt-only path, never Execute.
 // Startup must supply both current authorization and a credential-free source.
 type ActAuthorization struct {
-	Allowed, ConfirmedMaintainer bool
-	Request                      *store.ParityCIControl
+	Allowed, ConfirmedMaintainer, PermanentDenial, ContributorPR bool
+	Request                                                      *store.ParityCIControl
 }
 
 type ActWorker struct {
 	RequestRequired bool
+	ContributorLane string
 	Ledger          *store.ParityCILedger
 	Publisher       NixWorkflowPublisher
 	ActKey          nostr.PubKey
 	SignAct         func(*nostr.Event) error
 	Lane            func(selector string) (config.ActExecutorLane, bool)
 	Acting          func(context.Context, NixPlanBinding)
+	Refused         func(error)
 	Release         func(context.Context, NixPlanBinding, *RunSecretKeys, []string) (map[string][]byte, error)
 	RunGuarded      func(context.Context, config.ActExecutorLane, string, string, workflow.ActCell, []byte, map[string][]byte, ActLaunch) (ActInvocationEvidence, error)
+	Reap            func(context.Context, store.ActSandbox) error
 	Run             func(context.Context, config.ActExecutorLane, string, string, workflow.ActCell, []byte) (ActInvocationEvidence, error)
 	Source          func(context.Context, store.ParityCIRunSnapshot, int) ([]byte, error)
 	Authorize       func(context.Context, NixPlanBinding) (ActAuthorization, error)
+}
+
+func (w *ActWorker) cellLane(label string, prBound, maintainer bool) (config.ActExecutorLane, bool) {
+	selector := "act:" + label
+	if prBound && !maintainer {
+		if w.ContributorLane == "" || selector != w.ContributorLane {
+			return config.ActExecutorLane{}, false
+		}
+		lane, ok := w.Lane(w.ContributorLane)
+		return lane, ok && lane.Isolation == "hardware-vm"
+	}
+	return w.Lane(selector)
 }
 
 func clearActSecretValues(values map[string][]byte) {
@@ -54,7 +70,7 @@ func actSecretValuesComplete(names []string, values map[string][]byte) bool {
 }
 
 func actHandoffAllowed(prBound, requiresSecrets bool, lane config.ActExecutorLane, frozen, current ActAuthorization) bool {
-	if !current.Allowed || (requiresSecrets && (prBound || !current.ConfirmedMaintainer)) || (prBound && !current.ConfirmedMaintainer && lane.Isolation != "hardware-vm") {
+	if !current.Allowed || (requiresSecrets && (prBound || !current.ConfirmedMaintainer)) || (prBound && (!current.ConfirmedMaintainer || current.ContributorPR) && lane.Isolation != "hardware-vm") {
 		return false
 	}
 	if frozen.Request == nil || current.Request == nil {
@@ -146,10 +162,32 @@ func (w *ActWorker) Execute(ctx context.Context, r store.ParityCIRunSnapshot, le
 		return ExecutionResult{}, err
 	}
 	if !auth.Allowed {
+		if auth.PermanentDenial {
+			if w.Refused != nil {
+				w.Refused(errors.New("act handoff permanently denied: trigger author is no longer a confirmed maintainer"))
+			}
+			return w.terminalAct(ctx, b, lease, "startup_failure", nil, nil)
+		}
 		return ExecutionResult{}, errors.New("act authorization changed before handoff")
 	}
 	if doc.RefusedRestart {
 		return w.refuseRestart(ctx, b, lease, plan)
+	}
+	// Older non-PR queues already carried the exact ref in the signed binding.
+	// Old PR plans deliberately lacked it: refuse instead of guessing a ref.
+	if doc.Ref == "" && !b.PRBound {
+		for _, tag := range b.Common {
+			if len(tag) > 1 && tag[0] == "r" {
+				doc.Ref = tag[1]
+				break
+			}
+		}
+	}
+	if w.RunGuarded != nil && doc.Ref == "" {
+		if w.Refused != nil {
+			w.Refused(errors.New("act queued plan has no verified ref; retrigger with a current binding"))
+		}
+		return w.terminalAct(ctx, b, lease, "startup_failure", auth.Request, nil)
 	}
 	if err := w.Ledger.FreezeActRequest(ctx, lease, auth.Request); err != nil {
 		return ExecutionResult{}, err
@@ -159,8 +197,11 @@ func (w *ActWorker) Execute(ctx context.Context, r store.ParityCIRunSnapshot, le
 	secretNames := map[string]bool{}
 	for _, job := range plan.Jobs {
 		for _, cell := range job.Cells {
-			lane, ok := w.Lane("act:" + cell.Label)
-			if !ok || (b.PRBound && !auth.ConfirmedMaintainer && lane.Isolation != "hardware-vm") {
+			lane, ok := w.cellLane(cell.Label, b.PRBound, auth.ConfirmedMaintainer && !auth.ContributorPR)
+			if !ok {
+				if w.Refused != nil {
+					w.Refused(fmt.Errorf("act job %s has an unavailable or unauthorized runner label", job.ID))
+				}
 				return w.terminalAct(ctx, b, lease, "startup_failure", auth.Request, nil)
 			}
 			scratch = min(scratch, int(lane.Resources.ScratchMiB)<<19)
@@ -179,9 +220,35 @@ func (w *ActWorker) Execute(ctx context.Context, r store.ParityCIRunSnapshot, le
 	life, stop := context.WithCancel(ctx)
 	defer stop()
 	done := make(chan struct{})
+	var progressMu sync.Mutex
+	var quotes nostr.Tags
+	progressDirty := true
+	publishProgress := func(ctx context.Context) error {
+		progressMu.Lock()
+		defer progressMu.Unlock()
+		active, state, binding, ok, err := w.Ledger.RefreshLease(ctx, lease)
+		if err != nil {
+			return err
+		}
+		if !ok || state != "active" {
+			return errActStoppedAtBoundary
+		}
+		last := store.NixProgressTimestamp(binding)
+		if !progressDirty && nostr.Now()-last < 900 {
+			return nil
+		}
+		out, err := w.Publisher.Progress(b, r.RunID, "in_progress", "", auth.Request, quotes, last)
+		if err != nil || len(out) == 0 {
+			return err
+		}
+		if err := w.Ledger.ActProgress(ctx, active, out); err != nil {
+			return err
+		}
+		progressDirty = false
+		return nil
+	}
 	go func() {
 		defer close(done)
-		progressStarted := false
 		t := time.NewTicker(time.Second)
 		defer t.Stop()
 		for {
@@ -190,25 +257,14 @@ func (w *ActWorker) Execute(ctx context.Context, r store.ParityCIRunSnapshot, le
 				return
 			case <-t.C:
 			}
-			active, state, binding, ok, e := w.Ledger.RefreshLease(life, lease)
+			active, state, _, ok, e := w.Ledger.RefreshLease(life, lease)
 			if e != nil || !ok || state == "cancelling" {
 				stop()
 				return
 			}
-			last := store.NixProgressTimestamp(binding)
-			if !progressStarted || nostr.Now()-last >= 900 {
-				out, err := w.Publisher.Progress(b, r.RunID, "in_progress", "", auth.Request, nil, last)
-				if err != nil {
-					stop()
-					return
-				}
-				if len(out) > 0 {
-					if err := w.Ledger.ActProgress(life, active, out); err != nil {
-						stop()
-						return
-					}
-					progressStarted = true
-				}
+			if err := publishProgress(life); err != nil {
+				stop()
+				return
 			}
 			ok, e = w.Ledger.Renew(life, active, time.Minute)
 			if e != nil || !ok {
@@ -244,7 +300,6 @@ func (w *ActWorker) Execute(ctx context.Context, r store.ParityCIRunSnapshot, le
 	if w.Acting != nil && life.Err() == nil {
 		w.Acting(life, b)
 	}
-	var quotes nostr.Tags
 	_, out, err := executeActPlan(life, plan, func(jobCtx context.Context, id string, cell workflow.ActCell) (ActInvocationEvidence, error) {
 		_, state, _, ok, err := w.Ledger.RefreshLease(ctx, lease)
 		if err == nil && ok && state == "cancelling" {
@@ -257,8 +312,8 @@ func (w *ActWorker) Execute(ctx context.Context, r store.ParityCIRunSnapshot, le
 		if err != nil || !current.Allowed {
 			return ActInvocationEvidence{}, errors.New("act authorization changed before cell launch")
 		}
-		lane, ok := w.Lane("act:" + cell.Label)
-		if !ok || (b.PRBound && !current.ConfirmedMaintainer && lane.Isolation != "hardware-vm") {
+		lane, ok := w.cellLane(cell.Label, b.PRBound, current.ConfirmedMaintainer && !current.ContributorPR)
+		if !ok {
 			return ActInvocationEvidence{}, errors.New("act lane is not eligible at cell launch")
 		}
 		var values map[string][]byte
@@ -276,9 +331,11 @@ func (w *ActWorker) Execute(ctx context.Context, r store.ParityCIRunSnapshot, le
 				return ActInvocationEvidence{}, ErrSecretStartupFailure
 			}
 		}
+		var sandbox *store.ActSandbox
 		reserve := func(launch context.Context, start func() error) error {
 			current, err := w.Authorize(launch, b)
-			if err != nil || !actHandoffAllowed(b.PRBound, len(values) > 0, lane, auth, current) {
+			actual, eligible := w.cellLane(cell.Label, b.PRBound, current.ConfirmedMaintainer && !current.ContributorPR)
+			if err != nil || !eligible || actual != lane || !actHandoffAllowed(b.PRBound, len(values) > 0, lane, auth, current) {
 				return errors.New("act authorization changed at launch boundary")
 			}
 			ok, err := w.Ledger.ReserveActCell(launch, lease, id)
@@ -288,17 +345,46 @@ func (w *ActWorker) Execute(ctx context.Context, r store.ParityCIRunSnapshot, le
 			if !ok {
 				return errActStoppedAtBoundary
 			}
-			if preflightRevision != "" {
-				err := w.Ledger.StartActSecretCell(launch, lease, id, preflightRevision, start)
-				if errors.Is(err, store.ErrCISecretFrontierChanged) {
-					return ErrSecretStartupFailure
-				}
+			progressMu.Lock()
+			progressDirty = true
+			progressMu.Unlock()
+			if err := publishProgress(launch); err != nil {
 				return err
 			}
-			return start()
+			if sandbox != nil {
+				if err := w.Ledger.ConsumeActSandbox(launch, lease, id, *sandbox); err != nil {
+					return err
+				}
+			}
+			err = w.Ledger.StartActSecretCell(launch, lease, id, preflightRevision, start)
+			if errors.Is(err, store.ErrCISecretFrontierChanged) {
+				return ErrSecretStartupFailure
+			}
+			if errors.Is(err, store.ErrCIActLaunchDenied) {
+				return errActStoppedAtBoundary
+			}
+			return err
 		}
 		if w.RunGuarded != nil {
-			return w.RunGuarded(jobCtx, lane, id, doc.Event, cell, source, values, reserve)
+			return w.RunGuarded(jobCtx, lane, id, doc.Event, cell, source, values, ActLaunch{
+				Ledger: w.Ledger.CoordinatorIdentity(), RunID: r.RunID, Start: reserve,
+				Execution: ActExecutionContext{SHA: r.Commit, Ref: doc.Ref, Activity: doc.Activity},
+				Stage: func(ctx context.Context, receipt store.ActSandbox) error {
+					if err := w.Ledger.StageActSandbox(ctx, lease, id, receipt); err != nil {
+						return err
+					}
+					sandbox = &receipt
+					return nil
+				},
+				Prepared: func(ctx context.Context, receipt store.ActSandbox) error {
+					if err := w.Ledger.PrepareActSandbox(ctx, lease, id, receipt); err != nil {
+						return err
+					}
+					sandbox = &receipt
+					return nil
+				},
+				Clear: func(ctx context.Context) error { return w.Ledger.ClearActSandbox(ctx, lease, id) },
+			})
 		}
 		if err := reserve(jobCtx, func() error { return nil }); err != nil {
 			return ActInvocationEvidence{}, err
@@ -337,8 +423,18 @@ func (w *ActWorker) Execute(ctx context.Context, r store.ParityCIRunSnapshot, le
 		if err != nil || !ok {
 			return errors.New("act job receipt was not committed")
 		}
+		progressMu.Lock()
 		quotes = append(quotes, nostr.Tag{"q", ev.ID.Hex(), b.ResultRelays[0], ev.PubKey.Hex(), job.Job, job.Conclusion})
-		return nil
+		progressDirty = true
+		progressMu.Unlock()
+		if state == "cancelled" {
+			return nil
+		}
+		err = publishProgress(ctx)
+		if errors.Is(err, errActStoppedAtBoundary) {
+			return nil
+		}
+		return err
 	})
 	keys.Close()
 	stop()

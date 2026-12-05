@@ -73,13 +73,15 @@ func executeActPlan(ctx context.Context, p *workflow.ActPlan, run ActRunUnit, ob
 			switch e.Conclusion {
 			case "success":
 			case "failure":
-				r.Conclusion = "failure"
+				if r.Conclusion != "timed_out" {
+					r.Conclusion = "failure"
+				}
 			case "cancelled", "timed_out":
 				r.Conclusion = e.Conclusion
 			default:
 				return results, "", errors.New("act runner returned an unsupported conclusion")
 			}
-			if r.Conclusion == "cancelled" || r.Conclusion == "timed_out" || (r.Conclusion == "failure" && j.FailFast && !j.TolerateFailure) {
+			if r.Conclusion == "cancelled" || j.FailFast && (r.Conclusion == "timed_out" || r.Conclusion == "failure" && !j.TolerateFailure) {
 				break
 			}
 		}

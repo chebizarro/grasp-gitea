@@ -41,11 +41,14 @@ func (w *ActWorker) RunActQueue(ctx context.Context, prefix string, wake <-chan 
 						return err
 					}
 					a, err := w.Authorize(ctx, b)
-					if err != nil {
-						return err
-					}
-					if !a.Allowed {
-						return errors.New("act run is not eligible for launch")
+					if err != nil || (!a.Allowed && !a.PermanentDenial) {
+						if postpone := w.Ledger.PostponeAct(ctx, r, time.Minute); postpone != nil {
+							return postpone
+						}
+						if err != nil {
+							return err
+						}
+						return errors.New("act handoff is temporarily blocked")
 					}
 					return nil
 				}, w)
@@ -72,6 +75,32 @@ func (w *ActWorker) RunActQueue(ctx context.Context, prefix string, wake <-chan 
 func (w *ActWorker) recoverAct(ctx context.Context, r store.ParityCIRunSnapshot, prefix string) error {
 	l, ok, err := w.Ledger.Recover(ctx, r.RunID, r.Revision, time.Minute)
 	if err != nil || !ok {
+		return err
+	}
+	sandboxes, err := w.Ledger.ActSandboxes(ctx, l)
+	if err != nil {
+		return err
+	}
+	for job, sandbox := range sandboxes {
+		if w.Reap == nil || sandbox.RunID != r.RunID || sandbox.Ledger != w.Ledger.CoordinatorIdentity() {
+			return errors.New("act recovery cannot verify sandbox ownership")
+		}
+		reapCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		err := w.Reap(reapCtx, sandbox)
+		cancel()
+		if err != nil {
+			return err
+		}
+		if err := w.Ledger.ClearActSandbox(ctx, l, job); err != nil {
+			return err
+		}
+	}
+	if len(sandboxes) != 0 {
+		status, err := statusIntent(r, prefix, "interrupted")
+		if err != nil {
+			return err
+		}
+		_, err = w.Ledger.InterruptAct(ctx, l, status)
 		return err
 	}
 	var b NixPlanBinding

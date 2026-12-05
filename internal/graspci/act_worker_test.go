@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"fiatjaf.com/nostr"
@@ -27,6 +28,11 @@ func TestActHandoffRechecksIsolationAndFrozenRequest(t *testing.T) {
 	}
 	if !actHandoffAllowed(true, false, hardware, frozen, current) {
 		t.Fatal("ordinary PR was not eligible on hardware lane")
+	}
+	replay := frozen
+	replay.ContributorPR = true
+	if actHandoffAllowed(true, false, container, frozen, replay) {
+		t.Fatal("maintainer replay elevated a contributor PR")
 	}
 	if actHandoffAllowed(true, true, hardware, frozen, frozen) {
 		t.Fatal("PR released secrets")
@@ -73,7 +79,9 @@ jobs:
 		t.Fatal(err)
 	}
 	r.Binding, r.Plan = string(bind), string(spec)
-	w := &ActWorker{Ledger: ledger, Publisher: NixWorkflowPublisher{Key: coord.Public(), Sign: func(e *nostr.Event) error { return e.Sign(coord) }}, ActKey: actor.Public(), SignAct: func(e *nostr.Event) error { return e.Sign(actor) }, Lane: func(string) (config.ActExecutorLane, bool) {
+	var tick atomic.Int64
+	tick.Store(int64(nostr.Now() - 30))
+	w := &ActWorker{Ledger: ledger, Publisher: NixWorkflowPublisher{Key: coord.Public(), Sign: func(e *nostr.Event) error { return e.Sign(coord) }, Now: func() nostr.Timestamp { return nostr.Timestamp(tick.Add(1)) }}, ActKey: actor.Public(), SignAct: func(e *nostr.Event) error { return e.Sign(actor) }, Lane: func(string) (config.ActExecutorLane, bool) {
 		return config.ActExecutorLane{Isolation: "container", Resources: config.ActExecutorResources{ScratchMiB: 32}}, true
 	}, Source: func(context.Context, store.ParityCIRunSnapshot, int) ([]byte, error) {
 		return []byte("fixture archive"), nil
@@ -85,8 +93,29 @@ jobs:
 		if err != nil {
 			t.Fatal(err)
 		}
-		if id == "test" && (len(receipts) != 1 || receipts[0].Job != "build") {
-			t.Fatalf("dependent launched before prerequisite receipt: %+v", receipts)
+		if id == "test" {
+			if len(receipts) != 1 || receipts[0].Job != "build" {
+				t.Fatalf("dependent launched before prerequisite receipt: %+v", receipts)
+			}
+			data, err := ledger.DueRelayDeliveries(ctx, 16)
+			if err != nil {
+				t.Fatal(err)
+			}
+			quoted := false
+			for _, delivery := range data {
+				var ev nostr.Event
+				if json.Unmarshal(delivery.Payload, &ev) != nil || ev.Kind != wire.WorkflowProgress {
+					continue
+				}
+				for _, tag := range ev.Tags {
+					if len(tag) > 4 && tag[0] == "q" && tag[1] == receipts[0].EventID && tag[4] == "build" {
+						quoted = true
+					}
+				}
+			}
+			if !quoted {
+				t.Fatal("job receipt missing from live workflow progress")
+			}
 		}
 		return ActInvocationEvidence{Job: id, Matrix: cell.Matrix, Conclusion: "success"}, nil
 	}

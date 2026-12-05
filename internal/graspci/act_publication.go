@@ -16,7 +16,7 @@ func SignActJobResult(common nostr.Tags, coordinator, act nostr.PubKey, runID, p
 	if len(observed.Cells) == 0 || sign == nil || act == (nostr.PubKey{}) || act == coordinator || coordinator == (nostr.PubKey{}) || !slices.Contains([]string{"success", "failure", "cancelled", "timed_out"}, observed.Conclusion) {
 		return invalid()
 	}
-	var failed bool
+	want := "success"
 	for i, cell := range observed.Cells {
 		if cell.Job != observed.Job {
 			return invalid()
@@ -24,17 +24,21 @@ func SignActJobResult(common nostr.Tags, coordinator, act nostr.PubKey, runID, p
 		switch cell.Conclusion {
 		case "success":
 		case "failure":
-			failed = true
-		case "cancelled", "timed_out":
-			if i != len(observed.Cells)-1 || observed.Conclusion != cell.Conclusion {
+			if want != "timed_out" {
+				want = "failure"
+			}
+		case "timed_out":
+			want = "timed_out"
+		case "cancelled":
+			if i != len(observed.Cells)-1 {
 				return invalid()
 			}
+			want = "cancelled"
 		default:
 			return invalid()
 		}
 	}
-	last := observed.Cells[len(observed.Cells)-1].Conclusion
-	if (last == "success" || last == "failure") && ((observed.Conclusion == "failure") != failed || (observed.Conclusion != "success" && observed.Conclusion != "failure")) {
+	if observed.Conclusion != want {
 		return invalid()
 	}
 	return signActResult(common, coordinator, act, runID, progressRelay, observed, now, sign)

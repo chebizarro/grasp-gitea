@@ -51,21 +51,28 @@ func TestActExecutorManifest(t *testing.T) {
 			t.Errorf("accepted unsafe file %q", p)
 		}
 	}
+	contributor := strings.Replace(valid, `"schema_version":1`, `"schema_version":1,"contributor_lane":"act:linux"`, 1)
+	write(strings.Replace(contributor, `"isolation":"container"`, `"isolation":"hardware-vm"`, 1), 0600)
+	if m, err := LoadActExecutorManifest(f); err != nil || m.ContributorLane != "act:linux" {
+		t.Fatalf("hardware contributor lane not loaded: %v", err)
+	}
 	write(valid, 0644)
 	if _, err := LoadActExecutorManifest(f); err == nil {
 		t.Fatal("accepted publicly readable file")
 	}
 	for name, body := range map[string]string{
-		"schema":              strings.Replace(valid, `"schema_version":1`, `"schema_version":2`, 1),
-		"duplicate":           strings.Replace(valid, `"schema_version":1`, `"schema_version":1,"schema_version":1`, 1),
-		"unknown":             strings.Replace(valid, `"isolation":`, `"secret":"value","isolation":`, 1),
-		"shared_socket":       strings.Replace(valid, `/run/grasp-act/linux.sock`, `/var/run/docker.sock`, 1),
-		"socket_traversal":    strings.Replace(valid, `/run/grasp-act/linux.sock`, `/run/grasp-act/../shared.sock`, 1),
-		"tag":                 strings.Replace(valid, `@sha256:`+strings.Repeat("a", 64), `:latest`, 1),
-		"unqualified_version": strings.Replace(valid, `0.2.99`, `0.2.98`, 1),
-		"unbounded":           strings.Replace(valid, `"pids":64,`, "", 1),
-		"empty":               `{}`,
-		"trailing":            valid + ` {}`,
+		"contributor_container": contributor,
+		"contributor_missing":   strings.Replace(contributor, `"contributor_lane":"act:linux"`, `"contributor_lane":"act:missing"`, 1),
+		"schema":                strings.Replace(valid, `"schema_version":1`, `"schema_version":2`, 1),
+		"duplicate":             strings.Replace(valid, `"schema_version":1`, `"schema_version":1,"schema_version":1`, 1),
+		"unknown":               strings.Replace(valid, `"isolation":`, `"secret":"value","isolation":`, 1),
+		"shared_socket":         strings.Replace(valid, `/run/grasp-act/linux.sock`, `/var/run/docker.sock`, 1),
+		"socket_traversal":      strings.Replace(valid, `/run/grasp-act/linux.sock`, `/run/grasp-act/../shared.sock`, 1),
+		"tag":                   strings.Replace(valid, `@sha256:`+strings.Repeat("a", 64), `:latest`, 1),
+		"unqualified_version":   strings.Replace(valid, `0.2.99`, `0.2.98`, 1),
+		"unbounded":             strings.Replace(valid, `"pids":64,`, "", 1),
+		"empty":                 `{}`,
+		"trailing":              valid + ` {}`,
 	} {
 		t.Run(name, func(t *testing.T) {
 			write(body, 0600)

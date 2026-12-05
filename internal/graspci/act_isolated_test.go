@@ -1,11 +1,9 @@
 package graspci
 
 import (
-	"bufio"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -31,15 +29,24 @@ func TestActNIPC1JobEvidence(t *testing.T) {
 	if !filepath.IsAbs(binary) {
 		t.Fatal("expected an absolute binary path")
 	}
+	endpoint := os.Getenv("W11_TEST_ACT_DOCKER_HOST")
+	if endpoint == "" {
+		t.Skip("dedicated Docker runtime not configured: set W11_TEST_ACT_DOCKER_HOST to its Unix endpoint")
+	}
+	if err := checkActSocket(endpoint); err != nil {
+		t.Fatalf("W11_TEST_ACT_DOCKER_HOST: %v", err)
+	}
 	if _, err := exec.LookPath("docker"); err != nil {
-		t.Skipf("Docker unavailable: %v", err)
+		t.Skipf("Docker CLI unavailable for W11_TEST_ACT_DOCKER_HOST: %v", err)
 	}
 	const image = "debian:trixie-slim"
 	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
 	defer cancel()
-	probe := func(args ...string) *exec.Cmd { return exec.CommandContext(ctx, "docker", args...) }
+	probe := func(args ...string) *exec.Cmd {
+		return exec.CommandContext(ctx, "docker", append([]string{"--host", endpoint}, args...)...)
+	}
 	if out, err := probe("image", "inspect", image).CombinedOutput(); err != nil {
-		t.Skipf("Docker or preloaded probe image unavailable: %s", out)
+		t.Fatalf("W11_TEST_ACT_DOCKER_HOST requires a reachable disposable engine with preloaded %s: %s", image, out)
 	}
 	root := t.TempDir()
 	t.Setenv("W11_UNINHERITED_CANARY", "not-a-secret")
@@ -82,7 +89,7 @@ jobs:
 		t.Cleanup(func() {
 			cleanup, stop := context.WithTimeout(context.Background(), 10*time.Second)
 			defer stop()
-			out, err := exec.CommandContext(cleanup, "docker", "rm", "-f", name).CombinedOutput()
+			out, err := exec.CommandContext(cleanup, "docker", "--host", endpoint, "rm", "-f", "-v", name).CombinedOutput()
 			if err != nil && !strings.Contains(string(out), "No such container") {
 				t.Errorf("cleanup %s: %v: %s", name, err, out)
 			}
@@ -121,69 +128,25 @@ jobs:
 	if _, err := workflow.ParseAct([]byte(strings.Replace(raw, "needs: matrix-check", "services: {redis: {image: redis}}", 1))); !errors.Is(err, workflow.ErrUnsupportedAct) {
 		t.Fatalf("services not explicitly refused: %v", err)
 	}
-	const cancelManifest = `on: push
-jobs:
-  cancel-me:
-    runs-on: lab
-    steps:
-      - run: echo W11_READY; exec sleep 120
-`
-	cancelPath := filepath.Join(root, "cancel.yml")
-	if err := os.WriteFile(cancelPath, []byte(cancelManifest), 0644); err != nil {
-		t.Fatal(err)
-	}
-	name := "w11-evidence-" + strings.ToLower(rand.Text())
-	cmd := probe(unitArgs(name, cancelPath, "cancel-me")...)
-	stream, err := cmd.StdoutPipe()
-	if err != nil {
-		t.Fatal(err)
-	}
-	cmd.Stderr = cmd.Stdout
-	if err := cmd.Start(); err != nil {
-		t.Fatal(err)
-	}
-	scan := bufio.NewScanner(stream)
-	ready := false
-	var removeErr error
-	for scan.Scan() {
-		var v struct {
-			Raw bool   `json:"raw_output"`
-			Msg string `json:"msg"`
-			Job string `json:"jobID"`
-		}
-		if !ready && json.Unmarshal(scan.Bytes(), &v) == nil && v.Raw && v.Job == "cancel-me" && strings.TrimSpace(v.Msg) == "W11_READY" {
-			ready = true
-			removeErr = probe("rm", "-f", name).Run()
-		}
-	}
-	waitErr := cmd.Wait()
-	if !ready || removeErr != nil || waitErr == nil || scan.Err() != nil {
-		t.Fatalf("cancellation receipt missing: ready=%t remove=%v wait=%v decode=%v", ready, removeErr, waitErr, scan.Err())
-	}
-	results = append(results, ActJobEvidence{Job: "cancel-me", Conclusion: "cancelled", Cells: []ActInvocationEvidence{{Job: "cancel-me", Conclusion: "cancelled"}}})
+	// Cancellation is qualified by the production worker, not synthesized here.
 	coordinator, act := nostr.Generate(), nostr.Generate()
-	const endpoint = "wss://ci.example.org"
+	const relayURL = "wss://ci.example.org"
 	runID := fmt.Sprintf("%x", sha256.Sum256([]byte("fixture-run")))
 	common := nostr.Tags{{"a", "30617:" + coordinator.Public().Hex() + ":repo"}, {"c", strings.Repeat("a", 40)}, {"w", ".grasp/act/workflows/test.yml", fmt.Sprintf("%x", sha256.Sum256([]byte(raw)))}, {"o", "push"}, {"r", "refs/heads/main"}}
 	for _, r := range results {
 		if r.Conclusion == "skipped" {
-			e, err := SignActSkippedJob(common, coordinator.Public(), runID, endpoint, r, nostr.Now(), func(e *nostr.Event) error { return e.Sign(coordinator) })
+			e, err := SignActSkippedJob(common, coordinator.Public(), runID, relayURL, r, nostr.Now(), func(e *nostr.Event) error { return e.Sign(coordinator) })
 			if err != nil || e.PubKey != coordinator.Public() || !e.VerifySignature() || !slices.ContainsFunc(e.Tags, func(tag nostr.Tag) bool { return slices.Equal(tag, nostr.Tag{"skip-reason", "condition"}) }) {
 				t.Fatalf("invalid coordinator skip diagnostic: %v", err)
 			}
 			continue
 		}
-		bound := common
-		if r.Conclusion == "cancelled" {
-			bound = append(nostr.Tags(nil), common...)
-			bound[2] = nostr.Tag{"w", ".grasp/act/workflows/cancel.yml", fmt.Sprintf("%x", sha256.Sum256([]byte(cancelManifest)))}
-		}
-		e, err := SignActJobResult(bound, coordinator.Public(), act.Public(), runID, endpoint, r, nostr.Now(), func(e *nostr.Event) error { return e.Sign(act) })
+		e, err := SignActJobResult(common, coordinator.Public(), act.Public(), runID, relayURL, r, nostr.Now(), func(e *nostr.Event) error { return e.Sign(act) })
 		if err != nil {
 			t.Fatal(err)
 		}
 		b, err := wire.ParseJobBinding(&e, nil, nostr.Now())
-		if err != nil || b.Job != r.Job || b.RunID != runID || b.AllocID != "" || b.Workflow != bound[2][1] || b.WorkflowSHA256 != bound[2][2] || e.PubKey != act.Public() || !e.VerifySignature() {
+		if err != nil || b.Job != r.Job || b.RunID != runID || b.AllocID != "" || b.Workflow != common[2][1] || b.WorkflowSHA256 != common[2][2] || e.PubKey != act.Public() || !e.VerifySignature() {
 			t.Fatalf("invalid job result %v: %+v", err, b)
 		}
 	}

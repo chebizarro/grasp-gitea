@@ -5,7 +5,34 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"time"
+
+	"fiatjaf.com/nostr"
 )
+
+// MatchActStateHistory only exposes committed repository-state events, not
+// Git objects that arrived via a PR or state candidates that never became visible.
+func (s *SQLiteStore) MatchActStateHistory(ctx context.Context, coordinate string, match func(nostr.Event) bool) (bool, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT raw_event FROM repo_admission WHERE coordinate=? AND kind=30618 AND accepted_seq IS NOT NULL AND phase NOT IN ('rejected','expired') ORDER BY accepted_seq DESC`, coordinate)
+	if err != nil {
+		return false, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var raw []byte
+		if err := rows.Scan(&raw); err != nil {
+			return false, err
+		}
+		var ev nostr.Event
+		if err := json.Unmarshal(raw, &ev); err != nil {
+			return false, err
+		}
+		if match(ev) {
+			return true, nil
+		}
+	}
+	return false, rows.Err()
+}
 
 // QueueActWithGraph uses the existing CI tables and commits the graph,
 // queued progress and Gitea intent together, before any launch is possible.
@@ -142,12 +169,130 @@ func (s *ParityCILedger) ReserveActCell(ctx context.Context, l ParityCILease, jo
 
 var ErrCIActLaunchDenied = errors.New("act cell was not started: launch lease is no longer active")
 
+type ActSandbox struct {
+	Name, Engine, Endpoint, Ledger, RunID string
+	Prepared                              bool `json:",omitempty"`
+}
+type actSandboxDocument struct {
+	SchemaVersion int        `json:"schema_version"`
+	Sandbox       ActSandbox `json:"act_sandbox"`
+	Consumed      bool       `json:"consumed,omitempty"`
+}
+
+// StageActSandbox persists recovery identity before creating a container.
+func (s *ParityCILedger) StageActSandbox(ctx context.Context, l ParityCILease, job string, sandbox ActSandbox) error {
+	if l.Fence != 1 || sandbox.Prepared || sandbox.Name == "" || sandbox.Engine == "" || sandbox.Endpoint == "" || sandbox.Ledger != s.coordinator || sandbox.RunID != l.RunID {
+		return errors.New("invalid act sandbox binding")
+	}
+	raw, err := json.Marshal(actSandboxDocument{SchemaVersion: 1, Sandbox: sandbox})
+	if err != nil {
+		return err
+	}
+	return s.writeActSandbox(ctx, l, job, `{"schema_version":1}`, string(raw))
+}
+
+// PrepareActSandbox records a definite create response. Without that response,
+// a negative inspect cannot rule out a create still in flight on the daemon.
+func (s *ParityCILedger) PrepareActSandbox(ctx context.Context, l ParityCILease, job string, sandbox ActSandbox) error {
+	if !sandbox.Prepared {
+		return errors.New("act sandbox creation is not confirmed")
+	}
+	staged := sandbox
+	staged.Prepared = false
+	old, err := json.Marshal(actSandboxDocument{SchemaVersion: 1, Sandbox: staged})
+	if err != nil {
+		return err
+	}
+	next, err := json.Marshal(actSandboxDocument{SchemaVersion: 1, Sandbox: sandbox})
+	if err != nil {
+		return err
+	}
+	return s.writeActSandbox(ctx, l, job, string(old), string(next))
+}
+
+func (s *ParityCILedger) ConsumeActSandbox(ctx context.Context, l ParityCILease, job string, sandbox ActSandbox) error {
+	if !sandbox.Prepared {
+		return ErrCIActLaunchDenied
+	}
+	old, err := json.Marshal(actSandboxDocument{SchemaVersion: 1, Sandbox: sandbox})
+	if err != nil {
+		return err
+	}
+	next, err := json.Marshal(actSandboxDocument{SchemaVersion: 1, Sandbox: sandbox, Consumed: true})
+	if err != nil {
+		return err
+	}
+	return s.writeActSandbox(ctx, l, job, string(old), string(next))
+}
+
+func (s *ParityCILedger) writeActSandbox(ctx context.Context, l ParityCILease, job, old, next string) error {
+	c := s.claims
+	tx, err := c.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	ok, err := ciChanged(tx.ExecContext(ctx, c.query(`UPDATE ci_runs SET fence=fence WHERE run_id=$1 AND coordinator_pubkey=$2 AND revision=$3 AND fence=$4 AND lease_owner=$5 AND lease_until>DB_NOW AND state='active' AND backend='act-local'`), l.RunID, s.coordinator, l.Revision, l.Fence, c.owner))
+	if err != nil {
+		return err
+	}
+	if !ok {
+		return ErrCIActLaunchDenied
+	}
+	ok, err = ciChanged(tx.ExecContext(ctx, c.query(`UPDATE ci_jobs SET versioned_job_doc=$1 WHERE run_id=$2 AND job_id=$3 AND versioned_job_doc=$4 AND result_id IS NULL`), next, l.RunID, job, old))
+	if err != nil {
+		return err
+	}
+	if !ok {
+		return ErrCIActLaunchDenied
+	}
+	return tx.Commit()
+}
+
+func (s *ParityCILedger) ClearActSandbox(ctx context.Context, l ParityCILease, job string) error {
+	c := s.claims
+	ok, err := ciChanged(c.db.ExecContext(ctx, c.query(`UPDATE ci_jobs SET versioned_job_doc='{"schema_version":1}' WHERE run_id=$1 AND job_id=$2 AND EXISTS(SELECT 1 FROM ci_runs WHERE run_id=$1 AND coordinator_pubkey=$3 AND fence=$4 AND lease_owner=$5 AND lease_until>DB_NOW AND backend='act-local')`), l.RunID, job, s.coordinator, l.Fence, c.owner))
+	if err != nil {
+		return err
+	}
+	if !ok {
+		return ErrCIActLaunchDenied
+	}
+	return nil
+}
+
+func (s *ParityCILedger) ActSandboxes(ctx context.Context, l ParityCILease) (map[string]ActSandbox, error) {
+	c := s.claims
+	rows, err := c.db.QueryContext(ctx, c.query(`SELECT job_id,versioned_job_doc FROM ci_jobs j JOIN ci_runs r ON j.run_id=r.run_id WHERE r.run_id=$1 AND r.coordinator_pubkey=$2 AND r.fence=$3 AND r.lease_owner=$4 AND r.lease_until>DB_NOW AND r.backend='act-local'`), l.RunID, s.coordinator, l.Fence, c.owner)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := map[string]ActSandbox{}
+	for rows.Next() {
+		var job, raw string
+		if err := rows.Scan(&job, &raw); err != nil {
+			return nil, err
+		}
+		var item struct {
+			Sandbox ActSandbox `json:"act_sandbox"`
+		}
+		if err := json.Unmarshal([]byte(raw), &item); err != nil {
+			return nil, err
+		}
+		if item.Sandbox.Name != "" {
+			out[job] = item.Sandbox
+		}
+	}
+	return out, rows.Err()
+}
+
 // StartActSecretCell fences a local secret grant at process start. ReserveActCell
 // must already have durably owned the effect. The coordinate lock is shared
 // with frontier writes, so a seal committed first invalidates this grant. Hold
 // the lock only through start, never for Docker execution or teardown.
 func (s *ParityCILedger) StartActSecretCell(ctx context.Context, l ParityCILease, job, revision string, start func() error) error {
-	if l.Fence != 1 || job == "" || revision == "" || start == nil {
+	if l.Fence != 1 || job == "" || start == nil {
 		return ErrCISecretFrontierChanged
 	}
 	c := s.claims
@@ -164,15 +309,17 @@ func (s *ParityCILedger) StartActSecretCell(ctx context.Context, l ParityCILease
 	if err != nil {
 		return err
 	}
-	if err := s.lockSecretScope(ctx, tx, coordinate); err != nil {
-		return err
-	}
-	frontier, err := s.readSecretFrontier(ctx, tx, coordinate)
-	if err != nil {
-		return err
-	}
-	if CISecretRevision(frontier) != revision {
-		return ErrCISecretFrontierChanged
+	if revision != "" {
+		if err := s.lockSecretScope(ctx, tx, coordinate); err != nil {
+			return err
+		}
+		frontier, err := s.readSecretFrontier(ctx, tx, coordinate)
+		if err != nil {
+			return err
+		}
+		if CISecretRevision(frontier) != revision {
+			return ErrCISecretFrontierChanged
+		}
 	}
 	// Taking the scope lock can outlast this lease while its row lock
 	// prevents the heartbeat from renewing it. Use a new DB clock read.
@@ -216,10 +363,21 @@ func (s *ParityCILedger) ActProgress(ctx context.Context, l ParityCILease, out [
 	return tx.Commit()
 }
 
+// PostponeAct defers queued handoff checks without creating an execution
+// claim. A newer revision or a launch winner supersedes the retry.
+func (s *ParityCILedger) PostponeAct(ctx context.Context, r ParityCIRunSnapshot, delay time.Duration) error {
+	if delay <= 0 {
+		return errors.New("positive act retry delay required")
+	}
+	c := s.claims
+	_, err := c.db.ExecContext(ctx, c.query(`UPDATE ci_jobs SET wait_until=DB_NOW+$1 WHERE run_id=$2 AND state='pending' AND EXISTS(SELECT 1 FROM ci_runs WHERE run_id=$2 AND coordinator_pubkey=$3 AND backend='act-local' AND revision=$4 AND state='queued')`), delay.Milliseconds(), r.RunID, s.coordinator, r.Revision)
+	return err
+}
+
 // ActDue finds queued local work and lost launch owners, not relays.
 func (s *ParityCILedger) ActDue(ctx context.Context) ([]string, error) {
 	c := s.claims
-	rows, err := c.db.QueryContext(ctx, c.query(`SELECT run_id FROM ci_runs WHERE coordinator_pubkey=$1 AND backend='act-local' AND concluded_at IS NULL AND (state='queued' OR (state IN ('active','cancelling','interrupted') AND (lease_until<=DB_NOW OR (state='cancelling' AND started_at IS NULL AND lease_owner IS NULL)))) ORDER BY queued_at,run_id LIMIT 16`), s.coordinator)
+	rows, err := c.db.QueryContext(ctx, c.query(`SELECT run_id FROM ci_runs WHERE coordinator_pubkey=$1 AND backend='act-local' AND concluded_at IS NULL AND ((state='queued' AND NOT EXISTS(SELECT 1 FROM ci_jobs WHERE ci_jobs.run_id=ci_runs.run_id AND wait_until>DB_NOW)) OR (state IN ('active','cancelling','interrupted') AND (lease_until<=DB_NOW OR (state='cancelling' AND started_at IS NULL AND lease_owner IS NULL)))) ORDER BY queued_at,run_id LIMIT 16`), s.coordinator)
 	if err != nil {
 		return nil, err
 	}
