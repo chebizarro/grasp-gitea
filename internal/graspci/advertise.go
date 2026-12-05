@@ -18,9 +18,11 @@ import (
 // Publisher signs with the configured coordinator only. Callers supply
 // capability tags describing observed backend readiness, not boot flags.
 type Publisher struct {
-	PublicKey nostr.PubKey
-	Sign      relay.AuthSigner
-	Queue     interface {
+	PublicKey         nostr.PubKey
+	Sign              relay.AuthSigner
+	Capabilities      func() nostr.Tags
+	CapabilityChanges <-chan struct{}
+	Queue             interface {
 		QueueRelayPublications(context.Context, []store.ParityCIPublish) error
 	}
 }
@@ -66,6 +68,9 @@ func expires(now time.Time, ttl time.Duration) nostr.Tag {
 
 func (p Publisher) AdvertiseCoordinator(ctx context.Context, now time.Time, policy string, capabilities nostr.Tags, destinations []string) (nostr.Event, error) {
 	tags := nostr.Tags{{"M", "operator-selected"}, {"X", policy}, expires(now, 30*time.Minute)}
+	if p.Capabilities != nil {
+		tags = append(tags, p.Capabilities()...)
+	}
 	return p.advertisement(ctx, wire.CoordinatorAdvertisement, now, append(tags, capabilities...), destinations)
 }
 
@@ -137,6 +142,7 @@ func (p Publisher) RunCoordinatorAdvertisement(ctx context.Context, policy strin
 			return ctx.Err()
 		case <-ticker.C:
 		case <-changes:
+		case <-p.CapabilityChanges:
 		}
 	}
 }
@@ -177,6 +183,19 @@ func (s *RepositoryStatusController) StartActing(ctx context.Context, now time.T
 	s.active[coordinate] = repositoryStatusReceipt{ev, append([]string(nil), destinations...)}
 	return nil
 }
+
+// WithdrawAll invalidates acting status when the execution lane loses readiness.
+func (s *RepositoryStatusController) WithdrawAll(ctx context.Context, now time.Time) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for coordinate := range s.active {
+		if err := s.stopActingLocked(ctx, now, coordinate); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func (s *RepositoryStatusController) StopActing(ctx context.Context, now time.Time, coordinate string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()

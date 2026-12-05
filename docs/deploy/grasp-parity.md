@@ -27,3 +27,55 @@ Set `WORKFLOW_SECRETS_DECRYPTION_BUNKER` **before provisioning values**. Public 
 Private mode requires an explicit comma-separated `GRASP_PRIVATE_CI_BUNKER_RELAYS` allowlist. The bridge only dials listed `wss://` endpoints that advertise GRASP-08. **Fresh pairing is rejected in private mode:** provision a dedicated NIP-46 client out of band, approve its client public key as a member at the private relay(s), establish it with the bunker, then submit the sanitized `nbunksec` for that client. The bunker also needs whatever membership the relay requires for its own access. Do not enroll a bridge, coordinator, act, or keeper signing key as a bunker client.
 
 **Retroactive sealing is not historical erasure.** Treat every value accepted before binding as exposed to anyone with the storage key and an old database copy. If you could not bind before provisioning, rotate those credentials after binding. SQLite uses secure deletion for superseded live rows, then requests a truncating WAL checkpoint after resealing commits and again at CI secret startup. Readers may block truncation, and a crash between commit and checkpoint can leave old WAL frames. Investigate a truncation error; stop readers and checkpoint the live database before treating it as scrubbed. Neither step removes old copies, prior backups, filesystem snapshots, nor old data in pages freed before secure deletion was enabled. On PostgreSQL the transaction replaces the live frontier but does not erase old MVCC tuples, WAL, replicas, snapshots, or backups; apply the same credential-rotation rule.
+
+## Parity act executor manifest
+
+`GRASP_CI_ACT_EXECUTOR_FILE=/etc/grasp/act-executor.json` is parity-only. The bridge does not open it when `GRASP_CI_ENABLED` is off. The path must be absolute and the manifest must be a regular, non-symlink file owned by root or the bridge account, with no group or other permissions (for example, mode `0600`). Put no credentials or secret values in it. Use a protected parent directory. The legacy `HIVE_CI_*` settings do not configure a parity executor.
+
+Example for `GRASP_CI_ACT_SELECTORS=act:linux-amd64` (replace the example digest with the approved, preloaded image's actual digest):
+
+```json
+{
+  "schema_version": 1,
+  "contributor_lane": "act:linux-amd64",
+  "lanes": {
+    "act:linux-amd64": {
+      "runtime_endpoint": "unix:///run/grasp-act/linux-amd64.sock",
+      "image": "registry.example.org/ci/act-linux@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+      "act_binary": "/usr/local/bin/act",
+      "act_version": "0.2.99",
+      "isolation": "hardware-vm",
+      "resources": {
+        "cpu_quota_millis": 1000,
+        "memory_mib": 512,
+        "scratch_mib": 512,
+        "output_bytes": 1048576,
+        "pids": 128,
+        "timeout_seconds": 300
+      }
+    }
+  }
+}
+```
+
+The executor requires an operator-installed Docker CLI, a dedicated Docker-compatible engine exposed through an approved Unix socket under `/run/grasp-act/`, and an image containing the pinned act binary, `/bin/sh`, `/bin/bash`, `/usr/bin/timeout`, `/usr/bin/setpriv`, `/usr/bin/setsid`, `tar`, and `env`. The bridge image does not supply these. Operators preload the digest from their approved registry; the bridge does not pull images or load registry credentials. Image-declared volumes are refused. The isolation class `container` uses the dedicated engine's container runtime; `hardware-vm` requires its `kata` runtime. The optional `contributor_lane` must name one manifest lane of class `hardware-vm` which is also enabled and ready. An ordinary contributor PR can use only that lane; its declared runner label, including matrix cells, must match. Unset `contributor_lane` to refuse all ordinary contributor PR jobs. Workflow fields and events cannot select an alternative lane.
+
+Readiness compares known socket identities, rejects the default engine ID when reachable and inventories with identifiable bridge/Gitea container names, and runs a harmless generated job with the production preparation, bounds, isolation and evidence path. A probe or launch-time readiness failure can withdraw the selector. These checks do not detect every daemon proxy or renamed service, prove that a `kata` runtime really supplies a fresh hardware VM, or independently audit daemon policy and enforcement. The operator attests that the endpoint is dedicated, not forwarded to a shared engine, and enforces the declared isolation and limits. Run neither the bridge nor unrelated workloads on that engine.
+
+With parity act configured (CI enabled, executor manifest present, and at least one selector enabled), the coordinator owns all new act admission on that bridge. This is a boot-wide choice, not a fallback: an out-of-scope repository, unsupported workflow, or unready lane does not go to legacy Hive-CI or Loom. Parity act rejects `LOOM_DISPATCH_MODE=remote` and `both` at startup, before Loom dispatch or payment starts. Parity-mode remote act through Loom is not implemented; it requires attested per-job evidence from a compatible worker. Without parity act selected, legacy Hive-CI and Loom mode selection, existing dispatch rows, cancellation, Cashu settlement, and Gitea status delivery are unchanged. Use the same execution mode on all bridges sharing a repository ledger, and drain legacy execution and status delivery before switching modes. A configured selector absent from the manifest, or whose probe fails, cannot execute.
+
+The local adapter supports shell `run` steps, dependency ordering through `needs`, literal job conditions and `success()`, `failure()`, or `always()`, static string matrix axes, and literal job-level `continue-on-error`. It refuses action `uses` steps and reusable workflows, repository `.actrc`, job images and services, cross-job outputs and artifacts, dynamic conditions and runner expressions other than a single matrix label, matrix `include`/`exclude`, negated branch/tag filters, and unsupported execution-affecting YAML fields. This refusal is act-only; it does not change Nix filter matching. Non-fail-fast matrices continue after a timed-out cell. The supported execution shells are `sh` and `bash`. The in-sandbox act controller owns the evidence channel; workload steps run as an unprivileged UID in a separate terminal session with their output discarded and no writable act command files. Workflow log excerpts, `GITHUB_ENV`/`GITHUB_PATH` writes and workflow commands via stdout are not supported.
+
+Manual replay uses the exact committed path and hash. A formerly admitted, still trusted signed repository state can establish the historical ref after it advances; a PR-only Git object cannot establish non-PR provenance. Act receives a minimal event payload derived from that admitted state or trigger, with the frozen commit as `GITHUB_SHA` and verified ref as `GITHUB_REF`. This is not a full GitHub webhook payload. Queued plans from an older bridge can use a ref already present in their binding; an older PR plan without a verified ref is refused and must be retriggered. The adapter does not implement either job-scoped or whole-workflow `U` restart. For an authorized, valid restart with a retained source, the coordinator publishes a signed kind 9841 diagnostic with `conclusion=startup_failure` and `exec-termination=not_started`, referenced by a signed kind 9842 result carrying `U`. It does not start a replacement workflow or emit a queued execution marker.
+
+Secret references are supported only as exact step-environment `${{ secrets.NAME }}` values. The coordinator preflights every named input before starting any job. Within the run, jobs reuse the same in-memory scope key, unwrap it at most once, and receive only their requested values. An unlock failure ends the run as `startup_failure` before launch. The coordinator persists the staged sandbox identity before creation. A one-shot reservation and current lease fence are checked through the daemon's trusted stdin acknowledgement; a frontier change committed first invalidates the grant. Recovery verifies the original engine and sandbox ownership, removes the sandbox and records an interrupted attempt without inferring an exit or rerunning it. If a create request lost its response, a negative inspect is not proof of teardown: the bridge retains the receipt for reconciliation rather than forgetting a possibly late create. Keep the original dedicated engine reachable during recovery. PR-bound runs never receive secrets, and the release path refuses operator overrides in bunker-bound scopes. The executor sends secret values on stdin into per-container scratch, not as command-line arguments or persisted logs. Secrets containing quotes, backslashes, line breaks, or NUL are refused during preflight.
+
+Real-act qualification commands (each test reports the missing variable when not configured):
+
+```sh
+go test -c -buildvcs=false -ldflags='-linkmode=external -extldflags=-static' -o /out/test ./internal/graspci
+W11_TEST_LINUX_ACT=/fixtures/act W11_TEST_ACT_DOCKER_HOST=unix:///run/grasp-act/lab.sock /fixtures/test -test.v -test.run '^TestActNIPC1JobEvidence$' -test.timeout 80s
+W11_TEST_EXECUTOR_FILE=/tmp/w11.json /fixtures/test -test.v -test.run '^TestActProductionLauncher$' -test.timeout 80s
+```
+
+The build was run in a Linux Go builder. `/out/test` was then mounted as `/fixtures/test` in the disposable Docker 28.5.2 engine fixture, where both tests were run against the lane Unix socket with the pinned Linux act binary. `/tmp/w11.json` was a mode-0600 manifest with one `act:lab` lane and its own Unix socket; the engine contained the digest-pinned Debian runner built with act 0.2.99. On a Linux bridge host with that manifest and socket instead use `W11_TEST_EXECUTOR_FILE=/tmp/w11.json go test -count=1 -v ./internal/graspci -run '^TestActProductionLauncher$'`. Production qualification checks that cancellation removes the sandbox before the coordinator signs job evidence. It does not certify a hardware-VM lane.

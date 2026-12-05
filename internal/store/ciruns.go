@@ -141,7 +141,7 @@ func (s *ParityCILedger) queueWithGraph(ctx context.Context, run ParityCIRun, pu
 			return false, err
 		}
 	}
-	if run.Backend == "nix" && len(publish) > 0 {
+	if (run.Backend == "nix" || run.Backend == "act-local") && len(publish) > 0 {
 		if err := s.setNixProgress(ctx, tx, run.RunID, publish); err != nil {
 			return false, err
 		}

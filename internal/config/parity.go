@@ -44,6 +44,8 @@ type ParityConfig struct {
 	GRASPCIEnabled, GRASPCINixEnabled                                                   bool
 	GRASPCIExecutionPolicy, GRASPCIStateMode                                            string
 	GRASPCIRelays, GRASPCIActSelectors                                                  []string
+	GRASPCIActExecutorFile                                                              string
+	GRASPCIActExecutor                                                                  *ActExecutorManifest
 	GRASPCIProviderPubkeys, GRASPCISecretProviderPubkeys, GRASPCISecretInboxRelays      []string
 	GRASPPrivateCIBunkerRelays                                                          []string
 	GRASPCISecretStorageKeyFile, GRASPCIOperatorSecretsFile                             string
@@ -73,6 +75,16 @@ func (c *Config) loadParity() error {
 				return fmt.Errorf("%s must be a boolean", setting.key)
 			}
 			*setting.dst = value
+		}
+	}
+	if p.GRASPCIEnabled {
+		p.GRASPCIActExecutorFile = strings.TrimSpace(os.Getenv("GRASP_CI_ACT_EXECUTOR_FILE"))
+		if p.GRASPCIActExecutorFile != "" {
+			manifest, err := LoadActExecutorManifest(p.GRASPCIActExecutorFile)
+			if err != nil {
+				return fmt.Errorf("GRASP_CI_ACT_EXECUTOR_FILE: %w", err)
+			}
+			p.GRASPCIActExecutor = manifest
 		}
 	}
 	for _, setting := range []struct {

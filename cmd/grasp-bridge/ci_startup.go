@@ -500,7 +500,7 @@ func openCINix(cfg config.Config, sqlite *store.SQLiteStore, admission *repoadmi
 	}, nil
 }
 
-func resolveCINixSource(ctx context.Context, cfg config.Config, sqlite *store.SQLiteStore, admission *repoadmission.Service, t graspci.Trigger, maintainers map[string]bool) ([]graspci.NixSource, error) {
+func resolveCINixSource(ctx context.Context, cfg config.Config, sqlite *store.SQLiteStore, admission *repoadmission.Service, t graspci.Trigger, maintainers map[string]bool, actHistory ...bool) ([]graspci.NixSource, error) {
 	mapping, err := sqlite.GetProvisionedMappingByRepoAddr(ctx, t.Coordinate.OwnerPubkey, t.Coordinate.RepoID)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
@@ -566,9 +566,10 @@ func resolveCINixSource(ctx context.Context, cfg config.Config, sqlite *store.SQ
 	}
 	if t.Manual != nil {
 		var thread nostr.Tags
+		var prBranch string
 		if t.Manual.PRRoot != "" {
 			var commit string
-			thread, commit, _, err = ciNixPRThread(ctx, admission, t.Coordinate.String(), t.Manual.PRRoot, t.Manual.PRParent)
+			thread, commit, prBranch, err = ciNixPRThread(ctx, admission, t.Coordinate.String(), t.Manual.PRRoot, t.Manual.PRParent)
 			if err != nil {
 				return nil, err
 			}
@@ -585,9 +586,37 @@ func resolveCINixSource(ctx context.Context, cfg config.Config, sqlite *store.SQ
 			if err != nil {
 				return nil, err
 			}
-			if !ciNixManualInState(state, t.Manual.Ref, s.Commit, t.Manual.Commits, func(oid string) (string, error) { return workflow.PeelCommit(ctx, base.GitDir, []string{oid}) }) {
+			peel := func(oid string) (string, error) { return workflow.PeelCommit(ctx, base.GitDir, []string{oid}) }
+			if len(actHistory) > 0 && actHistory[0] {
+				if !base.Trusted {
+					return nil, nil
+				}
+				ref, err := resolveActReplayRef(ctx, t, state, s.Commit, maintainers, peel, sqlite.MatchActStateHistory)
+				if err != nil || ref == "" {
+					return nil, err
+				}
+				s.Trigger.Ref = ref
+			} else if !ciNixManualInState(state, t.Manual.Ref, s.Commit, t.Manual.Commits, peel) {
 				return nil, nil
 			}
+		} else if len(actHistory) > 0 && actHistory[0] {
+			state, err := ciNixDefaultState(ctx, admission, t.Coordinate, maintainers)
+			if err != nil {
+				return nil, err
+			}
+			refs, head, err := nostrstate.ParseParitySignedRefs(state)
+			if err != nil {
+				return nil, err
+			}
+			if prBranch == "" {
+				prBranch = head
+			} else if !strings.HasPrefix(prBranch, "refs/heads/") {
+				prBranch = "refs/heads/" + prBranch
+			}
+			if refs[prBranch] == "" {
+				return nil, nil
+			}
+			s.Trigger.Ref = prBranch
 		}
 		return []graspci.NixSource{s}, nil
 	}
@@ -625,6 +654,9 @@ func resolveCINixSource(ctx context.Context, cfg config.Config, sqlite *store.SQ
 			branch = head
 		} else if !strings.HasPrefix(branch, "refs/heads/") {
 			branch = "refs/heads/" + branch
+		}
+		if len(actHistory) > 0 && actHistory[0] && refs[branch] == "" {
+			return nil, nil
 		}
 		changes, _ := workflow.ChangedFiles(ctx, base.GitDir, refs[branch], commit, true)
 		s, err := source([]string{commit}, workflow.Trigger{Kind: workflow.PullRequest, Ref: branch, Activity: activity, ChangedFiles: changes}, thread)

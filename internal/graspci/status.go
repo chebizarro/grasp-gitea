@@ -16,10 +16,21 @@ func QueueGiteaStatus(ctx context.Context, l *store.ParityCILedger, run store.Pa
 	if err != nil {
 		return false, err
 	}
+	if intent == nil {
+		return false, nil
+	}
 	return l.QueueCIStatus(ctx, run.RunID, run.Revision, intent.Destination, intent.Payload)
 }
 
 func statusIntent(run store.ParityCIRunSnapshot, prefix, conclusion string) (*store.CIStatusIntent, error) {
+	if run.Backend == "act-local" {
+		var plan struct {
+			RefusedRestart bool `json:"refused_restart"`
+		}
+		if json.Unmarshal([]byte(run.Plan), &plan) == nil && plan.RefusedRestart {
+			return nil, nil
+		}
+	}
 	projected := gitea.CommitStatus{Context: loom.Context(prefix, run.WorkflowPath), Description: conclusion}
 	switch conclusion {
 	case "":
@@ -31,6 +42,9 @@ func statusIntent(run store.ParityCIRunSnapshot, prefix, conclusion string) (*st
 		projected.State = "failure"
 	case "timed_out", "cancelled", "startup_failure", "skipped":
 		projected.State = "error"
+	case "interrupted":
+		projected.State = "error"
+		projected.Description = "interrupted; execution outcome unknown"
 	default:
 		return nil, errors.New("invalid parity CI conclusion")
 	}
