@@ -155,10 +155,17 @@ type Frame struct {
 	auth    *authExchange
 }
 
+type sessionSocket interface {
+	Read(context.Context) (websocket.MessageType, []byte, error)
+	Write(context.Context, websocket.MessageType, []byte) error
+	CloseNow() error
+}
+
 type Session struct {
 	ctx          context.Context
 	cancel       context.CancelCauseFunc
-	conn         *websocket.Conn
+	conn         sessionSocket
+	writing      chan struct{}
 	endpoint     string
 	client       *Client
 	mu           sync.Mutex
@@ -208,7 +215,7 @@ func (c *Client) Connect(ctx context.Context, endpoint string) (*Session, error)
 		return nil, err
 	}
 	ctx, cancel := context.WithCancelCause(ctx)
-	s := &Session{ctx: ctx, cancel: cancel, conn: conn, endpoint: endpoint, client: c, routes: make(map[string]chan Frame), challenges: make(chan string, maxAUTHExchanges), authChanged: make(chan struct{}), done: make(chan struct{})}
+	s := &Session{ctx: ctx, cancel: cancel, conn: conn, writing: make(chan struct{}, 1), endpoint: endpoint, client: c, routes: make(map[string]chan Frame), challenges: make(chan string, maxAUTHExchanges), authChanged: make(chan struct{}), done: make(chan struct{})}
 	conn.SetReadLimit(2 << 20)
 	go s.read()
 	return s, nil
@@ -219,20 +226,44 @@ func (s *Session) Done() <-chan struct{}     { return s.ctx.Done() }
 func (s *Session) Err() error                { return context.Cause(s.ctx) }
 func (s *Session) Challenges() <-chan string { return s.challenges }
 
-func (s *Session) write(ctx context.Context, values ...any) error {
-	raw, err := json.Marshal(values)
+func (s *Session) write(ctx context.Context, label string, values ...any) error {
+	raw, err := json.Marshal(append([]any{label}, values...))
 	if err != nil {
 		return err
 	}
-	return s.writeFrame(ctx, raw)
+	switch label {
+	case "REQ", "COUNT", "NEG-OPEN", "NEG-MSG":
+		return s.writeFrame(ctx, raw, true)
+	default:
+		return s.writeFrame(ctx, raw, false)
+	}
 }
 
-func (s *Session) writeFrame(ctx context.Context, raw []byte) error {
+func (s *Session) writeFrame(ctx context.Context, raw []byte, routeScoped bool) error {
+	ctx, stopWaiting := context.WithTimeout(ctx, operationTimeout)
+	defer stopWaiting()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-s.ctx.Done():
+		return s.Err()
+	case s.writing <- struct{}{}:
+	}
+	defer func() { <-s.writing }()
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	ctx, stop := context.WithTimeout(ctx, operationTimeout)
-	defer stop()
+	if err := s.Err(); err != nil {
+		return err
+	}
+	if routeScoped {
+		// After the route commits to a wire write, its cancellation must not
+		// abort the shared WebSocket. Finish this frame or fail the session
+		// on a transport error. A retired REQ still gets its matching CLOSE.
+		wire, stopWrite := context.WithTimeout(s.ctx, operationTimeout)
+		defer stopWrite()
+		ctx = wire
+	}
 	err := s.conn.Write(ctx, websocket.MessageText, raw)
 	if err != nil {
 		s.cancel(err)
@@ -677,7 +708,11 @@ func (r *Subscription) Close() {
 		if r.s.ctx.Err() == nil {
 			ctx, cancel := context.WithTimeout(r.s.ctx, 2*time.Second)
 			defer cancel()
-			_ = r.s.write(ctx, "CLOSE", r.id)
+			if err := r.s.write(ctx, "CLOSE", r.id); err != nil {
+				// If even CLOSE cannot get onto the wire, do not leave the
+				// relay holding an orphaned subscription on this session.
+				r.s.cancel(err)
+			}
 		}
 	})
 }
@@ -715,7 +750,7 @@ func (s *Session) PublishSignedJSONFenced(ctx context.Context, raw []byte, fence
 	frame = append(frame, raw...)
 	frame = append(frame, ']')
 	return s.publish(ctx, event.ID, func(ctx context.Context) error {
-		write := func() error { return s.writeFrame(ctx, frame) }
+		write := func() error { return s.writeFrame(ctx, frame, false) }
 		if fence != nil {
 			return fence(ctx, write)
 		}

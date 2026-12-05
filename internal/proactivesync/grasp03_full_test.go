@@ -29,6 +29,17 @@ import (
 	"github.com/sharegap/grasp-gitea/internal/store"
 )
 
+type observedMailboxConn struct {
+	net.Conn
+	onClose func()
+}
+
+func (c observedMailboxConn) Close() error {
+	err := c.Conn.Close()
+	c.onClose()
+	return err
+}
+
 type mailboxLocalPeers map[string]*relay.Client
 
 func (p mailboxLocalPeers) Probe(ctx context.Context, endpoint string) (relay.Capabilities, error) {
@@ -162,6 +173,7 @@ func testGRASP03InboxTopology(t *testing.T, retirement string) {
 	for _, path := range paths {
 		wires["/"+path] = make(chan plannerWire, 256)
 	}
+	var dialClosed sync.Map // client address -> <-chan struct{}
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		path := r.URL.Path
 		if r.Header.Get("Accept") == "application/nostr+json" {
@@ -176,9 +188,15 @@ func testGRASP03InboxTopology(t *testing.T, retirement string) {
 		if err != nil {
 			return
 		}
-		gone := make(chan struct{})
-		defer close(gone)
 		defer ws.CloseNow()
+		// Assert retirement on the planner's actual socket Close, rather
+		// than on when the test server eventually observes TCP EOF.
+		observed, ok := dialClosed.Load(r.RemoteAddr)
+		if !ok {
+			t.Errorf("unobserved mailbox dial from %s", r.RemoteAddr)
+			return
+		}
+		gone := observed.(<-chan struct{})
 		for {
 			_, raw, err := ws.Read(ctx)
 			if err != nil {
@@ -235,7 +253,13 @@ func testGRASP03InboxTopology(t *testing.T, retirement string) {
 	}))
 	defer srv.Close()
 	transport := &http.Transport{DialContext: func(ctx context.Context, network, _ string) (net.Conn, error) {
-		return (&net.Dialer{}).DialContext(ctx, network, srv.Listener.Addr().String())
+		conn, err := (&net.Dialer{}).DialContext(ctx, network, srv.Listener.Addr().String())
+		if err != nil {
+			return nil, err
+		}
+		closed := make(chan struct{})
+		dialClosed.Store(conn.LocalAddr().String(), (<-chan struct{})(closed))
+		return observedMailboxConn{conn, sync.OnceFunc(func() { close(closed) })}, nil
 	}}
 	defer transport.CloseIdleConnections()
 	clients := make(mailboxLocalPeers)

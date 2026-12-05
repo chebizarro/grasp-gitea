@@ -629,6 +629,9 @@ func (r *Reflector) createReflectedPR(ctx context.Context, mapping store.Mapping
 			}
 		}
 		if err != nil {
+			// A server failure (including a Git compare error) does not prove
+			// refusal. Let the repository feed defer it; replay can recover an
+			// exact existing pull if the original POST already created it.
 			return false, fmt.Errorf("create native pull request: %w", err)
 		}
 	}

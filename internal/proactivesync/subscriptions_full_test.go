@@ -77,6 +77,20 @@ type plannerFixture struct {
 	logs                 plannerLog
 	started, release     chan struct{}
 	admitted             chan nostr.ID
+	firstSession         chan *relay.Session
+}
+
+type observedPlannerClient struct {
+	*relay.Client
+	onConnect func(*relay.Session)
+}
+
+func (c observedPlannerClient) Connect(ctx context.Context, endpoint string) (*relay.Session, error) {
+	session, err := c.Client.Connect(ctx, endpoint)
+	if err == nil {
+		c.onConnect(session)
+	}
+	return session, err
 }
 
 func recvPlanner[T any](t *testing.T, ctx context.Context, c <-chan T) T {
@@ -93,9 +107,12 @@ func recvPlanner[T any](t *testing.T, ctx context.Context, c <-chan T) T {
 
 func newPlannerFixture(t *testing.T, mapped bool) *plannerFixture {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	// The fake clock and frame barriers drive this fixture. Let the test
+	// binary's timeout diagnose a stuck barrier without canceling relay I/O
+	// while a slow machine is still making progress.
+	ctx, cancel := context.WithCancel(t.Context())
 	t.Cleanup(cancel)
-	f := &plannerFixture{t: t, ctx: ctx, owner: nostr.Generate(), wire: make(chan plannerWire, 16), saves: make(chan relay.Frontier, 64), waits: make(chan scheduledWait), logs: make(plannerLog, 32), started: make(chan struct{}), release: make(chan struct{}), admitted: make(chan nostr.ID, 32)}
+	f := &plannerFixture{t: t, ctx: ctx, owner: nostr.Generate(), wire: make(chan plannerWire, 16), saves: make(chan relay.Frontier, 64), waits: make(chan scheduledWait), logs: make(plannerLog, 32), started: make(chan struct{}), release: make(chan struct{}), admitted: make(chan nostr.ID, 32), firstSession: make(chan *relay.Session, 1)}
 	f.coord = (nostrauthz.RepositoryCoordinate{OwnerPubkey: f.owner.Public().Hex(), RepoID: "repo"}).String()
 	target := nostr.Filter{Kinds: anchorKinds, Tags: nostr.TagMap{"a": {f.coord}}}
 	f.key = fingerprint(target)
@@ -108,8 +125,6 @@ func newPlannerFixture(t *testing.T, mapped bool) *plannerFixture {
 		if err != nil {
 			return
 		}
-		gone := make(chan struct{})
-		defer close(gone)
 		defer ws.CloseNow()
 		for {
 			_, raw, err := ws.Read(ctx)
@@ -121,7 +136,7 @@ func newPlannerFixture(t *testing.T, mapped bool) *plannerFixture {
 				return
 			}
 			var m plannerWire
-			m.ws, m.gone = ws, gone
+			m.ws = ws
 			_ = json.Unmarshal(fields[0], &m.label)
 			switch m.label {
 			case "AUTH":
@@ -220,7 +235,11 @@ func newPlannerFixture(t *testing.T, mapped bool) *plannerFixture {
 	if err != nil {
 		t.Fatal(err)
 	}
-	p := &subscriptionPlanner{client: client, admission: f.admission, store: observedFrontiers{db, f.key, f.saves}, logger: slog.New(slog.NewTextHandler(f.logs, nil)), clock: plannerClock{now, wait}, dialing: make(chan struct{}, 8), history: make(chan struct{}, 8), spacing: make(chan struct{}, 1), accepted: make(map[nostr.ID]bool)}
+	var first sync.Once
+	observed := observedPlannerClient{client, func(s *relay.Session) {
+		first.Do(func() { f.firstSession <- s })
+	}}
+	p := &subscriptionPlanner{client: observed, admission: f.admission, store: observedFrontiers{db, f.key, f.saves}, logger: slog.New(slog.NewTextHandler(f.logs, nil)), clock: plannerClock{now, wait}, dialing: make(chan struct{}, 8), history: make(chan struct{}, 8), spacing: make(chan struct{}, 1), accepted: make(map[nostr.ID]bool)}
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
@@ -398,7 +417,14 @@ func TestPlannerReplayCoversFutureAndDroppedBackdatedEvents(t *testing.T) {
 			break
 		}
 	}
-	recvPlanner(t, f.ctx, live.gone)
+	// Overflow invalidates the client session before the peer necessarily
+	// sees TCP teardown. Keep admission blocked until that invalidation,
+	// not until the peer's WebSocket reader reports EOF.
+	failed := recvPlanner(t, f.ctx, f.firstSession)
+	recvPlanner(t, f.ctx, failed.Done())
+	if err := failed.Err(); err == nil || err.Error() != "relay receive queue full" {
+		t.Fatalf("expected receive overflow, got %v", err)
+	}
 	close(f.release)
 	wait := f.waitRetry(5 * time.Second)
 	f.visible(backdated, false)
