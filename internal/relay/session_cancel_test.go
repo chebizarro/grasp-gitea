@@ -2,10 +2,72 @@ package relay
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"testing"
+
+	"fiatjaf.com/nostr"
+	"github.com/coder/websocket"
 )
+
+type cancelOnWriteSocket struct {
+	sessionSocket
+	write func(context.Context, []byte) error
+}
+
+func (s cancelOnWriteSocket) Write(ctx context.Context, _ websocket.MessageType, frame []byte) error {
+	return s.write(ctx, frame)
+}
+
+func TestRetiringRouteDuringREQWriteKeepsOtherRoutesLive(t *testing.T) {
+	ctx, stop := context.WithCancelCause(t.Context())
+	defer stop(nil)
+	retiring, retire := context.WithCancel(ctx)
+	defer retire()
+	s := &Session{ctx: ctx, cancel: stop, writing: make(chan struct{}, 1), routes: make(map[string]chan Frame)}
+	var requests int
+	var closed []string
+	s.conn = cancelOnWriteSocket{write: func(wire context.Context, frame []byte) error {
+		var fields []json.RawMessage
+		if err := json.Unmarshal(frame, &fields); err != nil {
+			t.Fatal(err)
+		}
+		switch string(fields[0]) {
+		case `"REQ"`:
+			requests++
+			if requests == 2 {
+				// The socket has started a frame when this route is retired.
+				retire()
+			}
+		case `"CLOSE"`:
+			closed = append(closed, string(fields[1]))
+		}
+		return wire.Err()
+	}}
+	f := nostr.Filter{Kinds: []nostr.Kind{nostr.KindTextNote}, Authors: []nostr.PubKey{nostr.Generate().Public()}}
+	live, err := s.Subscribe(ctx, f)
+	if err != nil {
+		t.Fatal(err)
+	}
+	obsolete, err := s.Subscribe(retiring, f)
+	if err != nil {
+		t.Fatalf("retired route canceled an in-flight write: %v (session: %v)", err, s.Err())
+	}
+	obsolete.Close()
+	if requests != 2 || len(closed) != 1 || closed[0] != `"`+obsolete.id+`"` {
+		t.Fatalf("retired request not closed: requests=%d closed=%v", requests, closed)
+	}
+	if s.Err() != nil {
+		t.Fatalf("retiring one route closed the shared session: %v", s.Err())
+	}
+	if err := s.route([]byte(`["EOSE","` + live.id + `"]`)); err != nil {
+		t.Fatal(err)
+	}
+	if frame, err := live.Next(ctx); err != nil || frame.Type != "EOSE" {
+		t.Fatalf("live route lost EOSE: %+v %v", frame, err)
+	}
+}
 
 func TestSubscriptionPreservesTerminalClosedOnDisconnect(t *testing.T) {
 	ctx := t.Context()
