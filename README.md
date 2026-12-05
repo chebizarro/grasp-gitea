@@ -1,195 +1,319 @@
 # grasp-bridge
 
-A Nostr interoperability bridge for Gitea: repositories are announced and
-authorized over NIP-34, and a Nostr identity can authenticate to Gitea over
-HTTP without ever holding Gitea credentials.
+`grasp-bridge` runs beside a Gitea server and connects it to Nostr. It:
 
-> **Upgrading?** Read [`docs/UPGRADING.md`](docs/UPGRADING.md) first. In
-> particular, `deploy/nginx/gitea-vhost.conf.example` now describes
-> **full-proxy** mode; the previous topology moved to
-> `deploy/nginx/gitea-vhost.legacy.conf.example`.
+- subscribes to Nostr relays for NIP-34 repository announcements (kind
+  `30617`) and creates the matching Gitea organization and repository when a
+  clone URL starts with `CLONE_PREFIX`;
+- installs a `grasp-pre-receive` hook in each repository it provisions; the
+  hook accepts a branch or tag push only when it matches the latest signed
+  repository state (kind `30618`);
+- serves Git smart HTTP for canonical `/<npub>/<repo>.git` paths;
+- in the `full` build, runs an embedded Nostr relay (the GRASP service) with
+  optional GRASP profiles and NIP-C1 CI;
+- optionally fronts all of Gitea, so Nostr identities can sign in to Gitea and
+  use bridge tokens instead of Gitea credentials.
 
-> **Protocol note:** this bridge speaks NIP-34 for repository state. Hive-CI/Loom
-> turns accepted state into fleet-local kind `5401` workflow runs and kind `5100`
-> worker jobs; the retired ContextVM `ci/workflow-run` publisher is not used.
+Upgrading an existing deployment? Read [`docs/UPGRADING.md`](docs/UPGRADING.md)
+first.
 
-- relay subscriber for NIP-34 repository announcements (kind `30617`)
-- automatic Gitea org/repo provisioning for clone URLs matching `CLONE_PREFIX`
-- embedded GRASP service in the `full` build, with opt-in sync, archive, contributor and private profiles (see below)
-- best-effort repository-state listener in legacy deployments
-- user-signed NIP-34 publishing: owner/contributor events are built unsigned, queued, and signed through the user's NIP-46 bunker grant when `SIGNER_MASTER_KEY` is configured
-- transition fallback to legacy bridge-signed publishing when the signer subsystem is disabled; unlinked contributor actors are skipped rather than bridge-signed
-- SQLite mapping store for `{npub}/{repo-id} -> gitea repo`
-- pre-receive companion hook installation into provisioned repositories via Gitea's `hooks/pre-receive.d/` chain
-- `grasp-pre-receive` hook binary that validates pushed refs against latest kind `30618`
-- cryptographic ID/signature validation for relay events used in provisioning and hook checks
-- multi-maintainer state acceptance (maintainers from NIP-34 announcements)
-- Nostr authentication for Gitea HTTP surfaces (opt-in, see below):
-  - NIP-98-authenticated bridge tokens (`grasp_v1_…`) minted, listed, revoked, and rotated over HTTP
-  - a streaming reverse proxy that exchanges `npub + token` for a hidden, encrypted, per-user Gitea PAT
-  - private repository clone/push over HTTP with a Nostr identity
-- Phase 3 integration assets:
-  - gitea config snippet (`deploy/gitea/app.ini.phase3.snippet`)
-  - full-proxy nginx vhost (`deploy/nginx/gitea-vhost.conf.example`)
-  - pre-cutover / rollback nginx vhost (`deploy/nginx/gitea-vhost.legacy.conf.example`)
-  - hardened compose overlay (`deploy/docker-compose.hardening.yml`)
-  - full-proxy compose overlay (`deploy/docker-compose.fullproxy.yml`)
-- experimental Hive-CI trigger/execution path for owner-authored workflows; the standard image does **not** bundle `act` or a container runtime, so operators must explicitly provide `HIVE_CI_ACT_PATH` and its runtime before enabling it
+## Status: what is and is not verified
 
-`GRASP_CI_STATE_MODE=single` (default) supports one executing bridge. Before enabling multiple executing bridges, stop legacy CI admission and drain in-flight work, then configure `GRASP_CI_STATE_MODE=shared` on all of them against the same Postgres database. Do not replay pre-cutover triggers into a fresh shared ledger. Shared claims prevent duplicate starts; they do not make the legacy Loom job, wallet, or Gitea delivery stores shared. Keep those stores with their original bridge. An expired local claim is recovered with its recorded outcome, or reported as unknown if no outcome was retained. A Loom claim with an ambiguous dispatch or payment is not reassigned or retried locally.
-- admin API:
-  - `GET /health` (liveness only)
-  - `GET /ready` (readiness: store, plus Gitea reachability in full-proxy mode; unauthenticated, for healthchecks)
-  - `GET /metrics`
-  - `GET /mappings`
-  - `GET /outbound-events` (admin view of pending/retry/dead-letter user-signed queue items)
-  - `POST /signer/authorize` (admin-authorized NIP-46 bunker grant creation)
-  - `POST /provision`
-- bridge token API (only when `BRIDGE_TOKENS_ENABLED=true`; each call needs a fresh single-use NIP-98 proof):
-  - `POST /auth/token`
-  - `GET /auth/tokens`
-  - `DELETE /auth/tokens/{id}`
-  - `POST /auth/tokens/{id}/rotate`
+The record is [`docs/reviews/parity-release-evidence.md`](docs/reviews/parity-release-evidence.md)
+together with sections 2.4 and 2.5 of
+[`docs/plans/ngit-grasp-ci-parity-2026-12-03.md`](docs/plans/ngit-grasp-ci-parity-2026-12-03.md).
 
-## Quick start
+- `grasp-audit` passes 72 of 74 checks with GRASP-02, GRASP-06 and lifecycle
+  on. `close_subscription` fails; one GRASP-06 check is not applicable. The
+  audit has been run locally only.
+- A stock `ngit` client end to end (init, clone, push, pull request, CI status)
+  passed locally with `scripts/ngit-e2e-local.sh`. It has not been run against
+  a deployed stack.
+- Nix CI equivalence with `ngit-ci` is not verified. Only wire compatibility
+  with the pinned Rust parser was checked; no hardware provider and no
+  side-by-side run against a real `ngit-ci` coordinator.
+- Remote act through Loom in parity mode is not implemented. With parity act
+  configured, `LOOM_DISPATCH_MODE=remote` and `both` are refused.
+- Enforcement by a deployed nginx and Gitea for archive (GRASP-05), private
+  (GRASP-08) and lifecycle modes is not verified. Closing direct Gitea HTTP and
+  SSH access is an operator obligation; the bridge cannot check SSH exposure.
+- Also not verified: GRASP-02 on staging, a shared Postgres CI ledger across
+  several bridges, a real Blossom server, a real NIP-46 remote signer for
+  secret sealing, and hardware isolation for contributor act runs.
+- `scripts/test-race.sh` reported a data race on 2026-12-05 (see
+  [Tests](#tests)).
 
-```bash
-cp .env.example .env
+## Prerequisites
+
+- Go 1.25 or newer. `go.mod` declares `go 1.25.0`; the Docker image builds with
+  `golang:1.25-alpine`.
+- cgo and a C compiler. SQLite uses `github.com/mattn/go-sqlite3`, and the
+  `full` build also compiles LMDB (`github.com/PowerDNS/lmdb-go`).
+- Read access to the private module `git.sharegap.net/cascadia/cascadia-nips`.
+  Set `GOPRIVATE=git.sharegap.net/*` and configure a Git credential for
+  `https://git.sharegap.net`. `git.sharegap.net/cascadia/cascadia-go` could be
+  read without credentials on 2026-12-05. Docker builds take the credential
+  as a BuildKit secret; see
+  [`docs/deploy/private-module-auth.md`](docs/deploy/private-module-auth.md).
+- A Gitea server and an administrator access token. The release evidence used
+  Gitea 1.24.6. Its scripts mint the token with `--scopes all`; narrower
+  scopes have not been tested.
+- A Nostr relay for the default build (`RELAY_URLS`), or the `full` build with
+  `EMBEDDED_RELAY=true`.
+
+Startup and the health checks need only the above. Provisioning and push
+checks also need:
+
+- read/write access from the bridge to Gitea's repositories directory
+  (`GITEA_REPOSITORIES_PATH`, default `/gitea-data/git/repositories`), because
+  the bridge writes `<owner>/<repo>.git/hooks/pre-receive` there;
+- the `grasp-pre-receive` binary at `HOOK_BINARY_PATH` inside the environment
+  where Gitea runs hooks, and `HOOK_RELAY_URL` reachable from there;
+- Gitea `ROOT_URL` equal to `CLONE_PREFIX`. Gitea settings the deployment uses
+  are in [`deploy/gitea/app.ini.phase3.snippet`](deploy/gitea/app.ini.phase3.snippet).
+
+## Install and run (default configuration)
+
+This is the default build with every optional capability and every parity
+switch off. Run from the repository root.
+
+```sh
+# 1. Build. Produces bin/grasp-bridge and bin/grasp-pre-receive.
+export GOPRIVATE='git.sharegap.net/*'
 make build
+
+# 2. Create a private data directory.
+mkdir -p var && chmod 700 var
+
+# 3. Configure. The bridge reads only its process environment.
+export GITEA_URL=http://127.0.0.1:3000
+export GITEA_ADMIN_TOKEN='<Gitea administrator access token>'
+export CLONE_PREFIX=https://git.example.com
+export RELAY_URLS=wss://relay.example.com
+export GRASP_CONFIG_PATH="$PWD/var/config.json"
+export DB_PATH="$PWD/var/mappings.db"
+export ADMIN_API_TOKEN="$(openssl rand -hex 32)"
+export LISTEN=127.0.0.1:8090
+
+# 4. Run in the foreground. Logs are JSON on stdout.
 ./bin/grasp-bridge
 ```
 
-## GRASP profiles and CI
+To use an env file instead of `export` lines: `cp .env.example .env`, edit it,
+then run `set -a; . ./.env; set +a` before `./bin/grasp-bridge`. The bridge
+does not load `.env` by itself. `.env.example` sets
+`GRASP_CONFIG_PATH=/data/config.json`, so `/data` must exist and be writable,
+or change the path.
 
-The profiles below are opt-in, boot-time settings. Build with `-tags full`
-(and the LMDB build dependencies) and set `EMBEDDED_RELAY=true`. The sidecar
-build cannot enforce or advertise these profiles. GRASP-01 is the base
-embedded service. Advertisement is not proof of conformance: read the
-[release evidence](docs/reviews/parity-release-evidence.md) before enabling a
-profile. See [upgrading](docs/UPGRADING.md) for ingress and storage requirements.
+Startup is refused, with the reason logged as `invalid configuration`, when:
+
+- neither `GITEA_ADMIN_TOKEN` nor `GITEA_ADMIN_TOKEN_FILE` is set, or both are
+  (`GITEA_ADMIN_TOKEN_FILE` also needs `GITEA_ADMIN_USER`);
+- `CLONE_PREFIX` is empty;
+- `RELAY_URLS` is empty and `EMBEDDED_RELAY` is not `true` (first start only;
+  see below);
+- `ENVIRONMENT`, `APP_ENV` or `GRASP_ENV` is `prod` or `production` and
+  `ADMIN_API_TOKEN` is empty;
+- `EMBEDDED_RELAY=true` or any GRASP parity setting is used with the default
+  build.
+
+### Verify that it is running
+
+In a second shell:
+
+```sh
+curl -fsS http://127.0.0.1:8090/health   # {"status":"ok"}
+curl -fsS http://127.0.0.1:8090/ready    # {"checks":{"store":"ok"},"status":"ready"}
+curl -fsS -H "Authorization: Bearer $ADMIN_API_TOKEN" http://127.0.0.1:8090/mappings
+# {"mappings":[]} on a new install
+```
+
+`/health` and `/ready` succeed even when Gitea and the relays are unreachable.
+`/ready` checks Gitea only in full-proxy mode. Check the log for
+`failed to connect relay` and Gitea errors. Admin routes (`/mappings`,
+`/metrics`, `/outbound-events`, `/provision`, `/signer/authorize`,
+`/admin/*`) return `503` when `ADMIN_API_TOKEN` is empty.
+
+These commands were run against a default build on 2026-12-05 with
+unreachable Gitea and relay addresses. Provisioning against a live Gitea was
+not exercised for this document.
+
+### The persisted policy file
+
+On first start the bridge writes `GRASP_CONFIG_PATH` (default
+`/data/config.json`) from the environment. After that, the file wins over the
+environment for `PUBKEY_ALLOWLIST`, `PROVISION_RATE_LIMIT`, `RELAY_URLS`,
+`HOOK_RELAY_URL`, `GRASP_RELAY_URL`, `CI_TRIGGER_REPOS`, `EMBEDDED_RELAY`,
+`GITEA_FULL_PROXY_ENABLED`, `PROFILE_SYNC_ENABLED`, `PROFILE_SYNC_INTERVAL`,
+`PROFILE_SYNC_WORKERS`, the legacy Hive-CI seed values, and
+`GRASP_CONFIG_TRUSTED_AUTHORS`/`GRASP_CONFIG_SCOPE`. Changing those variables
+and restarting has no effect. Change them with `GET|PUT /admin/policy/...`,
+or edit the file and send `SIGHUP`. See [Runtime policy](#runtime-policy).
+
+## Optional capabilities
+
+Each capability is off by default. Enable one at a time and confirm the bridge
+still starts.
+
+| Capability | Required settings | Details |
+|---|---|---|
+| Embedded relay (GRASP-01 service) | `make build-full`, `EMBEDDED_RELAY=true`, writable `EMBEDDED_RELAY_DB` (default `/data/relay-db`), `EMBEDDED_RELAY_PORT` (default `3334`). Check with `curl -H 'Accept: application/nostr+json' http://127.0.0.1:3334/`. | [GRASP parity guide](docs/deploy/grasp-parity.md) |
+| GRASP profiles 02, 03, 05, 06, 08, lifecycle, Blossom keeper | See [GRASP profiles](#grasp-profiles) | [parity](docs/deploy/grasp-parity.md), [archive](docs/deploy/grasp05-archive.md), [GRASP-06](docs/deploy/grasp06.md), [private](docs/deploy/grasp-private.md) |
+| NIP-C1 CI and parity act | See [NIP-C1 CI](#nip-c1-ci) | [parity guide](docs/deploy/grasp-parity.md#parity-act-executor-manifest) |
+| Full proxy (bridge fronts all of Gitea) | `GITEA_FULL_PROXY_ENABLED=true`, `BRIDGE_PUBLIC_URL`, the full-proxy nginx vhost, Gitea unreachable from clients. `GRASP_EDGE_SHARED_SECRET` (at least 43 characters) when `AUTH_ENABLED=true` or in production. | [cutover runbook](docs/fullproxy-cutover-runbook.md) |
+| Nostr web login (NIP-07/46/55) | `AUTH_ENABLED=true`, `BRIDGE_PUBLIC_URL`; in production also `SIGNER_MASTER_KEY` | [Nostr web login](#nostr-web-login) |
+| Bridge tokens | `BRIDGE_TOKENS_ENABLED=true` with `AUTH_ENABLED=true`, `GITEA_FULL_PROXY_ENABLED=true`, `GITEA_ADMIN_USER`, `GRASP_CREDENTIAL_KEYS`, `BRIDGE_PUBLIC_URL` | [cutover runbook](docs/fullproxy-cutover-runbook.md), [below](#nostr-authentication-for-gitea-http-surfaces) |
+| User-signed NIP-34 publishing | `SIGNER_MASTER_KEY` (32 bytes, base64 or hex) | [operations](docs/user-signed-operations.md) |
+| Gitea webhook to NIP-34 | `GITEA_WEBHOOK_SECRET`; Gitea system webhook to `/webhook/gitea`; `SIGNET_BUNKER_URL` (production) or `BRIDGE_NSEC` (development only) | [webhook guide](docs/nip34-webhook-implementation.md) |
+| Profile sync (kind 0 to Gitea) | `PROFILE_SYNC_ENABLED=true`, `GITEA_ADMIN_USER`; one bridge only | [Profile sync](#nostr-profile-sync-kind0--gitea) |
+| Shared Postgres auth store | `POSTGRES_DSN`; migrate SQLite auth state first or set `POSTGRES_ALLOW_EMPTY_TAKEOVER=true` | [active-active design](docs/designs/phase6-active-active.md) |
+| Legacy Hive-CI and Loom | `HIVE_CI_ENABLED`, `LOOM_ENABLED`, `LOOM_DISPATCH_MODE`, `CI_TRIGGER_REPOS`; the image has no `act` | [`.env.example`](.env.example) |
+| OpenTelemetry export | `GRASP_OTEL_ENABLED=true` plus standard `OTEL_*` exporter settings | [`.env.example`](.env.example) |
+
+`.env.example` lists every setting read by `internal/config` with its default.
+Legacy settings fall back to their default when a value does not parse or is
+out of range (for example `LOOM_JOB_TTL` accepts 1h to 720h). Parity settings
+(`GRASP0*`, `GRASP_*` in [GRASP profiles](#grasp-profiles)) are strict and
+stop startup instead.
+
+## GRASP profiles
+
+All of these are boot-time settings. Rules enforced at startup:
+
+- Every parity setting needs the `full` build (`make build-full`) and
+  `EMBEDDED_RELAY=true`. Otherwise startup fails with `GRASP parity requires
+  build tag 'full'` or `GRASP parity requires an enabled embedded relay`.
+- `GRASP03_ENABLED`, `GRASP05_ENABLED`, `GRASP06_ENABLED`, `GRASP08_ENABLED` and
+  `GRASP_LIFECYCLE_ENABLED` each require `GRASP02_ENABLED=true`.
+- `GRASP06_ENABLED` and `GRASP08_ENABLED` cannot both be true.
+- `GRASP05_ENABLED`, `GRASP08_ENABLED` and `GRASP_LIFECYCLE_ENABLED` require
+  `GITEA_FULL_PROXY_ENABLED=true` and, in practice, the full-proxy nginx
+  deployment ([runbook](docs/fullproxy-cutover-runbook.md)). The bridge checks
+  the setting, not the deployment.
+- Any of GRASP-02, 03, 05, 06 or 08 requires `GRASP_SERVICE_SIGNER_FILE`.
+- Signer files (`GRASP_SERVICE_SIGNER_FILE`, `GRASP_CI_COORDINATOR_SIGNER_FILE`,
+  `GRASP_CI_ACT_SIGNER_FILE`, `GRASP_BLOSSOM_KEEPER_SIGNER_FILE`) must be
+  absolute paths to regular files with no group or other permissions
+  (`chmod 600`), each containing one `nsec`. Each must be a different file
+  holding a different key, and none may use the `BRIDGE_NSEC` key.
+  `GRASP_CI_SECRET_STORAGE_KEY_FILE` and `GRASP_CI_OPERATOR_SECRETS_FILE` must
+  also be separate owner-only files.
+- Booleans must parse (`true`/`false`); `yes` is refused.
 
 | Feature | Enable and configure |
 |---|---|
-| GRASP-02 proactive sync | `GRASP02_ENABLED=true` and `GRASP_SERVICE_SIGNER_FILE`. The service follows accepted announcements' relay targets, with historical catch-up and live subscriptions, and reconciles missing Git data. Client-role negentropy falls back to REQ/EOSE; server-role NIP-77 is off. |
-| GRASP-03 Sync+ | `GRASP03_ENABLED=true` plus GRASP-02. `GRASP03_BOOTSTRAP_RELAYS` defaults to effective `RELAY_URLS`; discovery follows eligible authors' inboxes. |
-| GRASP-05 archive | `GRASP05_ENABLED=true` plus GRASP-02 and guarded full proxy. Choose archive sources with `GRASP_ARCHIVE_ALL`, `GRASP_ARCHIVE_WHITELIST`, `GRASP_ARCHIVE_SERVICES`; cap archive-all growth with `GRASP_ARCHIVE_MAX_REPOS` (128) and `GRASP_ARCHIVE_MAX_BYTES` (16 GiB). `GRASP_ARCHIVE_READ_ONLY` defaults to true. Legacy `GRASP05_ARCHIVE_MODE` is inert; it neither enables GRASP-05 nor archives on clone-tag removal. |
-| GRASP-06 contributor submissions | `GRASP06_ENABLED=true` plus GRASP-02, never with GRASP-08. `/prs/` stages pushes and promotes matching signed PR events in either arrival order. Set `GRASP_PRS_ROOT` (defaults to `prs` beside `DB_PATH`; separate from Gitea, relay and database storage, no symlinks or writable ancestors) and optionally `GRASP_PRS_MAX_PUSH_BYTES` (128 MiB), `GRASP_PRS_MAX_REFS` (64) and `GRASP_PRS_MAX_DISK_BYTES` (10 GiB). |
-| GRASP-08 private service | `GRASP08_ENABLED=true` plus GRASP-02, guarded full proxy, fresh private storage and explicit `GRASP_PRIVATE_MEMBERS`. `GRASP_PRIVATE_PUBLIC_ORIGIN` defaults to `GRASP_PUBLIC_URL` and must be a canonical HTTPS origin. NIP-42 gates relay sessions, NIP-98 gates Git, and the service signer is the NIP-11 owner and outbound authentication identity. |
-| Repository lifecycle | `GRASP_LIFECYCLE_ENABLED=true` plus GRASP-02 and guarded full proxy. Enforces NIP-09 and NIP-62; `GRASP_DELETION_DISRESPECTOR=true` accepts requests without enforcement or advertisement. `GRASP_HOLDING_RETENTION` defaults to `2160h` (90 days); request retention windows are separate and fixed. |
-| Blossom retention | Set both `GRASP_BLOSSOM_KEEPER_URL` (HTTPS origin) and `GRASP_BLOSSOM_KEEPER_SIGNER_FILE`. `GRASP_BLOSSOM_MEMBER_BYTES` (50 GiB) and `GRASP_BLOSSOM_NONMEMBER_BYTES` (10 GiB) cap retention. This is a keeper, not an upload service; unavailable in private mode. |
+| GRASP-02 proactive sync | `GRASP02_ENABLED=true` and `GRASP_SERVICE_SIGNER_FILE`. The service follows accepted announcements' relay targets, with historical catch-up and live subscriptions, and reconciles missing Git data. The embedded relay also answers NIP-77 negentropy and lists 77 in NIP-11. Per-client NIP-77 limits key on the client address, which honours `NIP46_TRUSTED_PROXY_CIDRS`; list your reverse proxy there. |
+| GRASP-03 Sync+ | `GRASP03_ENABLED=true` plus GRASP-02. `GRASP03_BOOTSTRAP_RELAYS` defaults to the effective `RELAY_URLS`; discovery follows eligible authors' inboxes. |
+| GRASP-05 archive | `GRASP05_ENABLED=true` plus GRASP-02 and full proxy. Choose archive sources with `GRASP_ARCHIVE_ALL`, `GRASP_ARCHIVE_WHITELIST`, `GRASP_ARCHIVE_SERVICES`; cap archive-all growth with `GRASP_ARCHIVE_MAX_REPOS` (128) and `GRASP_ARCHIVE_MAX_BYTES` (16 GiB). `GRASP_ARCHIVE_READ_ONLY` defaults to true. The legacy `GRASP05_ARCHIVE_MODE` is parsed but has no effect: it is not GRASP-05 and archives nothing. |
+| GRASP-06 contributor submissions | `GRASP06_ENABLED=true` plus GRASP-02 and `GRASP_PUBLIC_URL`; never with GRASP-08. `/prs/` stages pushes and promotes matching signed PR events in either arrival order. `GRASP_PRS_ROOT` defaults to `prs` beside `DB_PATH` and must be separate from Gitea, relay and database storage, with no symlinked or group/world-writable ancestors. Optional `GRASP_PRS_MAX_PUSH_BYTES` (128 MiB), `GRASP_PRS_MAX_REFS` (64), `GRASP_PRS_MAX_DISK_BYTES` (10 GiB). |
+| GRASP-08 private service | `GRASP08_ENABLED=true` plus GRASP-02, full proxy and explicit `GRASP_PRIVATE_MEMBERS`. Needs fresh storage: the SQLite database, `EMBEDDED_RELAY_DB` and any Postgres database carry a trust-profile marker, and private startup refuses public-marked or non-empty unmarked storage. Also needs loopback `LISTEN` and `GITEA_URL` with explicit ports, `GRASP_EDGE_SHARED_SECRET`, `ADMIN_API_TOKEN`, and a dedicated `GIT_BACKEND_USER`/`GIT_BACKEND_PASSWORD`. `GRASP_PRIVATE_PUBLIC_ORIGIN` defaults to `GRASP_PUBLIC_URL` and must be a canonical HTTPS origin. See [the private guide](docs/deploy/grasp-private.md). |
+| Repository lifecycle | `GRASP_LIFECYCLE_ENABLED=true` plus GRASP-02 and full proxy. Enforces NIP-09 and NIP-62; `GRASP_DELETION_DISRESPECTOR=true` accepts requests without enforcement or advertisement. `GRASP_HOLDING_RETENTION` defaults to `2160h` (90 days); request retention windows are fixed. |
+| Blossom retention | Set both `GRASP_BLOSSOM_KEEPER_URL` (HTTPS origin) and `GRASP_BLOSSOM_KEEPER_SIGNER_FILE`; setting only one is refused. `GRASP_BLOSSOM_MEMBER_BYTES` (50 GiB) and `GRASP_BLOSSOM_NONMEMBER_BYTES` (10 GiB) cap retention. It is a keeper, not an upload service. Refused with GRASP-08. |
 
 Public admission also supports `GRASP_REPO_BLACKLIST` and `GRASP_REPO_WHITELIST`.
 Match and denial lists accept `npub`, `npub/identifier`, or identifier; the
-blacklist wins. Archive service matches use hostnames. Lists in this section
-are comma-separated. Signer files must be absolute, owner-only regular files
-containing distinct `nsec` keys; do not reuse `BRIDGE_NSEC`.
+blacklist wins. Archive service matches use hostnames. Lists are
+comma-separated.
 
-**NIP-C1 CI:** set `GRASP_CI_ENABLED=true`, `CI_TRIGGER_REPOS`, and
+### NIP-C1 CI
+
+Set `GRASP_CI_ENABLED=true`, `CI_TRIGGER_REPOS`, and
 `GRASP_CI_COORDINATOR_SIGNER_FILE`. `GRASP_CI_EXECUTION_POLICY` is `automatic`
-(default) or `request-required`. `GRASP_CI_RELAYS` defaults to effective
-`RELAY_URLS` in public mode; private CI requires explicit protected `wss://`
-relays. `GRASP_CI_STATE_MODE=shared` requires `POSTGRES_DSN`; keep one relay and
-repository-maintenance owner per storage domain. The ledger binds signing
-identities at startup; do not replace those keys as an ordinary restart.
+(default) or `request-required`. `GRASP_CI_RELAYS` defaults to the effective
+`RELAY_URLS` in public mode; private CI requires explicit `wss://` relays. The
+ledger binds the signing identities at startup; replacing those keys is a
+manual operator step, not an ordinary restart (see the
+[parity guide](docs/deploy/grasp-parity.md#grasp-ci-ledger-identity)).
 
-`GRASP_CI_NIX_ENABLED=true` requires public CI, discovery relays and
-`GRASP_CI_PROVIDER_PUBKEYS`. `GRASP_CI_SECRET_PROVIDER_PUBKEYS` must be a subset
-of those providers. Configure `GRASP_CI_SECRET_INBOX_RELAYS` and
-`GRASP_CI_SECRET_STORAGE_KEY_FILE` together for secret intake; optional
-operator secrets use `GRASP_CI_OPERATOR_SECRETS_FILE`. Private bunker sealing
-uses explicitly approved `GRASP_PRIVATE_CI_BUNKER_RELAYS` (`wss://` GRASP-08
-relays, with an established client connection; private mode does not pair a
-fresh bunker). Bind the scope before provisioning secrets: sealing the live
-frontier cannot erase old databases, WAL, snapshots, or backups. PR-bound
-runs do not receive secrets.
+`GRASP_CI_STATE_MODE=single` (default) supports one executing bridge.
+`GRASP_CI_STATE_MODE=shared` requires `POSTGRES_DSN`; configure it on every
+bridge against the same database. Before switching, stop legacy CI admission
+and drain in-flight work, and do not replay pre-cutover triggers into a fresh
+shared ledger. Shared claims prevent duplicate starts; they do not share the
+legacy Loom job, wallet, or Gitea delivery stores, which stay with their
+original bridge. Keep one relay and repository-maintenance owner per storage
+domain.
+
+`GRASP_CI_NIX_ENABLED=true` requires public CI (`GRASP_CI_ENABLED`, not
+GRASP-08), discovery relays and `GRASP_CI_PROVIDER_PUBKEYS`.
+`GRASP_CI_SECRET_PROVIDER_PUBKEYS` must be a subset of those providers.
+Configure `GRASP_CI_SECRET_INBOX_RELAYS` and `GRASP_CI_SECRET_STORAGE_KEY_FILE`
+together for secret intake; optional operator secrets use
+`GRASP_CI_OPERATOR_SECRETS_FILE`. Private bunker sealing uses
+`GRASP_PRIVATE_CI_BUNKER_RELAYS` (`wss://` GRASP-08 relays, with an established
+client connection; private mode does not pair a fresh bunker). Bind the
+repository's `WORKFLOW_SECRETS_DECRYPTION_BUNKER` before provisioning secrets:
+sealing the live frontier cannot erase old databases, WAL, snapshots, or
+backups. PR-bound runs do not receive secrets.
 
 Parity act uses `GRASP_CI_ACT_EXECUTOR_FILE` (an absolute, owner-only executor
-manifest), `GRASP_CI_ACT_SELECTORS` (`act:<label>`) and a separate
-`GRASP_CI_ACT_SIGNER_FILE`. It reads `.grasp/act/workflows/` or falls back to
-`.ngit/act/workflows/`, alongside supported forge workflow roots. See the
-[parity deployment guide](docs/deploy/grasp-parity.md) for executor isolation,
-mode selection and limitations. Legacy Loom mode is separate; NIP-C1
-remote act through Loom is not implemented.
+manifest, read only when `GRASP_CI_ENABLED=true`), `GRASP_CI_ACT_SELECTORS`
+(`act:<label>`) and a separate `GRASP_CI_ACT_SIGNER_FILE`. Selectors without
+the act signer are refused. It reads `.grasp/act/workflows/` or falls back to
+`.ngit/act/workflows/`, alongside supported forge workflow roots. The bridge
+image does not contain `act`, Docker, or a sandbox runtime. See the
+[parity guide](docs/deploy/grasp-parity.md#parity-act-executor-manifest) for
+the manifest format, executor isolation and limitations. Legacy Loom mode is
+separate; NIP-C1 remote act through Loom is not implemented.
 
-## Environment
+## Tests
 
-```bash
-GITEA_URL=http://gitea:3000
-# Prefer the file form in production. The file must be absolute, regular,
-# owner-only, and may be atomically replaced before sending SIGHUP.
-GITEA_ADMIN_TOKEN_FILE=/run/secrets/gitea-admin-token
-# Development-only alternative; do not set both forms.
-GITEA_ADMIN_TOKEN=<token>
-CLONE_PREFIX=https://git.sharegap.net
-RELAY_URLS=ws://gastown-relay:3334
-HOOK_RELAY_URL=ws://grasp-bridge:3334
-HOOK_BINARY_PATH=/opt/grasp/grasp-pre-receive
-GRASP_HOOK_ADMIN_URL=http://grasp-bridge:8090
-GRASP_HOOK_ADMIN_TOKEN_FILE=/run/secrets/grasp-admin-api-token
-GITEA_REPOSITORIES_PATH=/gitea-data/git/repositories
-EMBEDDED_RELAY=false
-EMBEDDED_RELAY_PORT=3334
-EMBEDDED_RELAY_DB=/data/relay-db
-LISTEN=:8090
-DB_PATH=./mappings.db
-PUBKEY_ALLOWLIST=
-PROVISION_RATE_LIMIT=10
-ADMIN_API_TOKEN=<admin bearer token>
-BRIDGE_PUBLIC_URL=https://bridge.example.com
-CHALLENGE_TTL=5m
-SIGNET_BUNKER_URL=<Signet/NIP-46 bunker URL>
-# Development-only fallback; do not set in production without SIGNET_BUNKER_URL.
-BRIDGE_NSEC=<operator nsec>
-GITEA_WEBHOOK_SECRET=<webhook HMAC secret>
-SIGNER_MASTER_KEY=<32-byte base64 or hex key, optional>
-PROACTIVE_SYNC_INTERVAL=1h
-GRASP05_ARCHIVE_MODE=false
-GRASP_HOOK_TIMEOUT=15s
-GRASP_HOOK_MAX_NOSTR_UPDATES=16
-GRASP_HOOK_MAX_NOSTR_REFS=256
-GRASP_HOOK_MAX_PACK_BYTES=268435456
-GRASP_HOOK_MAX_OBJECTS=50000
-GRASP_HOOK_MAX_OBJECT_BYTES=536870912
-GRASP_HOOK_MAX_SINGLE_OBJECT_BYTES=67108864
+| Command | What it needs | Result on 2026-12-05 |
+|---|---|---|
+| `go test ./...` | Go, cgo | exit 0 |
+| `go test -tags full ./...` | Go, cgo | exit 0 |
+| `scripts/test-race.sh` | a race-capable platform, cgo, a C toolchain | exit 1: default build passed; `full` build reported a data race in `TestCILiveOnlyAndEarlyJobAttribution` (`cmd/grasp-bridge`) |
+| `scripts/grasp-audit-local.sh NGIT_GRASP_CHECKOUT [02,03,05,06,lifecycle\|off] [PORT_BASE]` | Docker (starts a disposable `gitea/gitea:1.24.6`), `cargo`, `python3`, `openssl`, an `ngit-grasp` checkout containing `grasp-audit` | not run for this document; the release evidence records exit 1 (72 of 74) |
+| `scripts/ngit-e2e-local.sh [BIN_DIR] [PORT_BASE]` | macOS (`sandbox-exec`), Docker, `python3`, `openssl`, stock `ngit` and `git-remote-nostr` in `BIN_DIR` (default `~/.local/bin`; port base default `24280`) | not run for this document; the release evidence records exit 0 |
+| `make selftest` | Docker with BuildKit and `GRASP_GIT_CREDENTIALS` pointing to a credential file outside the checkout | not run for this document |
 
-# Nostr web login (NIP-07/46/55). Required for the token API.
-AUTH_ENABLED=false
+`scripts/test-race.sh` runs `go test -race -count=1 ./...` in the default and
+`full` build modes, even if the first fails, and exits non-zero if either
+fails. It disables Go's `checkptr` instrumentation only for the exact
+`fiatjaf.com/nostr` package; race instrumentation stays on. The pinned version
+stores a string data pointer in a `uintptr` and converts it back during event
+serialization (`event.go:196,245`), which Go 1.26 rejects under `checkptr`.
+Remove the exemption when a compatible pin with the upstream `unsafe.Add` fix
+is adopted (`phase1-36y`).
 
-# Scoped Gitea service identity used for the unauthenticated public GRASP
-# path. Anonymous access is only served when the repository is public.
-GIT_BACKEND_USER=
-GIT_BACKEND_PASSWORD=
+## Configuration reference
 
-# --- Nostr authentication for all Gitea surfaces (opt-in) ------------------
-# Enable in this order: full proxy + nginx cutover first, tokens afterwards.
-# See docs/fullproxy-cutover-runbook.md.
+The complete list of bridge settings and their defaults is
+[`.env.example`](.env.example).
 
-# Route ALL Gitea traffic through the bridge. Requires the full-proxy nginx
-# config and an unpublished Gitea port.
-GITEA_FULL_PROXY_ENABLED=false
-# Authenticates the nginx session-handoff continuation. Must be >= 43 chars of
-# high-entropy random data: openssl rand -base64 32
-GRASP_EDGE_SHARED_SECRET=
-# NIP-98-authenticated bridge tokens exchanged for hidden per-user Gitea PATs.
-BRIDGE_TOKENS_ENABLED=false
-# Login owning GITEA_ADMIN_TOKEN; Gitea's user-token endpoints need Basic auth.
-GITEA_ADMIN_USER=
-# AES-256-GCM key ring protecting hidden PATs at rest, newest first:
-#   current:<base64 32 bytes>[,previous:<base64 32 bytes>]
-# BACK THIS UP: losing every key makes stored PATs undecryptable.
-GRASP_CREDENTIAL_KEYS=
-BRIDGE_TOKEN_TTL_DEFAULT=720h
-BRIDGE_TOKEN_TTL_MIN=1h
-BRIDGE_TOKEN_TTL_MAX=2160h
-AUTH_AUDIT_RETENTION=2160h
-# Graceful shutdown. Must outlast in-flight pushes; your orchestrator's stop
-# timeout must exceed this (was hardcoded to 5s before this release).
-SHUTDOWN_GRACE=5m
-```
+### Hook-side settings
+
+`grasp-pre-receive` runs inside Gitea and reads these from Gitea's
+environment, not the bridge's:
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `GRASP_HOOK_ADMIN_URL` | `http://grasp-bridge:8090` | Bridge URL for authenticated access checks |
+| `GRASP_HOOK_ADMIN_TOKEN_FILE` | `/run/secrets/grasp-admin-api-token` | File whose content equals the bridge's `ADMIN_API_TOKEN` |
+| `GRASP_GIT_HOOK_SOCKET` | unset | Unix socket of the bridge's internal hook listener; set the same value on the bridge |
+| `GRASP_HOOK_STATE_URL` | `http://127.0.0.1:8091` | TCP hook listener when no socket is set |
+| `GRASP_HOOK_TIMEOUT` | `15s` | End-to-end verification deadline |
+| `GRASP_HOOK_MAX_NOSTR_UPDATES` | `16` | `refs/nostr/*` updates per push |
+| `GRASP_HOOK_MAX_NOSTR_REFS` | `256` | Active `refs/nostr/*` refs |
+| `GRASP_HOOK_MAX_PACK_BYTES` | `268435456` | Quarantine size |
+| `GRASP_HOOK_MAX_OBJECTS` | `50000` | Objects per push |
+| `GRASP_HOOK_MAX_OBJECT_BYTES` | `536870912` | Decompressed bytes per push |
+| `GRASP_HOOK_MAX_SINGLE_OBJECT_BYTES` | `67108864` | Largest single object |
+
+The bridge writes `GRASP_HOOK_RELAY_URL`, `GRASP_REPO_NPUB`, `GRASP_REPO_ID`
+and, when needed, `GRASP_HOOK_ARCHIVE_ACCESS`, `GRASP_HOOK_HELD_PR_LOOKUP` and
+`GRASP_HOOK_PRIVATE_MODE` into each generated hook script. Do not set them by
+hand. `GRASP_HOOK_RELAY_URL` comes from the bridge's `HOOK_RELAY_URL`.
+
+On the bridge, the internal hook listener starts only with GRASP-02. It
+listens on `GRASP_GIT_HOOK_SOCKET` if set, otherwise on `GRASP_GIT_HOOK_LISTEN`
+(default `127.0.0.1:8091`, loopback addresses only).
+
+### Runtime policy
 
 Mutable bridge and Hive-CI policy is persisted at `GRASP_CONFIG_PATH` (default
 `/data/config.json`). Legacy policy environment values seed that file only when
-it does not exist; they never override an existing projection. Send `SIGHUP` to
+it does not exist; they never override an existing file. Send `SIGHUP` to
 validate and atomically hot-apply an externally edited file. Invalid policy
 leaves the current snapshot active.
 
@@ -217,6 +341,24 @@ replace or prevent serving the last valid local projection.
 
 `SIGNER_MASTER_KEY` enables the persistent NIP-46 signer subsystem. With it set, owner and contributor events are unsigned templates until the outbound queue obtains the user's bunker signature. Without it, the bridge intentionally remains in legacy bridge-signed transition mode for bridge-originated owner state; contributor events from unlinked actors are skipped and counted as `unlinked_actor_skipped`.
 
+## HTTP endpoints
+
+- `GET /health`: liveness only, unauthenticated
+- `GET /ready`: readiness (store, plus Gitea reachability in full-proxy mode), unauthenticated
+- admin bearer token (`ADMIN_API_TOKEN`) required; `503` when it is not configured:
+  - `GET /metrics`
+  - `GET /mappings`
+  - `GET /outbound-events` (pending/retry/dead-letter user-signed queue items)
+  - `POST /signer/authorize` (NIP-46 bunker grant creation)
+  - `POST /provision`
+  - `GET|PUT /admin/policy...`, `/admin/tenants/...`
+- `POST /webhook/gitea`: Gitea system webhook, HMAC with `GITEA_WEBHOOK_SECRET`
+- bridge token API (only when `BRIDGE_TOKENS_ENABLED=true`; each call needs a fresh single-use NIP-98 proof):
+  - `POST /auth/token`
+  - `GET /auth/tokens`
+  - `DELETE /auth/tokens/{id}`
+  - `POST /auth/tokens/{id}/rotate`
+
 ## Nostr authentication for Gitea HTTP surfaces
 
 Off by default. When enabled, a Nostr identity authenticates to Gitea without
@@ -238,17 +380,16 @@ token itself never reaches Gitea, and the user never sees the PAT.
 **Requirements.** This only works when the bridge fronts all of Gitea
 (`GITEA_FULL_PROXY_ENABLED=true`) and Gitea is unreachable from outside the
 private network. Otherwise a client could bypass the bridge and present
-credentials directly, defeating scope enforcement — so the bridge refuses to
+credentials directly, defeating scope enforcement, so the bridge refuses to
 start with `BRIDGE_TOKENS_ENABLED=true` unless full-proxy mode is on.
 
-**Scopes.** Tokens carry an explicit closed set of scopes. Currently enabled:
+**Scopes.** Tokens carry an explicit closed set of scopes:
 `git:read`, `git:write`, `packages:read`, `packages:write`, `api:read`,
 `api:write`, `lfs:read`, and `lfs:write`. The
 `packages:*` scopes cover the `/api/packages/` registry family (npm, PyPI,
 Cargo, Maven, Composer, NuGet, generic, …) regardless of how the client
-presents the token — npm's `Bearer`, PyPI's Basic password, Cargo's raw
-`Authorization` value, NuGet's `X-NuGet-ApiKey`, and token-in-username Basic
-all work.
+presents the token: npm's `Bearer`, PyPI's Basic password, Cargo's raw
+`Authorization` value, NuGet's `X-NuGet-ApiKey`, and token-in-username Basic.
 
 Docker/OCI works through the standard token flow: `docker login` with the
 npub as username and a bridge token as password exchanges Basic credentials
@@ -256,10 +397,10 @@ at the `/v2` token endpoint for Gitea's short-lived registry JWT. The
 bridge maps the docker-requested access to bridge scopes (`pull` →
 `packages:read`; `push`/`delete` → `packages:write`; unknown actions fail
 closed) and rewrites the challenge realm to the public origin. The JWT
-itself passes through untouched — its short lifetime is the revocation
+itself passes through untouched; its lifetime is the revocation
 bound after a bridge token is revoked. **Caveat:** deployed Gitea versions
-may hard-code a long registry-JWT lifetime (24 h observed in production) —
-measure it with `scripts/z88-gitea-validate.sh` and treat it as the real
+may hard-code a long registry-JWT lifetime (24 h observed in production).
+Measure it with `scripts/z88-gitea-validate.sh` and treat it as the real
 revocation bound before enabling tokens for container traffic.
 
 **Managed tenant package namespaces.** Docker/OCI, npm, and generic packages
@@ -285,9 +426,9 @@ for up to 24 hours. The Docker adapter must not be advertised as promptly
 revocable.
 
 The REST API (`/api/v1/`) accepts bridge tokens under `api:read`/`api:write`
-by method. `/api/v1/admin` and every credential-management family — user
-PATs (`/users/{u}/tokens`), SSH/GPG keys, deploy keys, OAuth applications,
-email management — refuse bridge credentials outright: a hidden PAT minting
+by method. `/api/v1/admin` and every credential-management family (user
+PATs `/users/{u}/tokens`, SSH/GPG keys, deploy keys, OAuth applications,
+email management) refuse bridge credentials outright: a hidden PAT minting
 a durable Gitea credential would escape bridge scoping, expiry, and
 revocation entirely. Non-canonical path spellings (dot segments, encoded
 separators) also fail closed. Ordinary user credentials pass through these
@@ -300,35 +441,34 @@ resolves the required scope from the bounded request (`download` →
 `lfs:read`, `upload` → `lfs:write`, anything else fails closed); object
 transfers stream both directions with the credential exchanged on headers
 only. Backend-origin transfer URLs in batch responses are rewritten to the
-public origin. Direct NIP-98 is refused on the LFS surface — a
+public origin. Direct NIP-98 is refused on the LFS surface: a
 payload-bound signature cannot cover an object stream.
 
 **Direct NIP-98.** On adapter-supported surfaces, a per-request
 `Authorization: Nostr` proof is accepted instead of a bridge token for
 GET/HEAD and bounded bodies (≤ 1 MiB with a known `Content-Length`;
-chunked, unknown-length, and `Expect: 100-continue` requests are refused —
-their bytes cannot be payload-bound). Proofs are verified against the
+chunked, unknown-length, and `Expect: 100-continue` requests are refused,
+because their bytes cannot be payload-bound). Proofs are verified against the
 canonical public URL and exact body, are single-use (durable replay
-ledger), and require an already-linked identity: a drive-by signature never
-provisions an account. A valid signature carries every enabled scope — it
-is stronger evidence than any bearer token.
+ledger), and require an already-linked identity: a signature never
+provisions an account. A valid signature carries every enabled scope.
 
 Hidden PAT authority is **demand-driven**: a PAT carries only the Gitea
-scopes the user's bridge scopes have actually required — `write:repository`
-for git, `+write:package` for packages, and the full non-admin union
+scopes the user's bridge scopes have required: `write:repository`
+for git and LFS, `write:package` for packages, and the non-admin union
 (`write:issue`, `write:misc`, `write:notification`, `write:organization`,
 `write:package`, `write:repository`, `write:user`; never `write:admin`)
-only once `api:*` or a direct REST signature is used. Upgrades are unions
+once `api:*` or a direct REST signature is used. Upgrades are unions
 (never downgrades) via create-before-retire rotation; the stale PAT is
 deleted from Gitea by the retirement sweep.
 
-**Lifecycle.** Tokens expire (default 30 days, bounded by
-`BRIDGE_TOKEN_TTL_MIN`/`MAX`), can be revoked or rotated, and are stored only
-as SHA-256 digests. Hidden PATs are retired 24 hours after a user's last token
-stops being usable. NIP-98 proofs are single-use and bound to the exact
-request URL and body.
+**Lifecycle.** Tokens expire (default `BRIDGE_TOKEN_TTL_DEFAULT=720h`, bounded
+by `BRIDGE_TOKEN_TTL_MIN`/`BRIDGE_TOKEN_TTL_MAX`), can be revoked or rotated,
+and are stored only as SHA-256 digests. Hidden PATs are retired 24 hours after
+a user's last token stops being usable. NIP-98 proofs are single-use and bound
+to the exact request URL and body.
 
-**Client tooling.** `cmd/grasp` builds the `grasp` CLI:
+**Client tooling.** `cmd/grasp` builds the `grasp` CLI (`go build -o bin/grasp ./cmd/grasp`):
 
 ```bash
 grasp auth login --server https://git.example.com     # mint + store a token
@@ -339,7 +479,7 @@ grasp setup npm --host git.example.com --owner myorg  # package client config
 
 The signing identity (nsec, hex key, ncryptsec, or NIP-46 `bunker://` URL)
 is read from `--signer-file` (0600 enforced), the `GRASP_SIGNER` environment
-variable, or a no-echo terminal prompt — never from the command line. Tokens
+variable, or a no-echo terminal prompt, never from the command line. Tokens
 are stored in the OS keychain when available (explicit `--no-keychain` opts
 into the 0600 file instead; a *failing* keychain is an error, never a silent
 downgrade). Replacing or rotating a login revokes the prior token on the
@@ -361,9 +501,10 @@ to enable this, and [`docs/UPGRADING.md`](docs/UPGRADING.md) for what changes.
 
 With `PROFILE_SYNC_ENABLED=true`, the bridge keeps each linked user's Gitea
 profile in sync with their Nostr kind:0 (NIP-01/NIP-24) metadata. It fetches
-every linked pubkey's latest verified kind:0 on a periodic sweep (and
-immediately when an identity resolves via login), deduplicates by the event's
-`created_at`, and applies bounded changes:
+every linked pubkey's latest verified kind:0 on a periodic sweep
+(`PROFILE_SYNC_INTERVAL`, 1m to 24h, default 10m; `PROFILE_SYNC_WORKERS`, 1 to
+32, default 4) and immediately when an identity resolves via login,
+deduplicates by the event's `created_at`, and applies bounded changes:
 
 - `display_name`/`name` → Gitea full name (≤100 runes, control-stripped)
 - `about` → description (≤255 runes, newlines kept)
@@ -374,17 +515,17 @@ immediately when an identity resolves via login), deduplicates by the event's
 
 Avatars can't be set through Gitea's admin API, so the bridge mints a
 short-lived `write:user` PAT for the user, verifies it authenticates as the
-pinned account, sets the avatar, and deletes the PAT immediately — with a
+pinned account, sets the avatar, and deletes the PAT immediately, with a
 durable cleanup queue so a crash never strands a live credential. The feature
 is independent of bridge tokens but requires `GITEA_ADMIN_USER`, and is
-**single-node only** for now (no cross-node coordination yet).
+**single-node only**: enable it on one bridge.
 
 ## User-signed NIP-34 model
 
 - Repository announcements (`kind:30617`) remain owner-signed and are cached/rebroadcast verbatim.
 - Repository state (`kind:30618`) is owner-signed through the owner's NIP-46 grant and the outbound queue; if the signer subsystem is disabled, the bridge-signed fallback remains available for compatibility.
 - Contributor-authored webhook events (`1617`, `1618`, `1619`, `1621`, `1630`-`1633`, `1985`, and NIP-22 `1111` comments) are signed by the acting user's linked grant. If the actor has not linked a signer, the event is skipped, not bridge-signed, and `unlinked_actor_skipped` is incremented.
-- CI workflow-run events (`kind:5401`) remain operator-signed as executor attestations, using `SIGNET_BUNKER_URL` in production; `BRIDGE_NSEC` is development fallback only.
+- Legacy Hive-CI workflow-run events (`kind:5401`) remain operator-signed, using `SIGNET_BUNKER_URL` in production; `BRIDGE_NSEC` is development fallback only.
 
 ### Signer and queue admin endpoints
 
@@ -400,7 +541,7 @@ The response includes the authorized user pubkey, bridge client pubkey, relays, 
 
 ## Compatibility and limitations
 
-- **Anonymous GRASP access now requires the repository to be publicly
+- **Anonymous GRASP access requires the repository to be publicly
   readable.** Private and Gitea-*internal* repositories return `401` on the
   public `/<npub>/<repo>.git` path instead of being served by the backend
   service identity. Authenticated access needs a bridge token.
@@ -408,68 +549,41 @@ The response includes the authorized user pubkey, bridge client pubkey, relays, 
   have completed (hook installed) and the live Gitea repository ID must match
   the mapping, so a deleted-and-recreated repository is not served under the
   original coordinate.
-- Bridge tokens are enforced only on surfaces the proxy has an adapter for.
-  Phase 1 covers Git; package registries, the REST API, and LFS still pass
-  ordinary Gitea credentials through unchanged and reject bridge tokens.
-- Scale-out is not supported: session handoffs and NIP-46 bindings are
-  in-process and SQLite is local. Run one bridge instance.
+- Bridge tokens are enforced only on surfaces the proxy has an adapter for:
+  Git, `/api/packages/`, Docker/OCI `/v2`, the REST API (`/api/v1/`) and LFS.
+  On any other surface a bridge token is refused with `403`.
+- Multiple bridge replicas: with `POSTGRES_DSN`, auth, signer sessions, token
+  state and replay claims are shared, and `scripts/phase6-active-active-e2e.sh`
+  exercises two replicas locally. Repository and legacy CI state stay in each
+  bridge's SQLite database, profile sync is single-node, parity CI needs
+  `GRASP_CI_STATE_MODE=shared`, and each repository storage domain needs one
+  relay and maintenance owner. Production multi-replica operation has not
+  been verified.
 - Events emitted before this migration and signed by historical `BRIDGE_NSEC` are not re-signed.
-- Unlinked actor events are retained in a bounded pending queue and backfilled when that Gitea user links a NIP-46 signer; rows trimmed by the queue's age/count bounds cannot be recovered.
+- Unlinked actor events are retained in a bounded pending queue and backfilled when that Gitea user links a NIP-46 signer (with `SIGNER_MASTER_KEY` set); rows trimmed by the queue's age/count bounds cannot be recovered.
 - Nostr patches/PRs (kind 1617/1618) are reflected as Gitea pull requests, and kind 1619 PR updates move the existing reflected PR head when the root event is known.
 - `maintainers` on `30617` is owner-driven; the bridge honors owner announcements and will not add maintainers itself.
 - Kind `10317` owner-list cache/rebroadcast is tracked separately (`phase1-kyg`).
 
 ## Hook behavior
 
-`grasp-pre-receive`:
+The bridge writes the hook as `<GITEA_REPOSITORIES_PATH>/<owner>/<repo>.git/hooks/pre-receive`;
+it execs `grasp-pre-receive` at `HOOK_BINARY_PATH`. `grasp-pre-receive`:
 
 - accepts `refs/nostr/<event-id>` only for commit tips within the configured per-push/ref/object/byte quotas
 - rejects `refs/heads/pr/*` (must be sent over nostr refs)
 - for `refs/heads/*` and `refs/tags/*`, requires exact SHA match with latest NIP-34 state event
 - rejects push when no state event exists
-- applies one 15-second end-to-end verification deadline and closes relay resources
+- applies one end-to-end verification deadline (`GRASP_HOOK_TIMEOUT`, default 15s) and closes relay resources
 - deletes stale temporary refs after 20 minutes and runs bounded, grace-period Git cleanup
-
-## Self-contained test container
-
-Run this to execute the bridge test suite in a single container (no live services required):
-
-```bash
-make selftest
-```
-
-### Go race gate
-
-Run `./scripts/test-race.sh` on a Go race-supported platform with cgo enabled
-and a C toolchain available. It runs `go test -race -count=1` over `./...`
-in both the default and `full` build modes, even if the first mode fails.
-It exits nonzero if either run reports a race or fails for any other reason.
-
-The gate disables Go's `checkptr` instrumentation only for the exact
-`fiatjaf.com/nostr` package, not its subpackages or any other package.
-Race instrumentation stays enabled, including for `fiatjaf.com/nostr`.
-The pinned version stores a string data pointer in a `uintptr` and converts
-it back during event serialization (`event.go:196,245`), which Go 1.26
-rejects under `checkptr`. The exemption does not fix that invalid conversion
-or check other unsafe pointer operations in that package. Remove it when a
-compatible pin with the upstream `unsafe.Add` fix is adopted (phase1-36y).
 
 ## Build modes
 
-- Sidecar/default build:
-
-```bash
-make build-sidecar
-```
-
-- Full build with embedded relay:
-
-```bash
-make build-full
-```
-
-- **Release OCI image (Track B / clean-host)**: requires a BuildKit secret
-  for the private `git.sharegap.net/cascadia/*` modules. Full recipe in
+- Default (sidecar) build: `make build` (same as `make build-sidecar`).
+- Full build with embedded relay: `make build-full`.
+- `make run` runs `go run ./cmd/grasp-bridge` (default build).
+- **Release OCI image**: requires a BuildKit secret for the private
+  `git.sharegap.net/cascadia/*` modules. Full recipe in
   [`docs/deploy/private-module-auth.md`](docs/deploy/private-module-auth.md).
 
   ```bash
@@ -477,14 +591,16 @@ make build-full
     make docker-build-full
   ```
 
-  Repository CI uses the same protected file input for `make selftest`; see
-  the linked document for the runner recipe. No credential value is accepted
-  through a build argument or environment variable.
+  No credential value is accepted through a build argument or environment
+  variable.
 
-- Compose examples:
-  - Sidecar mode: `docker-compose.phase1.yml`
-  - Embedded relay mode (Mode A): `docker-compose.mode-a.yml`
+- Compose examples. They define the bridge only; Gitea, the relay and nginx
+  come from your deployment. Each needs `GRASP_GIT_CREDENTIALS` set to a
+  credential file outside the checkout because it builds the image.
+  - Default build with an external relay: `docker-compose.phase1.yml`
+  - Embedded relay (Mode A): `docker-compose.mode-a.yml`
   - Security/hook/session overlay: `deploy/docker-compose.hardening.yml`
+    (add it to your deployment's base Compose file)
   - Full-proxy cutover overlay: `deploy/docker-compose.fullproxy.yml` (adds the
     credential key ring and edge secret; apply only during the cutover)
 
@@ -494,19 +610,11 @@ The hardened overlay installs `grasp-pre-receive` into an executable volume moun
 
 The canonical deployment supports real Gitea sessions after NIP-07 or NIP-46 verification. The bridge returns a 30-second, audience-bound, single-use handoff tied to an HttpOnly SameSite cookie; nginx consumes it internally and forwards the trusted `X-Grasp-Auth-User` for exactly one request. In full-proxy mode that continuation goes through the bridge and is authenticated with `GRASP_EDGE_SHARED_SECRET`, so only the edge can assert an identity. Gitea then writes its ordinary session cookie. Keep bridge auth and Gitea on the same HTTPS origin, keep Gitea private, and clear the reverse-auth header on every other proxy route as shown in the canonical nginx example. Redirect targets are normalized same-origin absolute paths only. The Android button fetches the NIP-55 challenge and launches the returned `nostrsigner:` URI.
 
-## Phase 3 notes
+## Legacy Phase 3 checklist
 
-- Ensure Gitea `ROOT_URL` equals the canonical single-host origin.
-- Ensure proxy forwards `Host` and `X-Forwarded-Proto` headers.
-- Follow `docs/phase3-e2e-checklist.md` to validate ngit init + push accept/reject behavior.
-- Use the automation helper:
-
-```bash
-GITEA_PUBLIC_URL=https://git.sharegap.net \
-BRIDGE_ADMIN_URL=http://localhost:8090 \
-NPUB=npub1... \
-REPO_ID=myrepo \
-make phase3-e2e
-```
-
-- Save results to `docs/phase3-e2e-report.md`.
+[`docs/phase3-e2e-checklist.md`](docs/phase3-e2e-checklist.md) describes the
+legacy topology (nginx fronts Gitea, external relay). `make phase3-e2e` runs
+`scripts/phase3-e2e.sh`, which needs `GITEA_PUBLIC_URL`, `BRIDGE_ADMIN_URL`,
+`NPUB` and `REPO_ID`. Its step 3 calls `/mappings` without the admin bearer
+token, so it fails with `401` or `503`; check mappings by hand as shown in
+[Verify that it is running](#verify-that-it-is-running).

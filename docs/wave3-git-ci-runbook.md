@@ -1,5 +1,14 @@
 # Wave 3 Git + CI runbook
 
+> **Historical.** This runbook records the Wave 3 rollout and no longer matches
+> the project. In particular: Gitea web sessions are now created by the
+> bridge's session handoff through nginx and Gitea reverse-proxy
+> authentication (README, "Nostr web login"), not by a separate Gitea-side
+> callback; CI is now legacy Hive-CI/Loom (`HIVE_CI_ENABLED`, `LOOM_ENABLED`)
+> or NIP-C1 parity CI (`GRASP_CI_ENABLED`), and the act workflow roots include
+> `.grasp/act/workflows/` and `.ngit/act/workflows/`. For current setup use the
+> [README](../README.md) and [`deploy/grasp-parity.md`](deploy/grasp-parity.md).
+
 ## WS0 — Nostr login UI/session handoff
 
 Deploy the custom Gitea assets under `deploy/gitea/custom/` into Gitea's custom path and restart Gitea:

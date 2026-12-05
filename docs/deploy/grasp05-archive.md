@@ -1,6 +1,6 @@
 # GRASP-05 archive admission
 
-Enable `GRASP05_ENABLED` with `GRASP02_ENABLED` on a `full` embedded-relay build. NIP-11 lists GRASP-05 only while the GRASP-02 live, retained, and Git paths are ready. `GRASP05_ARCHIVE_MODE` is a legacy parsed setting with no runtime effect. It does not advertise GRASP-05 or archive a repository when a replacement announcement removes this service.
+Enable `GRASP05_ENABLED` with `GRASP02_ENABLED`, `GRASP_SERVICE_SIGNER_FILE` and `GITEA_FULL_PROXY_ENABLED=true` on a `full` embedded-relay build (`EMBEDDED_RELAY=true`); startup is refused without them. NIP-11 lists GRASP-05 only while the GRASP-02 live, retained, and Git paths are ready. `GRASP05_ARCHIVE_MODE` is a legacy parsed setting with no runtime effect. It does not advertise GRASP-05 or archive a repository when a replacement announcement removes this service.
 
 - `GRASP_ARCHIVE_WHITELIST`: comma-separated `npub`, `npub/identifier`, or exact identifier matches.
 - `GRASP_ARCHIVE_SERVICES`: comma-separated bare DNS hostnames. If a service match is the only admission rule, the signed clone URL must contain the canonical `/<npub>/<identifier>.git` path and that approved origin must supply Git objects before provisioning. A hostname match does not bypass outbound policy or authorize redirects.

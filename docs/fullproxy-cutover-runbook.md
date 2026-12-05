@@ -36,9 +36,10 @@ request body, object streams, transfer-URL rewriting) all have adapters. **Delay
 JWT, revoking the originating bridge token cannot invalidate it — the JWT
 remains usable until its own expiry. Validate on the deployed image that the
 registry token lifetime is short (target ≤ ~5 minutes); that lifetime is the
-revocation bound for container access. Hidden PATs carry
-`write:package, write:repository`; credentials provisioned before package
-support are rotated automatically on next use.
+revocation bound for container access. Hidden PATs carry only the Gitea
+scopes a user's bridge scopes need (`write:repository` for Git and LFS,
+`write:package` for packages, a non-admin union for `api:*`); a PAT is
+rotated to a wider union when a new scope is first used.
 
 Gitea 1.26.2 issues these package/registry JWTs with a hard-coded 24-hour
 lifetime (`services/packages/auth.go`) and exposes no `app.ini` setting to
@@ -121,7 +122,16 @@ Do these in order. Steps 1–3 are reversible with no user impact.
 
 ### 1. Deploy the bridge with full proxy on, tokens off
 
-Apply the full-proxy overlay, which carries the new secrets and settings:
+Apply the full-proxy overlay, which carries the new secrets and settings.
+`docker-compose.yml` below is your deployment's own base Compose file (with
+the Gitea and bridge services); this repository does not contain one. The
+hardening overlay also needs `GRASP_ADMIN_TOKEN_FILE` set to the admin-token
+secret file.
+
+If the bridge has run before, `GRASP_CONFIG_PATH` already exists and its
+`full_proxy.enabled` value wins over `GITEA_FULL_PROXY_ENABLED`. Check it with
+`GET /admin/policy/full_proxy` and change it with `PUT /admin/policy/full_proxy`
+or by editing the file and sending `SIGHUP`.
 
 ```bash
 mkdir -p ./secrets
@@ -245,9 +255,12 @@ default. A shorter grace kills active uploads on every deploy.
 large clones legitimately take that long. The bridge deliberately has no
 whole-request timeout for the same reason.
 
-**Scaling out** is not supported yet: session handoffs and NIP-46 bindings are
-in-process and SQLite is local. Running two bridge replicas requires sticky
-sessions at minimum, and properly requires shared storage (issue `phase1-boe`).
+**Scaling out.** With `POSTGRES_DSN` set, auth state, session handoffs,
+replay claims and token state are shared between bridge replicas; this was
+exercised locally with `scripts/phase6-active-active-e2e.sh` (see
+`docs/designs/phase6-active-active.md`). Repository state stays in each
+bridge's SQLite database, profile sync is single-node, and production
+multi-replica operation has not been verified.
 
 **Logs.** Token-bearing routes (`/auth/token`, `/auth/tokens*`,
 `/auth/session/nip46/status`) have `access_log off` because their credentials

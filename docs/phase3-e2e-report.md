@@ -1,5 +1,10 @@
 # Phase 3 End-to-End Test Report
 
+> **Historical record (2026-03-08).** This report describes the project and
+> deployment as they were on that date. Do not use it as setup instructions.
+> Current install steps are in the [README](../README.md); current verification
+> status is in [`reviews/parity-release-evidence.md`](reviews/parity-release-evidence.md).
+
 **Date:** 2026-03-08  
 **Tester:** Majordomo (automated)  
 **Environment:** max (Dell PowerEdge R620, Ubuntu 24.04)  

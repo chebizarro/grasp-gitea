@@ -1,5 +1,11 @@
 # Deploying GRASP parity profiles
 
+Start with the [README](../../README.md#grasp-profiles): it lists the startup
+rules (the `full` build and `EMBEDDED_RELAY=true`; GRASP-02 for 03, 05, 06, 08
+and lifecycle; 06 and 08 mutually exclusive; full proxy for 05, 08 and
+lifecycle; separate signer files) and what is not verified. This guide covers
+operating detail.
+
 ## Negentropy (NIP-77) on the embedded relay
 
 With `GRASP02_ENABLED=true` the embedded relay answers NIP-77 `NEG-OPEN`, `NEG-MSG` and `NEG-CLOSE` and lists 77 in its NIP-11 `supported_nips`; with GRASP-02 off it does neither, and the NIP-11 document is unchanged. The bridge answers these frames itself (`internal/negserver`); khatru's own handler stays off, and startup fails if it is ever switched on. In private mode (`GRASP08_ENABLED`) `NEG-OPEN` requires NIP-42 authentication exactly like `REQ`, and a revoked member's sessions end with the connection.
@@ -48,7 +54,7 @@ To change any of these identities, first drain all parity runs and both delivery
 
 For repository secret updates, the owner-only `GRASP_CI_SECRET_STORAGE_KEY_FILE` contains 32 raw bytes or 64 hexadecimal digits. The bridge uses it only for authenticated frontier storage, not identity signing. It must differ from all signing identities, including the active bridge's NIP-46 user and persisted client keys. Protect the storage key and all database copies.
 
-Set `WORKFLOW_SECRETS_DECRYPTION_BUNKER` **before provisioning values**. Public mode uses the relay URLs supplied by the maintainer in the pairing URL or established `nbunksec`, through guarded outbound dials; it does not add the bridge's signer relays or discovery relays. A fresh `bunker://` pairing uses a dedicated client key and stores only the sanitized established connection. Keep that connection restricted to `get_public_key` and `nip44_decrypt`. A relay acknowledgment is not proof of enrollment.
+Set the repository CI secret `WORKFLOW_SECRETS_DECRYPTION_BUNKER` (a reserved secret name in the repository's NIP-C1 secret updates, not a bridge environment variable) **before provisioning values**. Public mode uses the relay URLs supplied by the maintainer in the pairing URL or established `nbunksec`, through guarded outbound dials; it does not add the bridge's signer relays or discovery relays. A fresh `bunker://` pairing uses a dedicated client key and stores only the sanitized established connection. Keep that connection restricted to `get_public_key` and `nip44_decrypt`. A relay acknowledgment is not proof of enrollment.
 
 Private mode requires an explicit comma-separated `GRASP_PRIVATE_CI_BUNKER_RELAYS` allowlist. The bridge only dials listed `wss://` endpoints that advertise GRASP-08. **Fresh pairing is rejected in private mode:** provision a dedicated NIP-46 client out of band, approve its client public key as a member at the private relay(s), establish it with the bunker, then submit the sanitized `nbunksec` for that client. The bunker also needs whatever membership the relay requires for its own access. Do not enroll a bridge, coordinator, act, or keeper signing key as a bunker client.
 

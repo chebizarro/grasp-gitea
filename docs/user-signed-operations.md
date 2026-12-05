@@ -8,7 +8,8 @@ If `SIGNER_MASTER_KEY` is empty, the signer subsystem is disabled and the bridge
 
 ## Authorizing signers
 
-Use the admin endpoint to create a reusable NIP-46 bunker grant:
+Use the admin endpoint to create a reusable NIP-46 bunker grant. Admin routes need `ADMIN_API_TOKEN`; without it they return `503`.
+
 
 ```http
 POST /signer/authorize
@@ -45,8 +46,8 @@ Watch these metrics:
 - `30617` announcements remain owner-signed and are rebroadcast verbatim.
 - `30618` state is owner-signed through the queue when user-signing is enabled.
 - CI `5401` events remain operator-signed via `SIGNET_BUNKER_URL`; `BRIDGE_NSEC` is development fallback only.
-- Contributor events from unlinked actors are skipped and counted as `unlinked_actor_skipped`; they are not bridge-signed and are not backfilled after the actor links a signer.
+- Contributor events from unlinked actors are skipped and counted as `unlinked_actor_skipped`; they are not bridge-signed. They are kept in a bounded pending queue and backfilled when the actor links a NIP-46 signer; rows trimmed by the queue's age or count bounds are lost.
 - Historical `BRIDGE_NSEC`-signed events are not re-signed.
-- Nostr patches/PRs (1617/1618) are reflected as Gitea pull requests (tip fetch or `git am` apply → head branch → Gitea PR) (`phase1-2gq`); issue/comment/status reflection is also supported (`phase1-ki5`). PR-update (1619) tip updates remain a follow-up.
+- Nostr patches/PRs (1617/1618) are reflected as Gitea pull requests (tip fetch or `git am` apply → head branch → Gitea PR) (`phase1-2gq`); issue/comment/status reflection is also supported (`phase1-ki5`). PR updates (1619) move the reflected PR head when the root event is known.
 - `maintainers` on `30617` is owner-driven; the bridge will not add it.
 - Kind `10317` owner-list cache/rebroadcast is tracked separately (`phase1-kyg`).
