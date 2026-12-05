@@ -13,6 +13,7 @@ import (
 	"github.com/sharegap/grasp-gitea/internal/graspci/nixprovider"
 	"github.com/sharegap/grasp-gitea/internal/graspci/wire"
 	"github.com/sharegap/grasp-gitea/internal/graspci/workflow"
+	"github.com/sharegap/grasp-gitea/internal/graspprivate"
 	"github.com/sharegap/grasp-gitea/internal/nostrauthz"
 	"github.com/sharegap/grasp-gitea/internal/nostrstate"
 	"github.com/sharegap/grasp-gitea/internal/policy"
@@ -201,7 +202,11 @@ func openCISecretInbox(cfg config.Config, intake *graspci.Coordinator, ledger *s
 			inboxes = append(inboxes, normalized)
 		}
 	}
-	return &graspci.SecretInbox{Frontier: graspci.SecretFrontier{Keys: ring, Store: ledger}, Relays: inboxes,
+	bunker, err := openCISecretBunker(cfg, digest)
+	if err != nil {
+		return nil, err
+	}
+	return &graspci.SecretInbox{Frontier: graspci.SecretFrontier{Keys: ring, Store: ledger, Bunker: bunker}, Relays: inboxes,
 		Authorize: func(ctx context.Context, raw string, actor nostr.PubKey) (bool, error) {
 			coord, err := nostrauthz.ParseRepositoryCoordinate(raw)
 			if err != nil || coord.OwnerPubkey != actor.Hex() {
@@ -214,6 +219,40 @@ func openCISecretInbox(cfg config.Config, intake *graspci.Coordinator, ledger *s
 			return name == "PATH" || name == "HOME" || name == "SHELL" || name == "PWD" || name == "TMPDIR" || strings.HasPrefix(name, "NGIT_CI_") || strings.HasPrefix(name, "GITHUB_") || strings.HasPrefix(name, "LD_") || strings.HasPrefix(name, "DYLD_")
 		},
 	}, nil
+}
+
+func openCISecretBunker(cfg config.Config, storageDigest [32]byte) (*graspci.SecretBunker, error) {
+	reserved := cfg.CIReservedSigningKeys()
+	bunker := &graspci.SecretBunker{
+		PermitClient: func(key nostr.SecretKey) bool {
+			defer clear(key[:])
+			return sha256.Sum256(key[:]) != storageDigest && !slices.Contains(reserved, key.Public())
+		},
+		PermitUser: func(key nostr.PubKey) bool { return !slices.Contains(reserved, key) },
+	}
+	if !cfg.GRASP08Enabled {
+		return bunker, nil
+	}
+	var approved []string
+	for _, raw := range cfg.GRASPPrivateCIBunkerRelays {
+		endpoint, err := relay.NormalizeEndpoint(raw)
+		if err != nil || !strings.HasPrefix(endpoint, "wss://") {
+			return nil, errors.New("invalid private CI bunker relay")
+		}
+		approved = append(approved, endpoint)
+	}
+	bunker.Connect = func(ctx context.Context, endpoint string, sign relay.AuthSigner) (*relay.Session, error) {
+		if !slices.Contains(approved, endpoint) {
+			return nil, graspci.ErrSecretStartupFailure
+		}
+		client := relay.NewClient(sign)
+		caps, err := client.Probe(ctx, endpoint)
+		if err != nil || !graspprivate.PrivatePeer(endpoint, caps) {
+			return nil, graspci.ErrSecretStartupFailure
+		}
+		return client.Connect(ctx, endpoint)
+	}
+	return bunker, nil
 }
 
 type ciRelayDialer struct {

@@ -44,6 +44,7 @@ type ParityConfig struct {
 	GRASPCIExecutionPolicy, GRASPCIStateMode                                            string
 	GRASPCIRelays, GRASPCIActSelectors                                                  []string
 	GRASPCIProviderPubkeys, GRASPCISecretProviderPubkeys, GRASPCISecretInboxRelays      []string
+	GRASPPrivateCIBunkerRelays                                                          []string
 	GRASPCISecretStorageKeyFile, GRASPCIOperatorSecretsFile                             string
 
 	prsRootExplicit, bootstrapRelaysExplicit, ciRelaysExplicit bool
@@ -131,6 +132,7 @@ func (c *Config) loadParity() error {
 		{"GRASP_CI_RELAYS", &p.GRASPCIRelays, parityRelay}, {"GRASP_CI_ACT_SELECTORS", &p.GRASPCIActSelectors, parityActSelector},
 		{"GRASP_CI_PROVIDER_PUBKEYS", &p.GRASPCIProviderPubkeys, parityPubkey}, {"GRASP_CI_SECRET_PROVIDER_PUBKEYS", &p.GRASPCISecretProviderPubkeys, parityPubkey},
 		{"GRASP_CI_SECRET_INBOX_RELAYS", &p.GRASPCISecretInboxRelays, parityRelay},
+		{"GRASP_PRIVATE_CI_BUNKER_RELAYS", &p.GRASPPrivateCIBunkerRelays, parityRelay},
 	} {
 		raw := strings.TrimSpace(os.Getenv(setting.key))
 		if raw == "" {
@@ -280,6 +282,7 @@ func (c *Config) ValidateParityStartup() error {
 		{"GRASP03_BOOTSTRAP_RELAYS", p.GRASP03BootstrapRelays, p.GRASP03Enabled},
 		{"GRASP_CI_RELAYS", p.GRASPCIRelays, p.GRASPCIEnabled},
 		{"GRASP_CI_SECRET_INBOX_RELAYS", p.GRASPCISecretInboxRelays, true},
+		{"GRASP_PRIVATE_CI_BUNKER_RELAYS", p.GRASPPrivateCIBunkerRelays, p.GRASP08Enabled},
 	} {
 		if !group.enabled {
 			continue
@@ -631,6 +634,19 @@ func (p ParityConfig) OpenCICoordinatorSigner() (nostr.SecretKey, error) {
 		return nostr.SecretKey{}, fmt.Errorf("%s changed after boot validation", role)
 	}
 	return signer, nil
+}
+
+// CIReservedSigningKeys identifies locally configured signing roles that
+// cannot be reused by a repository's NIP-46 bunker connection.
+func (c Config) CIReservedSigningKeys() []nostr.PubKey {
+	keys := []nostr.PubKey{c.servicePub, c.ciCoordinatorPub, c.ciActPub, c.keeperPub}
+	if kind, decoded, err := nip19.Decode(c.BridgeNsec); err == nil && kind == "nsec" {
+		if sk, ok := decoded.(nostr.SecretKey); ok {
+			keys = append(keys, sk.Public())
+			clear(sk[:])
+		}
+	}
+	return keys
 }
 
 // OpenCIStorageKey rechecks decoded key separation using the actual bytes

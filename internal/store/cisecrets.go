@@ -4,8 +4,12 @@
 package store
 
 import (
+	"bytes"
 	"context"
+	"database/sql"
 	"errors"
+	"slices"
+	"strings"
 )
 
 type CISecretOperation struct {
@@ -26,14 +30,28 @@ type CISecretReceipt struct {
 var ErrCIBoundScope = errors.New("CI secret scope requires sealing")
 
 func (s *ParityCILedger) ApplySecretFrontier(ctx context.Context, receipt CISecretReceipt, operations []CISecretOperation) (int, error) {
-	return s.applySecretFrontier(ctx, receipt, operations, false)
+	return s.applySecretFrontier(ctx, receipt, operations, false, nil, nil)
 }
 
 func (s *ParityCILedger) ApplyOrdinarySecretFrontier(ctx context.Context, receipt CISecretReceipt, operations []CISecretOperation) (int, error) {
-	return s.applySecretFrontier(ctx, receipt, operations, true)
+	return s.applySecretFrontier(ctx, receipt, operations, true, nil, nil)
 }
 
-func (s *ParityCILedger) applySecretFrontier(ctx context.Context, receipt CISecretReceipt, operations []CISecretOperation, ordinary bool) (int, error) {
+// ErrCISecretFrontierChanged means a concurrent update won the writer slot
+// after this update prepared its encrypted values from a snapshot.
+var ErrCISecretFrontierChanged = errors.New("CI secret frontier changed")
+
+// ApplySealedSecretFrontier compares the exact snapshot used for preparation
+// and atomically commits the new operations and ciphertext-only rewrites.
+// Rewrites retain the original ordering and inventory receipts.
+func (s *ParityCILedger) ApplySealedSecretFrontier(ctx context.Context, receipt CISecretReceipt, operations []CISecretOperation, snapshot []CISecretValue, rewrites []CISecretOperation) (int, error) {
+	if snapshot == nil {
+		snapshot = []CISecretValue{}
+	}
+	return s.applySecretFrontier(ctx, receipt, operations, false, snapshot, rewrites)
+}
+
+func (s *ParityCILedger) applySecretFrontier(ctx context.Context, receipt CISecretReceipt, operations []CISecretOperation, ordinary bool, snapshot []CISecretValue, rewrites []CISecretOperation) (int, error) {
 	if receipt.Coordinate == "" || receipt.EventID == "" || receipt.Author == "" || receipt.AdvertisementID == "" || receipt.CreatedAt < 0 || len(operations) == 0 || len(operations) > 100 {
 		return 0, errors.New("invalid CI secret receipt")
 	}
@@ -50,12 +68,8 @@ func (s *ParityCILedger) applySecretFrontier(ctx context.Context, receipt CISecr
 		return 0, err
 	}
 	defer tx.Rollback()
-	if c.sqlite {
-		// Enter the SQLite writer transaction before reading the binding.
-		if _, err := tx.ExecContext(ctx, `UPDATE ci_secret_frontier SET removed=removed WHERE 1=0`); err != nil {
-			return 0, err
-		}
-	} else {
+	// SQLiteStore uses sqliteStoreDSN's immediate transaction mode.
+	if !c.sqlite {
 		if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock(hashtextextended($1,0))`, "parity-ci-secret:"+receipt.Coordinate); err != nil {
 			return 0, err
 		}
@@ -72,6 +86,32 @@ func (s *ParityCILedger) applySecretFrontier(ctx context.Context, receipt CISecr
 			if op.Name == "WORKFLOW_SECRETS_DECRYPTION_BUNKER" {
 				return 0, ErrCIBoundScope
 			}
+		}
+	}
+	if snapshot != nil {
+		current, err := s.readSecretFrontier(ctx, tx, receipt.Coordinate)
+		if err != nil {
+			return 0, err
+		}
+		if !slices.EqualFunc(snapshot, current, func(a, b CISecretValue) bool {
+			return a.CISecretReceipt == b.CISecretReceipt && a.Name == b.Name && a.Remove == b.Remove &&
+				a.KeyID == b.KeyID && bytes.Equal(a.Ciphertext, b.Ciphertext)
+		}) {
+			return 0, ErrCISecretFrontierChanged
+		}
+	}
+	for _, op := range rewrites {
+		if op.Remove || op.KeyID == "" || len(op.Ciphertext) == 0 {
+			return 0, errors.New("invalid CI secret rewrite")
+		}
+		result, err := tx.ExecContext(ctx, c.query(`UPDATE ci_secret_frontier SET key_id=$1,ciphertext=$2 WHERE coordinate=$3 AND name=$4 AND NOT removed`),
+			op.KeyID, op.Ciphertext, receipt.Coordinate, op.Name)
+		changed, err := ciChanged(result, err)
+		if err != nil {
+			return 0, err
+		}
+		if !changed {
+			return 0, ErrCISecretFrontierChanged
 		}
 	}
 	applied := 0
@@ -106,8 +146,13 @@ type CISecretValue struct {
 }
 
 func (s *ParityCILedger) SecretFrontier(ctx context.Context, coordinate string) ([]CISecretValue, error) {
-	c := s.claims
-	rows, err := c.db.QueryContext(ctx, c.query(`SELECT name,ciphertext,removed,COALESCE(key_id,''),author,created_at,event_id,advertisement_id
+	return s.readSecretFrontier(ctx, s.claims.db, coordinate)
+}
+
+func (s *ParityCILedger) readSecretFrontier(ctx context.Context, q interface {
+	QueryContext(context.Context, string, ...any) (*sql.Rows, error)
+}, coordinate string) ([]CISecretValue, error) {
+	rows, err := q.QueryContext(ctx, s.claims.query(`SELECT name,ciphertext,removed,COALESCE(key_id,''),author,created_at,event_id,advertisement_id
  FROM ci_secret_frontier WHERE coordinate=$1`), coordinate)
 	if err != nil {
 		return nil, err
@@ -121,5 +166,6 @@ func (s *ParityCILedger) SecretFrontier(ctx context.Context, coordinate string) 
 		}
 		values = append(values, v)
 	}
+	slices.SortFunc(values, func(a, b CISecretValue) int { return strings.Compare(a.Name, b.Name) })
 	return values, rows.Err()
 }

@@ -7,10 +7,12 @@ import (
 	"context"
 	"crypto/aes"
 	"crypto/cipher"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"slices"
 	"sort"
+	"strings"
 
 	"fiatjaf.com/nostr"
 	"fiatjaf.com/nostr/nip44"
@@ -33,7 +35,7 @@ type SecretKeyring struct {
 func NewSecretKeyring(current string, keys map[string][32]byte) (*SecretKeyring, error) {
 	r := &SecretKeyring{current: current, keys: make(map[string]cipher.AEAD, len(keys))}
 	for id, key := range keys {
-		if id == "" {
+		if id == "" || strings.HasPrefix(id, sealedKeyPrefix) {
 			return nil, errors.New("missing CI storage key ID")
 		}
 		block, err := aes.NewCipher(key[:])
@@ -101,35 +103,358 @@ var ErrInvalidSecretUpdate = errors.New("invalid CI secret update")
 
 var ErrSecretStartupFailure = errors.New("startup_failure: required CI secrets are unavailable")
 
-// SecretFrontier handles ordinary encrypted scopes. Scopes with an active
-// bunker binding fail closed until the sealing/release adapter is installed.
+// SecretFrontier prepares ciphertext against one consistent scope snapshot.
 type SecretFrontier struct {
-	Keys  *SecretKeyring
-	Store interface {
+	Keys   *SecretKeyring
+	Bunker *SecretBunker
+	Store  interface {
 		SecretFrontier(context.Context, string) ([]store.CISecretValue, error)
-		ApplyOrdinarySecretFrontier(context.Context, store.CISecretReceipt, []store.CISecretOperation) (int, error)
+		ApplySealedSecretFrontier(context.Context, store.CISecretReceipt, []store.CISecretOperation, []store.CISecretValue, []store.CISecretOperation) (int, error)
 	}
 }
 
 func (s SecretFrontier) Apply(ctx context.Context, receipt store.CISecretReceipt, update wire.SecretOperations) (int, error) {
-	ops, err := s.Keys.EncodeOrdinarySecretUpdate(receipt, update)
+	snapshot, err := s.Store.SecretFrontier(ctx, receipt.Coordinate)
 	if err != nil {
 		return 0, err
 	}
-	n, err := s.Store.ApplyOrdinarySecretFrontier(ctx, receipt, ops)
-	if errors.Is(err, store.ErrCIBoundScope) {
-		return 0, ErrSecretStartupFailure
+	ops, rewrites, err := s.prepareUpdate(ctx, receipt, update, snapshot)
+	if err != nil || len(ops) == 0 {
+		return 0, err
 	}
-	return n, err
+	return s.Store.ApplySealedSecretFrontier(ctx, receipt, ops, snapshot, rewrites)
 }
 
-func boundSecretScope(values []store.CISecretValue) bool {
-	for _, value := range values {
-		if value.Name == bunkerSecret && !value.Remove {
-			return true
+// The existing ciphertext column carries these versioned AEAD payloads.
+// Sealed rows have their own key-ID namespace so an ordinary row can never
+// be mistaken for sealed ciphertext (including after binding removal).
+const sealedKeyPrefix = "sealed-v1:"
+
+type scopeSeal struct {
+	Public     string `json:"scope_pubkey"`
+	User       string `json:"bunker_user_pubkey"`
+	Ephemeral  string `json:"ephemeral_pubkey"`
+	Ciphertext string `json:"ciphertext"`
+}
+
+type scopeBinding struct {
+	Credential string    `json:"nbunksec"`
+	Key        scopeSeal `json:"wrapped_scope_key"`
+}
+
+type sealedValue struct {
+	Key        scopeSeal `json:"wrapped_scope_key"`
+	Ephemeral  string    `json:"ephemeral_pubkey"`
+	Ciphertext string    `json:"ciphertext"`
+}
+
+func sealNIP44(target nostr.PubKey, value string) (string, string, error) {
+	ephemeral := nostr.Generate()
+	defer clear(ephemeral[:])
+	key, err := nip44.GenerateConversationKey(target, ephemeral)
+	if err != nil {
+		return "", "", ErrSecretStartupFailure
+	}
+	defer clear(key[:])
+	ct, err := nip44.Encrypt(value, key)
+	if err != nil {
+		return "", "", ErrSecretStartupFailure
+	}
+	return ephemeral.Public().Hex(), ct, nil
+}
+
+func newScopeSeal(user nostr.PubKey) (scopeSeal, error) {
+	key := nostr.Generate()
+	defer clear(key[:])
+	var raw [64]byte
+	defer clear(raw[:])
+	hex.Encode(raw[:], key[:])
+	from, ct, err := sealNIP44(user, string(raw[:]))
+	return scopeSeal{Public: key.Public().Hex(), User: user.Hex(), Ephemeral: from, Ciphertext: ct}, err
+}
+
+func (k scopeSeal) valid() bool {
+	for _, raw := range []string{k.Public, k.User, k.Ephemeral} {
+		if _, err := bunkerPubkey(raw); err != nil {
+			return false
 		}
 	}
-	return false
+	return k.Ciphertext != ""
+}
+
+func (b *SecretBunker) unwrap(ctx context.Context, credential string, k scopeSeal, key *nostr.SecretKey) error {
+	c, err := parseBunkerConnection(credential)
+	if err != nil {
+		return ErrSecretStartupFailure
+	}
+	defer clear(c.client[:])
+	if c.pairing {
+		return ErrSecretStartupFailure
+	}
+	return b.session(ctx, &c, func(rpc bunkerRPC) error {
+		result, err := rpc("nip44_decrypt", []string{k.Ephemeral, k.Ciphertext})
+		if err != nil || len(result) != 64 {
+			return ErrSecretStartupFailure
+		}
+		raw := []byte(result)
+		defer clear(raw)
+		if _, err = hex.Decode(key[:], raw); err != nil || !validBunkerScalar(*key) || key.Public().Hex() != k.Public {
+			clear(key[:])
+			return ErrSecretStartupFailure
+		}
+		return nil
+	})
+}
+
+func (r *SecretKeyring) encodeSecret(receipt store.CISecretReceipt, name string, data []byte, sealed bool) store.CISecretOperation {
+	id := r.current
+	if sealed {
+		id = sealedKeyPrefix + id
+	}
+	return store.CISecretOperation{Name: name, KeyID: id, Ciphertext: r.keys[r.current].Seal(nil, nil, data, secretAAD(receipt, name, id))}
+}
+
+func (r *SecretKeyring) openSecretJSON(row store.CISecretValue, out any) error {
+	aead := r.keys[strings.TrimPrefix(row.KeyID, sealedKeyPrefix)]
+	if row.Remove || aead == nil {
+		return ErrSecretStartupFailure
+	}
+	raw, err := aead.Open(nil, nil, row.Ciphertext, secretAAD(row.CISecretReceipt, row.Name, row.KeyID))
+	if err != nil {
+		return ErrSecretStartupFailure
+	}
+	defer clear(raw)
+	if json.Unmarshal(raw, out) != nil {
+		return ErrSecretStartupFailure
+	}
+	return nil
+}
+
+func (r *SecretKeyring) writeSealed(receipt store.CISecretReceipt, name, value string, k scopeSeal) (store.CISecretOperation, error) {
+	pub, err := bunkerPubkey(k.Public)
+	if err != nil {
+		return store.CISecretOperation{}, err
+	}
+	from, ct, err := sealNIP44(pub, value)
+	if err != nil {
+		return store.CISecretOperation{}, err
+	}
+	raw, err := json.Marshal(sealedValue{k, from, ct})
+	if err != nil {
+		return store.CISecretOperation{}, ErrSecretStartupFailure
+	}
+	return r.encodeSecret(receipt, name, raw, true), nil
+}
+
+func (v sealedValue) open(key nostr.SecretKey) ([]byte, error) {
+	from, err := bunkerPubkey(v.Ephemeral)
+	if err != nil {
+		return nil, err
+	}
+	shared, err := nip44.GenerateConversationKey(from, key)
+	if err != nil {
+		return nil, ErrSecretStartupFailure
+	}
+	defer clear(shared[:])
+	plain, err := nip44.Decrypt(v.Ciphertext, shared)
+	if err != nil {
+		return nil, ErrSecretStartupFailure
+	}
+	return []byte(plain), nil
+}
+
+func (s SecretFrontier) readBinding(row store.CISecretValue) (scopeBinding, error) {
+	var b scopeBinding
+	if row.Name == "" || row.Remove {
+		return b, nil
+	}
+	if s.Bunker == nil || strings.HasPrefix(row.KeyID, sealedKeyPrefix) || s.Keys.openSecretJSON(row, &b) != nil || b.Credential == "" || !b.Key.valid() {
+		return scopeBinding{}, ErrSecretStartupFailure
+	}
+	return b, nil
+}
+
+func (s SecretFrontier) prepareUpdate(ctx context.Context, receipt store.CISecretReceipt, update wire.SecretOperations, snapshot []store.CISecretValue) ([]store.CISecretOperation, []store.CISecretOperation, error) {
+	prior := make(map[string]store.CISecretValue, len(snapshot))
+	for _, row := range snapshot {
+		prior[row.Name] = row
+	}
+	newer := func(name string) bool {
+		row, ok := prior[name]
+		return !ok || receipt.CreatedAt > row.CreatedAt || (receipt.CreatedAt == row.CreatedAt && receipt.EventID < row.EventID)
+	}
+	ops := make([]store.CISecretOperation, 0, len(update.Set)+len(update.Remove))
+	mutated := make(map[string]bool, len(update.Set)+len(update.Remove))
+	for _, name := range update.Remove {
+		if newer(name) {
+			ops = append(ops, store.CISecretOperation{Name: name, Remove: true})
+			mutated[name] = true
+		}
+	}
+	for name := range update.Set {
+		if newer(name) {
+			mutated[name] = true
+		}
+	}
+	old, err := s.readBinding(prior[bunkerSecret])
+	supplied, adds := update.Set[bunkerSecret]
+	adds = adds && mutated[bunkerSecret]
+	// A new binding or explicit removal can recover an invalid legacy binding.
+	if err != nil && !mutated[bunkerSecret] {
+		return nil, nil, err
+	}
+	current := old
+	if adds {
+		credential, user, err := s.Bunker.enroll(ctx, supplied)
+		if err != nil {
+			return nil, nil, err
+		}
+		current.Credential = credential
+		if old.Key.User != user.Hex() {
+			current.Key, err = newScopeSeal(user)
+			if err != nil {
+				return nil, nil, err
+			}
+		}
+		// Reattaching to the same user after removal can recover ciphertext
+		// without unwrapping it at enrollment. The credential is not retained
+		// after its remove tombstone; neither are old values downgraded.
+		if old.Credential == "" {
+			for _, row := range snapshot {
+				if mutated[row.Name] || row.Remove || !strings.HasPrefix(row.KeyID, sealedKeyPrefix) {
+					continue
+				}
+				var v sealedValue
+				if s.Keys.openSecretJSON(row, &v) != nil || !v.Key.valid() || v.Key.User != user.Hex() {
+					return nil, nil, ErrSecretStartupFailure
+				}
+				current.Key = v.Key
+				break
+			}
+		}
+		raw, err := json.Marshal(current)
+		if err != nil {
+			return nil, nil, ErrSecretStartupFailure
+		}
+		ops = append(ops, s.Keys.encodeSecret(receipt, bunkerSecret, raw, false))
+		clear(raw)
+	} else if mutated[bunkerSecret] {
+		current = scopeBinding{}
+	}
+	var rewrites []store.CISecretOperation
+	if adds {
+		rewrites, err = s.reseal(ctx, snapshot, mutated, old, current.Key)
+		if err != nil {
+			return nil, nil, err
+		}
+	}
+	for name, value := range update.Set {
+		if name == bunkerSecret || !mutated[name] {
+			continue
+		}
+		if current.Credential == "" {
+			plain := []byte(value)
+			ops = append(ops, s.Keys.encodeSecret(receipt, name, plain, false))
+			clear(plain)
+		} else {
+			op, err := s.Keys.writeSealed(receipt, name, value, current.Key)
+			if err != nil {
+				return nil, nil, err
+			}
+			ops = append(ops, op)
+		}
+	}
+	sort.Slice(ops, func(i, j int) bool { return ops[i].Name < ops[j].Name })
+	return ops, rewrites, nil
+}
+
+func (s SecretFrontier) reseal(ctx context.Context, snapshot []store.CISecretValue, mutated map[string]bool, old scopeBinding, current scopeSeal) ([]store.CISecretOperation, error) {
+	var key nostr.SecretKey
+	defer clear(key[:])
+	var rewrites []store.CISecretOperation
+	for _, row := range snapshot {
+		if row.Remove || row.Name == bunkerSecret || mutated[row.Name] {
+			continue
+		}
+		var value []byte
+		var err error
+		if strings.HasPrefix(row.KeyID, sealedKeyPrefix) {
+			var v sealedValue
+			if s.Keys.openSecretJSON(row, &v) != nil {
+				return nil, ErrSecretStartupFailure
+			}
+			if v.Key == current {
+				continue
+			}
+			if old.Credential == "" || v.Key != old.Key {
+				return nil, ErrSecretStartupFailure
+			}
+			if key == (nostr.SecretKey{}) {
+				if err := s.Bunker.unwrap(ctx, old.Credential, old.Key, &key); err != nil {
+					return nil, err
+				}
+			}
+			value, err = v.open(key)
+		} else {
+			value, err = s.Keys.openOrdinaryValue(row.CISecretReceipt, row.CISecretOperation)
+		}
+		if err != nil {
+			return nil, ErrSecretStartupFailure
+		}
+		op, err := s.Keys.writeSealed(row.CISecretReceipt, row.Name, string(value), current)
+		clear(value)
+		if err != nil {
+			return nil, err
+		}
+		rewrites = append(rewrites, op)
+	}
+	return rewrites, nil
+}
+
+func (s SecretFrontier) releaseScope(ctx context.Context, frontier []store.CISecretValue, names []string, values, operator map[string][]byte) error {
+	var binding scopeBinding
+	for _, row := range frontier {
+		if row.Name != bunkerSecret {
+			continue
+		}
+		var err error
+		binding, err = s.readBinding(row)
+		if err != nil {
+			return err
+		}
+		break
+	}
+	var key nostr.SecretKey
+	defer clear(key[:])
+	for _, row := range frontier {
+		if row.Remove || row.Name == bunkerSecret || !slices.Contains(names, row.Name) || values[row.Name] != nil || operator[row.Name] != nil {
+			continue
+		}
+		var value []byte
+		var err error
+		if strings.HasPrefix(row.KeyID, sealedKeyPrefix) {
+			var v sealedValue
+			if binding.Credential == "" || s.Keys.openSecretJSON(row, &v) != nil || v.Key != binding.Key {
+				return ErrSecretStartupFailure
+			}
+			if key == (nostr.SecretKey{}) {
+				if err := s.Bunker.unwrap(ctx, binding.Credential, binding.Key, &key); err != nil {
+					return err
+				}
+			}
+			value, err = v.open(key)
+		} else {
+			if binding.Credential != "" {
+				return ErrSecretStartupFailure
+			}
+			value, err = s.Keys.openOrdinaryValue(row.CISecretReceipt, row.CISecretOperation)
+		}
+		if err != nil {
+			return ErrSecretStartupFailure
+		}
+		values[row.Name] = value
+	}
+	return nil
 }
 
 // Release rechecks authorization against the frozen trigger and every scope
@@ -153,21 +478,16 @@ func (s SecretFrontier) Release(ctx context.Context, trigger Trigger, scopes, na
 			cleanup()
 			return nil, ErrSecretStartupFailure
 		}
+	}
+	for _, scope := range scopes {
 		frontier, err := s.Store.SecretFrontier(ctx, scope)
-		if err != nil || boundSecretScope(frontier) {
+		if err != nil {
 			cleanup()
 			return nil, ErrSecretStartupFailure
 		}
-		for _, op := range frontier {
-			if op.Remove || op.Name == bunkerSecret || !slices.Contains(names, op.Name) || values[op.Name] != nil || operator[op.Name] != nil {
-				continue
-			}
-			value, err := s.Keys.openOrdinaryValue(op.CISecretReceipt, op.CISecretOperation)
-			if err != nil {
-				cleanup()
-				return nil, ErrSecretStartupFailure
-			}
-			values[op.Name] = value
+		if err := s.releaseScope(ctx, frontier, names, values, operator); err != nil {
+			cleanup()
+			return nil, ErrSecretStartupFailure
 		}
 	}
 	for _, name := range names {
