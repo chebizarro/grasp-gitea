@@ -11,12 +11,12 @@ import (
 	"strings"
 )
 
-func checkRepositoryPushAccess(ctx context.Context, pubkey, repoID string) error {
+func checkRepositoryPushAccess(ctx context.Context, pubkey, repoID string, coordinateState bool) error {
 	token, err := os.ReadFile(envOrDefault("GRASP_HOOK_ADMIN_TOKEN_FILE", "/run/secrets/grasp-admin-api-token"))
 	if err != nil || strings.TrimSpace(string(token)) == "" {
 		return errors.New("repository access: hook credential unavailable")
 	}
-	adminURL := strings.TrimRight(envOrDefault("GRASP_HOOK_ADMIN_URL", "http://grasp-bridge:8090"), "/")
+	adminURL, client := hookHTTPClient(coordinateState)
 	gitDir, err := os.Getwd()
 	if err != nil {
 		return fmt.Errorf("repository access: locate Git directory: %w", err)
@@ -31,7 +31,6 @@ func checkRepositoryPushAccess(ctx context.Context, pubkey, repoID string) error
 		return fmt.Errorf("repository access request: %w", err)
 	}
 	req.Header.Set("Authorization", "Bearer "+strings.TrimSpace(string(token)))
-	client := http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	response, err := client.Do(req)
 	if err != nil {
 		return fmt.Errorf("repository access unavailable: %w", err)

@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"os/exec"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -25,8 +26,10 @@ type Client struct {
 	baseURL string
 	http    *http.Client
 
-	credentialMu sync.RWMutex
-	token        string
+	credentialMu    sync.RWMutex
+	pullRepair      sync.Map // fallback for consumers without a durable state store
+	pullRepairState NativePullRepairState
+	token           string
 
 	// adminUser is the login owning the admin token. Gitea gates the
 	// user-token lifecycle endpoints behind Basic (or reverse-proxy) auth, so
@@ -83,6 +86,8 @@ type Repository struct {
 	// Private alone does not imply the repository is publicly readable.
 	Internal bool `json:"internal"`
 	Archived bool `json:"archived"`
+	Empty    bool `json:"empty"`
+	Mirror   bool `json:"mirror"`
 }
 
 // PubliclyReadable reports whether unauthenticated users may read the
@@ -546,6 +551,143 @@ func (c *Client) GetRepo(ctx context.Context, org string, repo string) (Reposito
 	return parseRepo(resp)
 }
 
+type NativePullRepairState interface {
+	ClaimNativePullRepair(context.Context, int64) (bool, error)
+	ResetNativePullRepair(context.Context, int64) error
+	NativePullRepairRefused(context.Context, int64) (bool, error)
+	RefuseNativePullRepair(context.Context, int64) error
+}
+
+func (c *Client) WithNativePullRepairState(state NativePullRepairState) *Client {
+	c.pullRepairState = state
+	return c
+}
+
+var ErrNativePullUnavailable = errors.New("repository cannot accept native pull requests")
+
+func (c *Client) CheckPullRepository(ctx context.Context, owner, name string, id int64) (Repository, error) {
+	if id <= 0 {
+		return Repository{}, errors.New("missing native pull repository ID")
+	}
+	raw, err := c.doJSON(ctx, http.MethodGet, "/api/v1/repositories/"+fmt.Sprint(id), nil)
+	if err != nil {
+		return Repository{}, err
+	}
+	repo, err := parseRepo(raw)
+	if err != nil {
+		return Repository{}, err
+	}
+	if repo.ID != id || !strings.EqualFold(repo.Owner, owner) || !strings.EqualFold(repo.Name, name) {
+		return Repository{}, errors.New("native pull repository placement changed")
+	}
+	if repo.Archived || repo.Mirror {
+		return Repository{}, fmt.Errorf("%w: archived or mirror repository", ErrNativePullUnavailable)
+	}
+	return repo, nil
+}
+
+func (c *Client) resetNativePullRepair(ctx context.Context, id int64) error {
+	if c.pullRepairState != nil {
+		return c.pullRepairState.ResetNativePullRepair(ctx, id)
+	}
+	c.pullRepair.Delete(id)
+	return nil
+}
+
+func (c *Client) claimNativePullRepair(ctx context.Context, id int64) (bool, error) {
+	if c.pullRepairState != nil {
+		return c.pullRepairState.ClaimNativePullRepair(ctx, id)
+	}
+	_, tried := c.pullRepair.LoadOrStore(id, false)
+	return !tried, nil
+}
+
+func (c *Client) nativePullRepairRefused(ctx context.Context, id int64) (bool, error) {
+	if c.pullRepairState != nil {
+		return c.pullRepairState.NativePullRepairRefused(ctx, id)
+	}
+	v, _ := c.pullRepair.Load(id)
+	return v == true, nil
+}
+
+func (c *Client) refuseNativePullRepair(ctx context.Context, id int64, reason string) error {
+	if c.pullRepairState != nil {
+		if err := c.pullRepairState.RefuseNativePullRepair(ctx, id); err != nil {
+			return err
+		}
+	} else {
+		c.pullRepair.Store(id, true)
+	}
+	return fmt.Errorf("%w: %s", ErrNativePullUnavailable, reason)
+}
+
+// ReconcilePullRepository lets Gitea verify the on-disk Git state before a
+// native PR. Installing a signed branch directly does not run Gitea's first
+// receive-pack hook, which normally clears the persisted empty flag.
+func (c *Client) ReconcilePullRepository(ctx context.Context, owner, name string, id int64, beforeRepair func() error) error {
+	get := func() (Repository, error) { return c.CheckPullRepository(ctx, owner, name, id) }
+	repo, err := get()
+	if err != nil {
+		return err
+	}
+	if !repo.Empty {
+		return c.resetNativePullRepair(ctx, id)
+	}
+	if !repo.PubliclyReadable() {
+		return fmt.Errorf("%w: protected repository is marked empty", ErrNativePullUnavailable)
+	}
+	if beforeRepair != nil {
+		if err := beforeRepair(); err != nil {
+			return err
+		}
+	}
+	claimed, err := c.claimNativePullRepair(ctx, id)
+	if err != nil {
+		return err
+	}
+	if !claimed {
+		refused, err := c.nativePullRepairRefused(ctx, id)
+		if err != nil {
+			return err
+		}
+		if refused {
+			return fmt.Errorf("%w: repository is still marked empty after a repair attempt", ErrNativePullUnavailable)
+		}
+		// A transport failure or crash is not proof of permanent refusal.
+		// Only reread metadata after an uncertain attempt; do not resend the
+		// mutating GET. A native repair can still make this work eligible.
+		return errors.New("repository is still empty after an unconfirmed native repair")
+	}
+	// Gitea's repository home explicitly repairs the DB model for a formerly
+	// empty repository with branches on disk. Use the configured backend,
+	// never a repo-supplied URL, and do not follow the redirect or send a PAT.
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.baseURL+"/"+url.PathEscape(owner)+"/"+url.PathEscape(name), nil)
+	if err != nil {
+		return err
+	}
+	client := *c.http
+	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	resp, err := client.Do(req)
+	if err != nil {
+		return err
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusFound && resp.StatusCode != http.StatusSeeOther {
+		if resp.StatusCode == http.StatusForbidden || resp.StatusCode == http.StatusNotFound {
+			return c.refuseNativePullRepair(ctx, id, fmt.Sprintf("reconciliation returned HTTP %d", resp.StatusCode))
+		}
+		return fmt.Errorf("Gitea repository reconciliation returned HTTP %d", resp.StatusCode)
+	}
+	repo, err = get()
+	if err != nil {
+		return err
+	}
+	if repo.Empty || !repo.PubliclyReadable() {
+		return c.refuseNativePullRepair(ctx, id, "Gitea did not reconcile the public pull repository")
+	}
+	return c.resetNativePullRepair(ctx, id)
+}
+
 // GetUser looks up a Gitea user by login name. Returns HTTPError with 404 if not found.
 func (c *Client) GetUser(ctx context.Context, login string) (User, error) {
 	resp, err := c.doJSON(ctx, http.MethodGet, "/api/v1/users/"+url.PathEscape(login), nil)
@@ -581,6 +723,51 @@ func (c *Client) CreatePullRequest(ctx context.Context, owner string, repo strin
 		return PullRequest{}, err
 	}
 	return parsePullRequest(resp)
+}
+
+var nativePullConflictIndex = regexp.MustCompile(`^pull request already exists for these targets \[id: [0-9]+, issue_id: ([0-9]+),`)
+
+// RecoverNativePull checks the PR that Gitea identifies in a duplicate-create
+// response. The error message is only an index hint; verify both sides of the
+// returned PR against the expected physical repository and branch names.
+func (c *Client) RecoverNativePull(ctx context.Context, owner, repo string, id int64, head, base string, conflict *HTTPError) (PullRequest, error) {
+	var detail struct{ Message string }
+	if err := json.Unmarshal([]byte(conflict.Body), &detail); err != nil {
+		return PullRequest{}, conflict
+	}
+	match := nativePullConflictIndex.FindStringSubmatch(detail.Message)
+	if len(match) != 2 {
+		return PullRequest{}, conflict
+	}
+	index, err := strconv.ParseInt(match[1], 10, 64)
+	if err != nil || index <= 0 {
+		return PullRequest{}, conflict
+	}
+	raw, err := c.doJSON(ctx, http.MethodGet, "/api/v1/repos/"+url.PathEscape(owner)+"/"+url.PathEscape(repo)+"/pulls/"+match[1], nil)
+	if err != nil {
+		return PullRequest{}, err
+	}
+	type branch struct {
+		Label  string `json:"label"`
+		Ref    string `json:"ref"`
+		RepoID int64  `json:"repo_id"`
+	}
+	var existing struct {
+		Head   branch
+		Base   branch
+		Merged bool `json:"merged"`
+	}
+	if err := json.Unmarshal(raw, &existing); err != nil {
+		return PullRequest{}, err
+	}
+	pr, err := parsePullRequest(raw)
+	if err != nil {
+		return PullRequest{}, err
+	}
+	if pr.Index != index || existing.Merged || existing.Head.RepoID != id || existing.Base.RepoID != id || existing.Head.Label != head || existing.Base.Ref != base {
+		return PullRequest{}, errors.New("native pull conflict does not match the expected repository and branches")
+	}
+	return pr, nil
 }
 
 // CreateIssueComment creates a comment on a Gitea issue or pull request index.
@@ -779,6 +966,8 @@ func parseRepo(resp []byte) (Repository, error) {
 		Private  bool   `json:"private"`
 		Internal bool   `json:"internal"`
 		Archived bool   `json:"archived"`
+		Empty    bool   `json:"empty"`
+		Mirror   bool   `json:"mirror"`
 		Owner    struct {
 			UserName string `json:"username"`
 		} `json:"owner"`
@@ -796,6 +985,8 @@ func parseRepo(resp []byte) (Repository, error) {
 		Private:  raw.Private,
 		Internal: raw.Internal,
 		Archived: raw.Archived,
+		Empty:    raw.Empty,
+		Mirror:   raw.Mirror,
 	}, nil
 }
 

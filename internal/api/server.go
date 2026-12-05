@@ -195,7 +195,7 @@ func (s *Server) Handler() http.Handler {
 		mux.HandleFunc("/repository-state/proposed", http.NotFound)
 	}
 	mux.HandleFunc("/repository-state/held-pr-tip", http.NotFound)
-	if s.archivePlacementDir != "" {
+	if s.archivePlacementDir != "" || s.stateProposal != nil {
 		mux.HandleFunc("/repository-state/push-access", method(http.MethodGet, s.requireAuth(s.repositoryPushAccess)))
 	}
 	mux.HandleFunc("/provision", method(http.MethodPost, s.requireAuth(s.manualProvision)))

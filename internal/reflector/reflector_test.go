@@ -7,9 +7,12 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
+	"net/http/cgi"
 	"net/http/httptest"
 	"os"
 	"os/exec"
@@ -105,6 +108,10 @@ func (f *reflectorFakeGitea) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 
+	if r.Method == http.MethodGet && r.URL.Path == "/api/v1/repositories/42" {
+		_ = json.NewEncoder(w).Encode(map[string]any{"id": 42, "owner": map[string]string{"username": "org1"}, "name": "repo1"})
+		return
+	}
 	parts := strings.Split(strings.TrimPrefix(r.URL.Path, "/api/v1/repos/"), "/")
 	if len(parts) < 3 || parts[0] != "org1" || parts[1] != "repo1" {
 		http.NotFound(w, r)
@@ -430,6 +437,197 @@ func TestReflectorAppliesAndRemovesInboundNIP32Label(t *testing.T) {
 	}
 }
 
+func TestParityGitFirstPRReconcilesGiteaEmptyMetadata(t *testing.T) {
+	ctx := t.Context()
+	st, mapping, addr := newReflectorTestStore(t)
+	repo := setupReflectorGitRepo(t)
+	reflectorGit(t, "", "--git-dir", repo.repoPath, "config", "http.receivepack", "true")
+	cgiBackend := &cgi.Handler{Path: strings.TrimSpace(reflectorGitOutput(t, "", "--exec-path")) + "/git-http-backend",
+		Env: []string{"GIT_PROJECT_ROOT=" + repo.repositoriesDir, "GIT_HTTP_EXPORT_ALL=1"}}
+	canonical := "/" + mapping.Npub + "/" + mapping.RepoID + ".git"
+	physical := "/" + mapping.Owner + "/" + mapping.RepoName
+	var empty atomic.Bool
+	empty.Store(true) // Signed main was installed on disk, not via Gitea's first-push hook.
+	var created atomic.Bool
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		switch {
+		case strings.HasPrefix(req.URL.Path, canonical+"/"):
+			req.URL.Path = physical + ".git" + strings.TrimPrefix(req.URL.Path, canonical)
+			cgiBackend.ServeHTTP(w, req)
+		case req.Method == http.MethodGet && req.URL.Path == "/api/v1/repositories/"+strconv.FormatInt(mapping.GiteaRepoID, 10):
+			_ = json.NewEncoder(w).Encode(map[string]any{"id": mapping.GiteaRepoID, "empty": empty.Load(), "owner": map[string]string{"username": mapping.Owner}, "name": mapping.RepoName})
+		case req.Method == http.MethodGet && req.URL.Path == physical:
+			if req.Header.Get("Authorization") != "" || verifyBareCommit(req.Context(), repo.repoPath, "refs/heads/main") != nil {
+				t.Error("unsafe or empty metadata refresh")
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			empty.Store(false)
+			http.Redirect(w, req, "http://127.0.0.1:1/must-not-follow", http.StatusFound)
+		case req.Method == http.MethodPost && req.URL.Path == "/api/v1/repos"+physical+"/pulls":
+			if empty.Load() {
+				http.NotFound(w, req) // Gitea mustAllowPulls.
+				return
+			}
+			var payload struct{ Base, Head string }
+			if err := json.NewDecoder(req.Body).Decode(&payload); err != nil || payload.Base != "main" ||
+				!strings.HasPrefix(payload.Head, "grasp-reflected/") ||
+				verifyBareCommit(req.Context(), repo.repoPath, "refs/heads/"+payload.Head) != nil {
+				t.Errorf("invalid PR target: %+v (%v)", payload, err)
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			created.Store(true)
+			w.WriteHeader(http.StatusCreated)
+			_ = json.NewEncoder(w).Encode(gitea.PullRequest{Index: 1})
+		default:
+			http.NotFound(w, req)
+		}
+	}))
+	defer server.Close()
+	pr := signedEvent(t, nostr.Generate().Hex(), relay.KindPROpen, nostr.Tags{
+		{"a", addr}, {"c", repo.tip}, {"clone", server.URL + canonical}, {"subject", "Git-first PR"},
+	}, "")
+	ref := "refs/nostr/" + pr.ID.Hex()
+	reflectorGit(t, repo.workDir, "push", server.URL+canonical, repo.tip+":"+ref)
+	if err := verifyBareCommit(ctx, repo.repoPath, ref); err != nil {
+		t.Fatal(err)
+	}
+	r := New(st, gitea.NewClient(server.URL, "token"), repo.repositoriesDir, nil)
+	r.validateGitCloneURL = func(context.Context, string) error { t.Fatal("parity reflector tried to fetch"); return nil }
+	r.SetParityGitGate(func(_ context.Context, _ nostr.Event, m store.Mapping, apply func(func() error) error) (bool, error) {
+		if m.GiteaRepoID != mapping.GiteaRepoID || m.Owner != mapping.Owner || m.RepoName != mapping.RepoName {
+			t.Fatal("wrong placement")
+		}
+		return true, apply(func() error { return nil })
+	})
+	coord, err := nostrauthz.ParseRepositoryCoordinate(addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := r.HandleAcceptedEvent(ctx, pr, "", coord); err != nil {
+		t.Fatal(err)
+	}
+	if !created.Load() {
+		t.Fatal("no native PR created after a successful Git-first canonical push")
+	}
+}
+
+func TestNativePullRefusalAndPlacementRecheck(t *testing.T) {
+	st, mapping, addr := newReflectorTestStore(t)
+	repo := setupReflectorGitRepo(t)
+	reflectorGit(t, "", "--git-dir", repo.repoPath, "fetch", "--no-write-fetch-head", repo.workDir, repo.tip)
+	var archived atomic.Bool
+	archived.Store(true)
+	var requests atomic.Int64
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		if req.Method == http.MethodGet && req.URL.Path == "/api/v1/repositories/42" {
+			_ = json.NewEncoder(w).Encode(map[string]any{"id": 42, "owner": map[string]string{"username": "org1"}, "name": "repo1", "archived": archived.Load()})
+			return
+		}
+		requests.Add(1)
+		w.WriteHeader(http.StatusForbidden)
+	}))
+	defer server.Close()
+	r := New(st, gitea.NewClient(server.URL, "tok"), repo.repositoriesDir, nil)
+	coord, err := nostrauthz.ParseRepositoryCoordinate(addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	newPR := func(subject string) *nostr.Event {
+		return signedEvent(t, nostr.Generate().Hex(), relay.KindPROpen, nostr.Tags{{"a", addr}, {"c", repo.tip}, {"subject", subject}}, "")
+	}
+	r.SetParityGitGate(func(ctx context.Context, _ nostr.Event, got store.Mapping, f func(func() error) error) (bool, error) {
+		return true, f(func() error { return nil })
+	})
+	pr := newPR("readonly")
+	if err := r.HandleAcceptedEvent(t.Context(), pr, "", coord); err != nil {
+		t.Fatalf("permanent refusal must be acknowledged: %v", err)
+	}
+	if stored, err := st.GetReflectedEvent(t.Context(), pr.ID.Hex()); err != nil || stored.GiteaIndex != 0 || stored.GiteaRepoID != mapping.GiteaRepoID {
+		t.Fatalf("missing durable skip: %+v %v", stored, err)
+	}
+	// After the repair/readiness request, the fence revalidation fails.
+	archived.Store(false)
+	changed := errors.New("placement moved")
+	r.SetParityGitGate(func(ctx context.Context, _ nostr.Event, got store.Mapping, f func(func() error) error) (bool, error) {
+		n := 0
+		return true, f(func() error {
+			n++
+			if n > 1 {
+				return changed
+			}
+			return nil
+		})
+	})
+	if err := r.HandleAcceptedEvent(t.Context(), newPR("moved"), "", coord); !errors.Is(err, changed) {
+		t.Fatalf("missing final placement check: %v", err)
+	}
+	if requests.Load() != 0 {
+		t.Fatalf("unexpected mutations: %d", requests.Load())
+	}
+}
+
+func TestNativePullConflictRecoversOnlyExactExistingPull(t *testing.T) {
+	for _, match := range []bool{true, false} {
+		t.Run(fmt.Sprintf("match=%v", match), func(t *testing.T) {
+			st, mapping, addr := newReflectorTestStore(t)
+			ev := signedEvent(t, nostr.Generate().Hex(), relay.KindPROpen, nostr.Tags{{"a", addr}}, "")
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+				switch req.Method + " " + req.URL.Path {
+				case "GET /api/v1/repositories/42":
+					fmt.Fprint(w, `{"id":42,"owner":{"username":"org1"},"name":"repo1"}`)
+				case "POST /api/v1/repos/org1/repo1/pulls":
+					w.WriteHeader(http.StatusConflict)
+					fmt.Fprint(w, `{"message":"pull request already exists for these targets [id: 52, issue_id: 3, head_repo_id: 42, base_repo_id: 42, head_branch: reflected, base_branch: main]"}`)
+				case "GET /api/v1/repos/org1/repo1/pulls/3":
+					id := 42
+					if !match {
+						id = 27
+					}
+					fmt.Fprintf(w, `{"number":3,"head":{"label":"reflected","ref":"refs/pull/3/head","repo_id":%d},"base":{"ref":"main","repo_id":42}}`, id)
+				default:
+					t.Errorf("unexpected request %s %s", req.Method, req.URL.Path)
+					http.NotFound(w, req)
+				}
+			}))
+			defer server.Close()
+			r := New(st, gitea.NewClient(server.URL, "tok"), "", nil)
+			ok, err := r.createReflectedPR(t.Context(), mapping, ev, "", "reflected", "main", func() error { return nil })
+			if !match {
+				if ok || err == nil || errors.Is(err, gitea.ErrNativePullUnavailable) {
+					t.Fatalf("mismatched conflict should defer: %v %v", ok, err)
+				}
+				if row, err := st.GetReflectedEvent(t.Context(), ev.ID.Hex()); err == nil {
+					t.Fatalf("linked mismatched PR: %+v", row)
+				}
+				return
+			}
+			if !ok || err != nil {
+				t.Fatalf("recover native pull: %v %v", ok, err)
+			}
+			if row, err := st.GetReflectedEvent(t.Context(), ev.ID.Hex()); err != nil || row.GiteaIndex != 3 {
+				t.Fatalf("missing native PR link: %+v %v", row, err)
+			}
+		})
+	}
+}
+
+func TestLegacyReflectorDoesNotFallBackToLogicalRepoName(t *testing.T) {
+	st, m, addr := newReflectorTestStore(t)
+	repo := setupReflectorGitRepo(t)
+	m.RepoName = "" // Legacy must not try repo1.git even though it exists.
+	r := New(st, gitea.NewClient("http://127.0.0.1:1", "tok"), repo.repositoriesDir, nil)
+	r.validateGitCloneURL = func(context.Context, string) error {
+		t.Fatal("legacy path fell back to logical repository name")
+		return nil
+	}
+	pr := signedEvent(t, nostr.Generate().Hex(), relay.KindPROpen, nostr.Tags{{"a", addr}, {"c", repo.tip}, {"clone", "https://unreachable.test/x"}}, "")
+	if ok, err := r.reflectPatch(t.Context(), m, pr); err != nil || !ok {
+		t.Fatalf("legacy unavailable physical path: %v %v", ok, err)
+	}
+}
+
 func TestParityReflectorUsesOnlyLocalObjectsInsideGate(t *testing.T) {
 	ctx := t.Context()
 	st, m, addr := newReflectorTestStore(t)
@@ -441,12 +639,12 @@ func TestParityReflectorUsesOnlyLocalObjectsInsideGate(t *testing.T) {
 	r := New(st, gitea.NewClient(server.URL, "tok"), repo.repositoriesDir, nil)
 	r.validateGitCloneURL = func(context.Context, string) error { t.Fatal("parity reflector consulted clone URL"); return nil }
 	var gated int
-	r.SetParityGitGate(func(_ context.Context, _ nostr.Event, got store.Mapping, apply func() error) (bool, error) {
+	r.SetParityGitGate(func(_ context.Context, _ nostr.Event, got store.Mapping, apply func(func() error) error) (bool, error) {
 		gated++
 		if got.GiteaRepoID != m.GiteaRepoID {
 			t.Fatal("wrong mapping")
 		}
-		return true, apply()
+		return true, apply(func() error { return nil })
 	})
 	coord, _ := nostrauthz.ParseRepositoryCoordinate(addr)
 	author := nostr.Generate().Hex()

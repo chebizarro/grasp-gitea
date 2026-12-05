@@ -3,6 +3,11 @@
 set -euo pipefail
 
 usage() { echo "Usage: $0 NGIT_GRASP_CHECKOUT [02,03,05,06,lifecycle|off] [PORT_BASE]" >&2; exit 2; }
+mode=audit
+if [[ ${1:-} == --ngit-e2e ]]; then
+ mode=ngit
+ shift
+fi
 [[ $# -ge 1 && $# -le 3 ]] || usage
 reference=$(cd "$1" && pwd -P)
 profiles=${2:-02,06}
@@ -14,7 +19,11 @@ case "$profiles" in
 esac
 has() { [[ ",$profiles," == *",$1,"* ]]; }
 if (has 03 || has 05 || has 06 || has lifecycle) && ! has 02; then usage; fi
-[[ -f "$reference/grasp-audit/Cargo.toml" ]] || usage
+if [[ $mode == audit ]]; then
+ [[ -f "$reference/grasp-audit/Cargo.toml" ]] || usage
+else
+ [[ -x "$reference/ngit" && -x "$reference/git-remote-nostr" && $base -le 65531 ]] || usage
+fi
 repo=$(cd "$(dirname "$0")/.." && pwd -P)
 if [[ -d "$HOME/Library/Caches" ]]; then parent="$HOME/Library/Caches"; else parent="$HOME"; fi
 # Production rejects world-writable ancestors (including /tmp) for PR storage.
@@ -22,7 +31,8 @@ run=$(mktemp -d "$parent/grasp-audit-local.XXXXXXXX")
 label="grasp-audit-local=${run##*.}"
 forge="grasp-audit-gitea-${run##*.}"
 builder="grasp-audit-hook-${run##*.}"
-bridge_pid= child_pid=
+bridge_pid='' child_pid='' edge_pid='' fixture_pid=''
+# shellcheck disable=SC2329 # Invoked by the EXIT trap via cleanup.
 stop_group() {
  local pid=$1
  [[ -n $pid ]] || return 0
@@ -43,11 +53,14 @@ except ProcessLookupError:
 PY
  wait "$pid" 2>/dev/null || :
 }
+# shellcheck disable=SC2329 # Invoked by the EXIT trap.
 cleanup() {
  local rc=$?
  trap - EXIT
  trap '' INT TERM HUP
  stop_group "$child_pid"
+ stop_group "$edge_pid"
+ stop_group "$fixture_pid"
  stop_group "$bridge_pid"
  docker rm -fv "$builder" "$forge" >/dev/null 2>&1 || :
  local remaining
@@ -85,7 +98,9 @@ managed() {
 cd "$repo"
 export GIT_TERMINAL_PROMPT=0
 printf 'Building disposable binaries\n' >&2
-managed env CARGO_TARGET_DIR="$run/cargo" cargo build --locked --manifest-path "$reference/grasp-audit/Cargo.toml" --bin grasp-audit >&2
+if [[ $mode == audit ]]; then
+ managed env CARGO_TARGET_DIR="$run/cargo" cargo build --locked --manifest-path "$reference/grasp-audit/Cargo.toml" --bin grasp-audit >&2
+fi
 managed go build -tags full -o "$run/bridge" ./cmd/grasp-bridge >&2
 # Build the Linux hook against the same checkout and cached modules. Do not
 # mount host credentials into the container or fetch dependencies from it.
@@ -103,10 +118,18 @@ for address, port in zip(('127.0.0.1', '127.0.0.1', '0.0.0.0', '127.0.0.1'), sys
         s.bind((address, int(port)))
 PY
 mkdir -p "$run/gitea/git/repositories" "$run/state"
+relay_url="ws://127.0.0.1:$public"
+bridge_launcher=()
+if [[ $mode == ngit ]]; then
+ tls=$((base+4))
+ # shellcheck source=scripts/ngit-e2e-local.sh
+ source "$repo/scripts/ngit-e2e-local.sh"
+ start_ngit_edge "$run" "$public" "$tls"
+fi
 forge_password="Audit-$(openssl rand -hex 20)"
 forge_flags=()
 flags=()
-if has 02; then
+if has 02 || [[ $mode == ngit ]]; then
  # Hosted pushes use the same hidden credential and authenticated hook
  # lookup as the guarded deployment. This token is scoped to this run.
  hook_token=$(openssl rand -hex 32)
@@ -115,6 +138,7 @@ if has 02; then
  forge_flags=(-v "$run/hook-token:/run/secrets/grasp-admin-api-token:ro" -e "GRASP_HOOK_ADMIN_URL=http://host.docker.internal:$public" -e "GRASP_HOOK_STATE_URL=http://host.docker.internal:$hook_port")
  flags=("GIT_BACKEND_USER=auditadmin" "GIT_BACKEND_PASSWORD=$forge_password" "ADMIN_API_TOKEN=$hook_token" "GRASP_GIT_HOOK_LISTEN=127.0.0.1:$hook_port")
 fi
+if [[ $mode == ngit ]]; then forge_flags+=(-e GITEA__log__LEVEL=trace); fi
 managed docker run --rm -d --name "$forge" --label "$label" --add-host host.docker.internal:host-gateway \
  -p "127.0.0.1:$base:3000" -v "$run/gitea:/data" -v "$run/hook:/usr/local/bin/grasp-pre-receive:ro" \
  -e GITEA__repository__ROOT=/data/git/repositories -e GITEA__database__DB_TYPE=sqlite3 \
@@ -139,17 +163,26 @@ for p in 02 03 05 06; do
 done
 if has 02; then flags+=("GRASP_SERVICE_SIGNER_FILE=$run/service-key"); fi
 if has lifecycle; then flags+=(GRASP_LIFECYCLE_ENABLED=true GITEA_FULL_PROXY_ENABLED=true); fi
+if [[ $mode == ngit ]] && has 02; then
+ managed go build -o "$run/ngit-fixture" ./scripts/ngit-fixture
+ managed go run "$run/key.go" >"$run/provider-key"
+ managed go run "$run/key.go" >"$run/coordinator-key"
+ provider=$("$run/ngit-fixture" pubkey "$run/provider-key")
+ flags+=(GRASP_CI_ENABLED=true GRASP_CI_NIX_ENABLED=true CI_TRIGGER_REPOS='*'
+  "GRASP_CI_COORDINATOR_SIGNER_FILE=$run/coordinator-key" "GRASP_CI_PROVIDER_PUBKEYS=$provider"
+  "GRASP_CI_RELAYS=ws://localhost:$embedded")
+fi
 # The empty environment prevents loading operator credentials, relay URLs,
 # policy files or features other than those enabled above.
-python3 "$run/child.py" env -i PATH="$PATH" HOME="$run" TMPDIR="$run/tmp" \
+python3 "$run/child.py" "${bridge_launcher[@]+"${bridge_launcher[@]}"}" env -i PATH="$PATH" HOME="$run" TMPDIR="$run/tmp" \
  GITEA_URL="http://127.0.0.1:$base" GITEA_ADMIN_TOKEN="$token" GITEA_ADMIN_USER=auditadmin \
  LISTEN="127.0.0.1:$public" DB_PATH="$run/state/bridge.db" GRASP_CONFIG_PATH="$run/state/config.json" \
  GITEA_REPOSITORIES_PATH="$run/gitea/git/repositories" EMBEDDED_RELAY=true EMBEDDED_RELAY_PORT="$embedded" EMBEDDED_RELAY_DB="$run/state/relay" \
- GRASP_PUBLIC_URL="$origin" BRIDGE_PUBLIC_URL="$origin" GRASP_RELAY_URL="ws://127.0.0.1:$public" CLONE_PREFIX="$origin" \
+ GRASP_PUBLIC_URL="$origin" BRIDGE_PUBLIC_URL="$origin" GRASP_RELAY_URL="$relay_url" CLONE_PREFIX="$origin" \
  HOOK_BINARY_PATH=/usr/local/bin/grasp-pre-receive HOOK_RELAY_URL="ws://host.docker.internal:$embedded" \
  RELAY_URLS= NOSTR_RELAYS= BRIDGE_TOKENS_ENABLED=false AUTH_ENABLED=false \
  "${flags[@]}" "$run/bridge" >"$run/bridge.log" 2>&1 & bridge_pid=$!
-if ! managed curl --retry 15 --retry-all-errors --retry-delay 1 --max-time 3 -fsS -H 'Accept: application/nostr+json' "$origin/" >"$run/nip11.json"; then
+if ! managed curl --retry 15 --retry-all-errors --retry-delay 1 --max-time 3 -fsS -H 'Accept: application/nostr+json' "http://127.0.0.1:$public/" >"$run/nip11.json"; then
  tail -30 "$run/bridge.log" >&2; exit 2
 fi
 python3 - "$run/nip11.json" "$profiles" <<'PY'
@@ -159,6 +192,53 @@ expected = {'GRASP-01'} | ({'GRASP-'+p for p in sys.argv[2].split(',') if p != '
 if advertised != expected:
     raise SystemExit('unexpected advertised profiles: %s (expected %s)' % (sorted(advertised), sorted(expected)))
 PY
+if [[ $mode == ngit ]]; then
+ if has 02; then
+  python3 "$run/child.py" sandbox-exec -f "$run/bridge.sb" "$run/ngit-fixture" serve "$embedded" "$run/provider-key" "$run/coordinator-key" >"$run/fixture.log" 2>&1 &
+  fixture_pid=$!
+ fi
+ rc=0
+ managed env -i PATH="$PATH" HOME="$run" bash "$repo/scripts/ngit-e2e-local.sh" --client "$run" "$reference" "$public" "$tls" "$profiles" || rc=$?
+ if [[ -s $run/client/pr-root && -x $run/ngit-fixture ]]; then
+  native_rc=0
+  (set -e
+   repo_api=$(curl -fsS -H "Authorization: token $token" "http://127.0.0.1:$base/api/v1/repos/search?q=w13-local" | python3 -c 'import json,sys; d=json.load(sys.stdin)["data"]; assert len(d)==1; print(d[0]["full_name"])') || exit 1
+   curl -fsS -H "Authorization: token $token" "http://127.0.0.1:$base/api/v1/repos/$repo_api/pulls?state=all" >"$run/native-pulls.json" || exit 1
+   roots=()
+   while IFS= read -r nevent; do
+    native_root=$("$run/ngit-fixture" event-id "$nevent") || exit 1
+    roots+=("$native_root")
+   done <"$run/client/pr-root"
+   checks=0
+   python3 - "$run/native-pulls.json" "$run/client/pr-tip" "${roots[@]}" <<'PY' || checks=1
+import json, pathlib, sys
+r = {p['head']['label']: (p['number'], p['head']['sha']) for p in json.load(open(sys.argv[1]))}
+print('native PR heads:', r)
+tips = pathlib.Path(sys.argv[2]).read_text().splitlines()
+if len(tips) != len(sys.argv[3:]) or not all(r.get('grasp-reflected/' + root, (None, None))[1] == tip for root, tip in zip(sys.argv[3:], tips)):
+    raise SystemExit('one or more PR roots have no matching native pull request at the expected commit')
+PY
+   read -r commit <"$run/client/commit" || exit 1
+   IFS= read -r pr_tip <"$run/client/pr-tip" || exit 1
+   for oid in "$commit" "$pr_tip"; do
+    curl -fsS -H "Authorization: token $token" "http://127.0.0.1:$base/api/v1/repos/$repo_api/commits/$oid/statuses" | python3 -c 'import json,sys; s=json.load(sys.stdin); print("native statuses for", sys.argv[1], [(x["context"], x["status"]) for x in s]); assert any(x["status"]=="success" and x["context"].endswith("/.grasp/nix/workflows/disposable.yaml") for x in s)' "$oid" || checks=1
+   done
+   exit "$checks"
+  ) || native_rc=$?
+  echo "native Gitea verification exit=$native_rc"
+  if (( native_rc != 0 && rc == 0 )); then rc=$native_rc; fi
+ fi
+ if (( rc != 0 )) || grep -q 'create native pull request: gitea API status=500' "$run/bridge.log"; then
+  echo 'native PR diagnostic (before cleanup)' >&2
+  grep 'create native pull request: gitea API status=500' "$run/bridge.log" | tail -12 >&2 || :
+  tail -35 "$run/bridge.log" >&2
+  docker logs "$forge" 2>&1 | grep -E 'base ref:|Permission Denied:|POST /api/v1/repos/[^ ]+/pulls' | tail -12 >&2 || :
+  curl -fsS -H "Authorization: token $token" "http://127.0.0.1:$base/api/v1/repos/search?q=w13-local" | python3 -c 'import json,sys; print([{k:r.get(k) for k in ("full_name", "empty", "mirror", "private", "archived", "permissions", "default_branch")} for r in json.load(sys.stdin)["data"]])' >&2 || :
+  docker exec -u git "$forge" sh -c 'for p in /data/git/repositories/*/w13-local.git; do git --git-dir "$p" for-each-ref refs/heads; done' >&2 || :
+ fi
+ if [[ -f $run/fixture.log ]]; then cat "$run/fixture.log" >&2; fi
+ exit "$rc"
+fi
 cmd=("$run/cargo/debug/grasp-audit" audit --service "$origin" --spec all --mode isolated --local --nsec-file "$run/audit-key" --json)
 printf '%q ' "${cmd[@]}" >&2; echo >&2
 rc=0

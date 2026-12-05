@@ -8,13 +8,21 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
 	"fiatjaf.com/nostr"
+	"fiatjaf.com/nostr/nip19"
 	"fiatjaf.com/nostr/nip34"
+	"github.com/sharegap/grasp-gitea/internal/api"
 	"github.com/sharegap/grasp-gitea/internal/auth"
+	"github.com/sharegap/grasp-gitea/internal/config"
+	"github.com/sharegap/grasp-gitea/internal/hooks"
+	"github.com/sharegap/grasp-gitea/internal/nostrauthz"
+	"github.com/sharegap/grasp-gitea/internal/store"
 )
 
 func TestHeldPRTipCheck(t *testing.T) {
@@ -196,6 +204,106 @@ func TestValidateRefAgainstState(t *testing.T) {
 
 	if ok, _ := validateRefAgainstState("refs/heads/dev", "abc123", state); ok {
 		t.Fatalf("expected unknown branch to fail")
+	}
+}
+
+func TestInstalledNativePullHookUsesOnlyDedicatedSocketAndChecksPlacement(t *testing.T) {
+	ctx := t.Context()
+	root := t.TempDir()
+	binary := filepath.Join(root, "grasp-pre-receive")
+	if output, err := exec.CommandContext(ctx, "go", "build", "-o", binary, ".").CombinedOutput(); err != nil {
+		t.Fatalf("build hook: %v %s", err, output)
+	}
+	token := filepath.Join(root, "token")
+	if err := os.WriteFile(token, []byte("hook-token"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	sockets, err := os.MkdirTemp("/tmp", "grasp-hook-test.")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(sockets)
+	socket := filepath.Join(sockets, "s")
+	listener, err := net.Listen("unix", socket)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	db, err := store.Open(filepath.Join(root, "state.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	pk := nostr.Generate().Public()
+	npub := nip19.EncodeNpub(pk)
+	mapping := store.Mapping{Npub: npub, Pubkey: pk.Hex(), RepoID: "test", Owner: "owner", RepoName: "physical", GiteaRepoID: 42, HookInstalled: true}
+	if err := db.UpsertMapping(ctx, mapping); err != nil {
+		t.Fatal(err)
+	}
+	srv := api.New(config.Config{AdminAPIToken: "hook-token"}, nil, nil, db, nil)
+	srv.SetStateProposal(func(context.Context, nostrauthz.RepositoryCoordinate) (*nostr.Event, error) { return nil, nil })
+	httpServer := &http.Server{Handler: srv.GitHookHandler()}
+	done := make(chan struct{})
+	go func() { defer close(done); _ = httpServer.Serve(listener) }()
+	defer func() { _ = httpServer.Close(); <-done }()
+	src := filepath.Join(root, "src")
+	dst := filepath.Join(root, "owner", "physical.git")
+	git := func(args ...string) ([]byte, error) {
+		cmd := exec.CommandContext(ctx, "git", args...)
+		cmd.Env = []string{"PATH=" + os.Getenv("PATH"), "HOME=" + root, "GIT_CONFIG_NOSYSTEM=1", "GRASP_GIT_HOOK_SOCKET=" + socket, "GRASP_HOOK_ADMIN_URL=http://127.0.0.1:1", "GRASP_HOOK_ADMIN_TOKEN_FILE=" + token, "GITEA_INTERNAL_PUSH=true", "SSH_ORIGINAL_COMMAND=gitea-internal"}
+		return cmd.CombinedOutput()
+	}
+	must := func(args ...string) {
+		t.Helper()
+		if output, err := git(args...); err != nil {
+			t.Fatalf("git %v: %v %s", args, err, output)
+		}
+	}
+	must("init", src)
+	must("-C", src, "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "--allow-empty", "-m", "fixture")
+	must("init", "--bare", dst)
+	installer := hooks.NewInstaller(root, binary, "ws://127.0.0.1:1")
+	if err := installer.InstallAt("owner", "physical", npub, "test"); err != nil {
+		t.Fatal(err)
+	}
+	if o, e := git("-C", src, "push", dst, "HEAD:refs/pull/1/head"); e == nil || !strings.Contains(string(o), "pre-receive hook declined") {
+		t.Fatalf("legacy hook: %v %s", e, o)
+	}
+	installer.SetHeldPRLookup(true)
+	if err := installer.InstallAt("owner", "physical", npub, "test"); err != nil {
+		t.Fatal(err)
+	}
+	must("-C", src, "push", dst, "HEAD:refs/pull/1/head")
+	if err := db.SetHookInstalled(ctx, npub, "test", false); err != nil {
+		t.Fatal(err)
+	}
+	if o, e := git("-C", src, "push", dst, "HEAD:refs/pull/2/head"); e == nil || !strings.Contains(string(o), "not writable") {
+		t.Fatalf("denied placement: %v %s", e, o)
+	}
+}
+
+func TestNativePullHeadRequiresGiteaInternalSingleCommitUpdate(t *testing.T) {
+	good := pushUpdate{refName: "refs/pull/1/head", newSHA: strings.Repeat("a", 40)}
+	if !nativePullHeadUpdate(true, "true", "gitea-internal", []pushUpdate{good}) {
+		t.Fatal("Gitea-generated native pull head was denied")
+	}
+	if nativePullHeadUpdate(true, "", "gitea-internal", []pushUpdate{good}) || nativePullHeadUpdate(true, "true", "git-receive-pack", []pushUpdate{good}) ||
+		nativePullHeadUpdate(true, "true", "gitea-internal", []pushUpdate{good, good}) {
+		t.Fatal("accepted untrusted or mixed update")
+	}
+	if nativePullHeadUpdate(false, "true", "gitea-internal", []pushUpdate{good}) {
+		t.Fatal("parity-off hook accepted an internal PR head")
+	}
+	if err := evaluatePushUpdates([]pushUpdate{good}, &nip34.RepositoryState{}, nil); err == nil {
+		t.Fatal("client was allowed to push Gitea's internal ref")
+	}
+	for _, ref := range []string{"refs/heads/main", "refs/pull/1/merge", "refs/pull/01/head", "refs/pull/0/head", "refs/pull/x/head"} {
+		if nativePullHeadUpdate(true, "true", "gitea-internal", []pushUpdate{{refName: ref, newSHA: good.newSHA}}) {
+			t.Fatalf("accepted unsupported ref %s", ref)
+		}
+	}
+	if nativePullHeadUpdate(true, "true", "gitea-internal", []pushUpdate{{refName: good.refName, newSHA: zeroSHA}}) {
+		t.Fatal("allowed deletion")
 	}
 }
 

@@ -425,7 +425,7 @@ func main() {
 		os.Exit(1)
 	}
 
-	giteaClient := gitea.NewClient(cfg.GiteaURL, cfg.GiteaAdminToken).WithAdminUser(cfg.GiteaAdminUser)
+	giteaClient := gitea.NewClient(cfg.GiteaURL, cfg.GiteaAdminToken).WithAdminUser(cfg.GiteaAdminUser).WithNativePullRepairState(st)
 	hookRelayURL := cfg.HookRelayURL
 	if cfg.GRASP08Enabled {
 		hookRelayURL = "http://" + cfg.Listen
@@ -1127,12 +1127,14 @@ func main() {
 		consume("hive-ci", admission.HostedContributorConsumer(func(ctx context.Context, item repoadmission.FeedItem) error {
 			return runActTrigger(ctx, parityActOwnsTriggers(cfg), nil, func(ctx context.Context) error { return handleAcceptedHiveCI(ctx, st, hiveRunner, item) })
 		}))
-		consume("reflector", admission.HostedContributorConsumer(func(ctx context.Context, item repoadmission.FeedItem) error {
+		reflect := admission.HostedContributorConsumer(func(ctx context.Context, item repoadmission.FeedItem) error {
 			if !item.Visible {
 				return nil
 			}
 			return reflectorSvc.HandleAcceptedEvent(ctx, &item.Event, item.SourceRelay, item.Coordinate)
-		}))
+		})
+		// Always drain deferred reflector work, even after disabling hydration.
+		admissionDone.Go(func() { admission.RunRepositoryConsumer(ctx, "reflector", logger, reflect) })
 		if hydrator != nil {
 			consume("git-hydration", hydrator.Accept)
 		}

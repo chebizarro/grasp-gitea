@@ -12,6 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -52,6 +53,8 @@ type Store interface {
 }
 
 type GiteaClient interface {
+	ReconcilePullRepository(ctx context.Context, owner, repo string, id int64, beforeRepair func() error) error
+	RecoverNativePull(ctx context.Context, owner, repo string, id int64, head, base string, conflict *gitea.HTTPError) (gitea.PullRequest, error)
 	CreateIssue(ctx context.Context, owner string, repo string, title string, body string) (gitea.Issue, error)
 	CreateIssueComment(ctx context.Context, owner string, repo string, index int64, body string) (gitea.IssueComment, error)
 	SetIssueState(ctx context.Context, owner string, repo string, index int64, state string) (gitea.Issue, error)
@@ -66,7 +69,7 @@ type PatchRejectionPublisher interface {
 
 // Reflector reflects verified Nostr collaboration events into Gitea.
 type Reflector struct {
-	parityGitGate           func(context.Context, nostr.Event, store.Mapping, func() error) (bool, error)
+	parityGitGate           func(context.Context, nostr.Event, store.Mapping, func(func() error) error) (bool, error)
 	store                   Store
 	gitea                   GiteaClient
 	repositoriesDir         string
@@ -90,7 +93,7 @@ func New(st Store, g GiteaClient, repositoriesDir string, logger *slog.Logger) *
 	}
 }
 
-func (r *Reflector) SetParityGitGate(gate func(context.Context, nostr.Event, store.Mapping, func() error) (bool, error)) {
+func (r *Reflector) SetParityGitGate(gate func(context.Context, nostr.Event, store.Mapping, func(func() error) error) (bool, error)) {
 	r.parityGitGate = gate
 }
 
@@ -538,32 +541,42 @@ func (r *Reflector) reflectPatch(ctx context.Context, mapping store.Mapping, ev 
 		return r.recordPatchOnly(ctx, mapping, ev, tip)
 	}
 
-	repoPath := filepath.Join(r.repositoriesDir, mapping.Owner, mapping.RepoName+".git")
 	if r.parityGitGate != nil {
+		owner, name := mapping.PhysicalRepositoryNames()
+		repoPath := filepath.Join(r.repositoriesDir, owner, name+".git")
 		branch := nostrstate.ReflectedBranchPrefix + ev.ID.Hex()
-		var base string
-		applied, err := r.parityGitGate(ctx, *ev, mapping, func() error {
-			var err error
-			base, err = resolveBaseBranch(ctx, repoPath)
+		var reflected bool
+		applied, err := r.parityGitGate(ctx, *ev, mapping, func(recheck func() error) error {
+			base, err := resolveBaseBranch(ctx, repoPath)
 			if err != nil {
 				return err
 			}
 			if validSHA.MatchString(tip) {
-				return setLocalPRHead(ctx, repoPath, branch, tip, false)
-			}
-			if ev.Kind != relay.KindPatch || !looksLikeFormatPatch(ev.Content) {
+				err = setLocalPRHead(ctx, repoPath, branch, tip, false)
+			} else if ev.Kind != relay.KindPatch || !looksLikeFormatPatch(ev.Content) {
 				return errLocalPRCommit
+			} else {
+				err = applyPatchContentBranch(ctx, repoPath, base, branch, ev.Content)
 			}
-			return applyPatchContentBranch(ctx, repoPath, base, branch, ev.Content)
+			if err != nil {
+				return err
+			}
+			reflected, err = r.createReflectedPR(ctx, mapping, ev, tip, branch, base, recheck)
+			return err
 		})
+		if errors.Is(err, gitea.ErrNativePullUnavailable) {
+			r.logger.Warn("reflector: skipping native pull request", "event", ev.ID.Hex(), "repo_id", mapping.GiteaRepoID, "error", err)
+			return r.recordPatchOnly(ctx, mapping, ev, tip)
+		}
 		if errors.Is(err, errLocalPRCommit) && ev.Kind == relay.KindPatch {
 			return r.recordPatchOnly(ctx, mapping, ev, tip)
 		}
 		if err != nil || !applied {
 			return false, err
 		}
-		return r.createReflectedPR(ctx, mapping, ev, tip, branch, base)
+		return reflected, nil
 	}
+	repoPath := filepath.Join(r.repositoriesDir, mapping.Owner, mapping.RepoName+".git")
 	branch := patchBranchNameForRepo(ctx, repoPath, ev)
 	base, err := resolveBaseBranch(ctx, repoPath)
 	if err != nil {
@@ -587,13 +600,38 @@ func (r *Reflector) reflectPatch(ctx context.Context, mapping store.Mapping, ev 
 		}
 	}
 
-	return r.createReflectedPR(ctx, mapping, ev, tip, branch, base)
+	return r.createReflectedPR(ctx, mapping, ev, tip, branch, base, nil)
 }
 
-func (r *Reflector) createReflectedPR(ctx context.Context, mapping store.Mapping, ev *nostr.Event, tip, branch, base string) (bool, error) {
+func (r *Reflector) createReflectedPR(ctx context.Context, mapping store.Mapping, ev *nostr.Event, tip, branch, base string, recheck func() error) (bool, error) {
+	if recheck != nil {
+		if err := recheck(); err != nil {
+			return false, err
+		}
+		if err := r.gitea.ReconcilePullRepository(ctx, mapping.Owner, mapping.RepoName, mapping.GiteaRepoID, recheck); err != nil {
+			return false, fmt.Errorf("reconcile native pull repository: %w", err)
+		}
+		if err := recheck(); err != nil {
+			return false, err
+		}
+	}
 	title := patchTitle(ev)
 	body := patchBody(ev)
 	pr, err := r.gitea.CreatePullRequest(ctx, mapping.Owner, mapping.RepoName, branch, base, title, body)
+	if err != nil && recheck != nil {
+		var httpErr *gitea.HTTPError
+		if errors.As(err, &httpErr) {
+			switch httpErr.StatusCode {
+			case http.StatusConflict:
+				pr, err = r.gitea.RecoverNativePull(ctx, mapping.Owner, mapping.RepoName, mapping.GiteaRepoID, branch, base, httpErr)
+			case http.StatusForbidden, http.StatusUnprocessableEntity, http.StatusLocked:
+				return false, fmt.Errorf("%w: create returned HTTP %d", gitea.ErrNativePullUnavailable, httpErr.StatusCode)
+			}
+		}
+		if err != nil {
+			return false, fmt.Errorf("create native pull request: %w", err)
+		}
+	}
 	if err != nil {
 		r.logger.Warn("reflector: failed to create Gitea PR for patch; rejecting patch", "event", ev.ID.Hex(), "branch", branch, "base", base, "error", err)
 		return r.recordPatchRejection(ctx, mapping, ev, tip, "create pull request failed: "+err.Error())
@@ -659,8 +697,9 @@ func (r *Reflector) reflectPRUpdate(ctx context.Context, mapping store.Mapping, 
 		return false, nil
 	}
 	if r.parityGitGate != nil {
-		path := filepath.Join(r.repositoriesDir, mapping.Owner, mapping.RepoName+".git")
-		applied, err := r.parityGitGate(ctx, *ev, mapping, func() error { return setLocalPRHead(ctx, path, root.HeadBranch, tip, true) })
+		owner, name := mapping.PhysicalRepositoryNames()
+		path := filepath.Join(r.repositoriesDir, owner, name+".git")
+		applied, err := r.parityGitGate(ctx, *ev, mapping, func(func() error) error { return setLocalPRHead(ctx, path, root.HeadBranch, tip, true) })
 		if err != nil || !applied {
 			return false, err
 		}

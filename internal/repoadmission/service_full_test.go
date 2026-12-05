@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"sync"
@@ -170,6 +171,59 @@ func TestAdmissionCrashRecovery(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestRepositoryConsumerDefersOneCoordinateAndRetainsOrder(t *testing.T) {
+	ctx := t.Context()
+	db, raw := openAdmission(t, t.TempDir())
+	defer db.Close()
+	defer raw.Close()
+	svc := New(db, raw, acceptedCoordinate, nil)
+	first := signed(t, 30617, 100, 1, nostr.Tag{"d", "stuck"})
+	later := signed(t, 30617, 101, 1, nostr.Tag{"d", "stuck"})
+	other := signed(t, 30617, 102, 2, nostr.Tag{"d", "other"})
+	submit(t, svc, first, true)
+	// Use a different addressable kind on the same coordinate without
+	// replacing the first event (the accepted-coordinate policy keys by d).
+	later.Kind = 30618
+	var k nostr.SecretKey
+	k[31] = 1
+	if err := later.Sign(k); err != nil {
+		t.Fatal(err)
+	}
+	submit(t, svc, later, true)
+	submit(t, svc, other, true)
+	var order []string
+	fail := true
+	handle := func(_ context.Context, item FeedItem) error {
+		order = append(order, item.EventID)
+		if fail && item.EventID == first.ID.Hex() {
+			return errors.New("temporary backend failure")
+		}
+		return nil
+	}
+	base := time.Now()
+	for _, now := range []time.Time{base, base, base.Add(3 * time.Second)} {
+		// The fresh turn must take the unrelated row even when a retry is due.
+		if _, err := svc.consumeRepository(ctx, "test-reflector", now, false, slog.Default(), handle); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if len(order) != 2 || order[0] != first.ID.Hex() || order[1] != other.ID.Hex() {
+		t.Fatalf("blocked another coordinate or reordered work: %v", order)
+	}
+	// A fresh service has no in-memory queue to recover; the deferred cursor
+	// and per-repository order were committed to SQLite.
+	svc = New(db, raw, acceptedCoordinate, nil)
+	fail = false
+	for range 2 {
+		if _, err := svc.consumeRepository(ctx, "test-reflector", base.Add(3*time.Second), true, slog.Default(), handle); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if len(order) != 4 || order[2] != first.ID.Hex() || order[3] != later.ID.Hex() {
+		t.Fatalf("durable replay order: %v", order)
 	}
 }
 

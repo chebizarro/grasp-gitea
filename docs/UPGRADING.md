@@ -4,17 +4,75 @@ Breaking and behaviour-changing updates, newest first.
 
 ---
 
-## Embedded relay deletion advertisement corrected
+## NIP-C1 act and secret sealing
+
+For parity act, configure `GRASP_CI_ACT_EXECUTOR_FILE` with an absolute path
+to an owner-only, regular executor manifest. The legacy `HIVE_CI_*` settings
+do not configure this executor. Drain legacy jobs first; enabling parity act
+is a bridge-wide choice with no fallback to legacy act or remote Loom.
+See the [executor deployment guide](deploy/grasp-parity.md#parity-act-executor-manifest).
+
+Bind `WORKFLOW_SECRETS_DECRYPTION_BUNKER` before provisioning secret values.
+Private CI only accepts established connections on the explicit
+`GRASP_PRIVATE_CI_BUNKER_RELAYS` allowlist (protected `wss://` GRASP-08 relays);
+new pairing in private mode is refused. Binding existing values reseals the
+live frontier, not historical storage. Rotate secrets accepted before binding;
+old DB copies, WAL, snapshots, PostgreSQL old tuples, replicas and backups are
+not erased by the upgrade. PR-bound runs still cannot receive secrets.
+
+---
+
+## GRASP parity upgrade
+
+### Changes even with parity switches off
 
 With `GRASP_LIFECYCLE_ENABLED` off, the relay still rejects kind 5 and kind 62
 and now advertises neither NIP-09 nor NIP-62. Older releases incorrectly
 advertised NIP-09 even though they rejected kind 5. A relay advertises these
 NIPs only while it enforces lifecycle requests, not in disrespector mode.
 
-Lifecycle requires guarded full-proxy ingress (`GITEA_FULL_PROXY_ENABLED=true`).
-Do not expose direct Gitea HTTP or API ingress to repository clients. Direct
-SSH access must be closed or routed through a path that honours parked state.
-The bridge cannot verify SSH exposure; this is an operator obligation.
+The public relay root now provides wildcard CORS and handles `OPTIONS` with
+`204`; preserve the bridge's headers at the edge, rather than injecting a
+second set. This does not open cross-origin access to private repository data.
+
+Upgrade the installed `grasp-pre-receive` binary with the bridge. The hook
+checks signed state by repository coordinate, not merely by claimed signer;
+it rejects wrong tips and unsupported ref namespaces and fails closed on
+lookup errors. Guarded profiles use authenticated hook lookups. Keep the hook
+endpoint and token internal; never pass an allow-on-error wrapper around it.
+
+### Storage trust profile
+
+Back up the bridge database, relay store and Gitea repositories before the
+upgrade. The bridge binds repository state to the public or private profile;
+the embedded relay writes a `grasp-trust-profile` marker under
+`EMBEDDED_RELAY_DB`. A public boot adopts unmarked existing public storage.
+Private mode requires fresh private storage, including an isolated Gitea
+backend. Do not toggle profile on populated data, share a database or relay
+store across profiles, or edit/delete the marker to force a boot.
+
+### Guarded profiles
+
+Archive (GRASP-05), private (GRASP-08) and lifecycle all require GRASP-02, the
+full embedded build, and guarded full-proxy ingress
+(`GITEA_FULL_PROXY_ENABLED=true`). Follow the
+[full-proxy cutover runbook](fullproxy-cutover-runbook.md) and
+[parity deployment guide](deploy/grasp-parity.md). Close direct Gitea HTTP/API
+and SSH ingress to untrusted clients; the bridge cannot verify SSH exposure.
+Upgrade and configure the authenticated hook path with the full-proxy ingress.
+
+- **Archive:** configure a bounded admission scope; use `GRASP05_ENABLED`,
+  not the inert `GRASP05_ARCHIVE_MODE`. Read-only archives are marked archived
+  in Gitea; proxy and hook checks protect the associated paths too.
+- **Private:** use loopback-only `LISTEN` and HTTP `GITEA_URL` with explicit
+  ports, an HTTPS origin and matching `GRASP_RELAY_URL`, a dedicated
+  `GIT_BACKEND_USER`/`GIT_BACKEND_PASSWORD` distinct from the Gitea admin,
+  `GRASP_EDGE_SHARED_SECRET`, `ADMIN_API_TOKEN`, and explicit members.
+  Disable GRASP-06, external Blossom retention, remote bridge signing and
+  remote executors. Serve only the protected TLS edge to clients.
+- **Lifecycle:** ensure every route observes parked-repository visibility
+  (including alternate Git paths, LFS and attachments). Disrespector mode is
+  not enforcement. Do not enable lifecycle on an ingress that bypasses it.
 
 The deletion-request retention windows use the reference defaults as fixed
 values: 30 days served plus 180 days unserved for unused requests, and 270 days
