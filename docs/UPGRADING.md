@@ -13,6 +13,8 @@ is a bridge-wide choice with no fallback to legacy act or remote Loom.
 See the [executor deployment guide](deploy/grasp-parity.md#parity-act-executor-manifest).
 
 Bind `WORKFLOW_SECRETS_DECRYPTION_BUNKER` before provisioning secret values.
+This is a reserved repository CI secret name, set through a NIP-C1 secret
+update for the repository; it is not a bridge environment variable.
 Private CI only accepts established connections on the explicit
 `GRASP_PRIVATE_CI_BUNKER_RELAYS` allowlist (protected `wss://` GRASP-08 relays);
 new pairing in private mode is refused. Binding existing values reseals the
@@ -25,6 +27,19 @@ not erased by the upgrade. PR-bound runs still cannot receive secrets.
 ## GRASP parity upgrade
 
 ### Changes even with parity switches off
+
+If `GRASP_CONFIG_PATH` already exists, it keeps overriding `RELAY_URLS`,
+`EMBEDDED_RELAY`, `GITEA_FULL_PROXY_ENABLED`, `CI_TRIGGER_REPOS` and the other
+seeded policy values listed in the README. Enabling a parity profile that
+needs the embedded relay or full proxy on an existing install therefore means
+updating the persisted policy (`PUT /admin/policy/embedded_relay`,
+`PUT /admin/policy/full_proxy`, or edit the file and send `SIGHUP`), not only
+the environment.
+
+With `GRASP02_ENABLED=true` the embedded relay now answers NIP-77 negentropy
+itself and lists 77 in NIP-11. Behind a reverse proxy, list the proxy in
+`NIP46_TRUSTED_PROXY_CIDRS`, or every client shares one per-client session
+limit.
 
 With `GRASP_LIFECYCLE_ENABLED` off, the relay still rejects kind 5 and kind 62
 and now advertises neither NIP-09 nor NIP-62. Older releases incorrectly
@@ -54,8 +69,10 @@ store across profiles, or edit/delete the marker to force a boot.
 ### Guarded profiles
 
 Archive (GRASP-05), private (GRASP-08) and lifecycle all require GRASP-02, the
-full embedded build, and guarded full-proxy ingress
-(`GITEA_FULL_PROXY_ENABLED=true`). Follow the
+full embedded build (`make build-full`, `EMBEDDED_RELAY=true`),
+`GRASP_SERVICE_SIGNER_FILE`, and guarded full-proxy ingress
+(`GITEA_FULL_PROXY_ENABLED=true`). The bridge refuses to start without the
+setting; it cannot check that nginx and Gitea are actually deployed that way. Follow the
 [full-proxy cutover runbook](fullproxy-cutover-runbook.md) and
 [parity deployment guide](deploy/grasp-parity.md). Close direct Gitea HTTP/API
 and SSH ingress to untrusted clients; the bridge cannot verify SSH exposure.

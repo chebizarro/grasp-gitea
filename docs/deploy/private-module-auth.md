@@ -1,12 +1,15 @@
 # Building grasp-gitea with private-module authentication
 
-`go.mod` pulls two private modules from the sharegap forge:
+`go.mod` pulls two modules from the sharegap forge:
 
 - `git.sharegap.net/cascadia/cascadia-go`
 - `git.sharegap.net/cascadia/cascadia-nips/generated/go`
 
-A clean-host `docker build` cannot fetch these anonymously — `go mod download`
-returns `403 Forbidden`. This document is the reproducible auth recipe for
+On 2026-12-05, `cascadia-go` could be read anonymously, but `cascadia-nips`
+could not. A clean-host `docker build` therefore still needs a credential.
+The same applies to a local `go build`: set `GOPRIVATE=git.sharegap.net/*`
+and configure a Git credential (for example `git credential-store`) for
+`https://git.sharegap.net`. This document is the reproducible auth recipe for
 Track B / operator rebuilds (the incident that filed
 `grasp-gitea-clean-edge-build-private-module-auth-20260906`).
 

@@ -1,16 +1,22 @@
 # Agent Instructions
 
-This project uses **bd** (beads) for issue tracking. Run `bd onboard` to get started.
+This project uses **bd** (beads) for issue tracking. Run `bd prime` for workflow context.
 
 ## Quick Reference
 
 ```bash
 bd ready              # Find available work
 bd show <id>          # View issue details
-bd update <id> --status in_progress  # Claim work
+bd update <id> --claim  # Claim work
 bd close <id>         # Complete work
-bd sync               # Sync with git
 ```
+
+There is no `bd sync` command in the installed `bd` (1.0.3). Issue data reaches
+Git through `.beads/issues.jsonl`, which `bd` exports and `git add`s
+automatically after changes (`export.auto`, `export.git-add`). Commit it with
+your other changes. `bd dolt pull` and `bd dolt push` sync the Dolt database
+only when a Dolt remote is configured; check with `bd dolt remote list`. This
+checkout had no Dolt remote on 2026-12-05.
 
 ## Landing the Plane (Session Completion)
 
@@ -24,8 +30,10 @@ bd sync               # Sync with git
 4. **PUSH TO REMOTE** - This is MANDATORY:
    ```bash
    git pull --rebase
-   bd sync
+   bd dolt remote list   # if a remote is listed, also run: bd dolt pull
+   git add .beads/issues.jsonl && git commit -m "chore(beads): sync issues"   # only if it changed
    git push
+   bd dolt remote list   # if a remote is listed, also run: bd dolt push
    git status  # MUST show "up to date with origin"
    ```
 5. **Clean up** - Clear stashes, prune remote branches

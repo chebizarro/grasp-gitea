@@ -1,5 +1,10 @@
 # Phase 3 end-to-end checklist
 
+> **Historical, legacy topology.** This checklist covers the original sidecar
+> deployment (nginx fronts Gitea, external relay). For a current install start
+> at the [README](../README.md#install-and-run-default-configuration). It is kept
+> for that topology; corrections below are marked.
+
 > **Updated 2026-04-22:** Provisioned repos now use resolved owner names (NIP-05 local-part
 > or 39-char hex prefix), not raw `npub`. Adjust path expectations accordingly.
 > Use `GET /mappings` to discover the actual owner path for a provisioned repo.
@@ -28,7 +33,8 @@
 - Start bridge with:
   - `RELAY_URLS=ws://gastown-relay:3334`
   - `HOOK_RELAY_URL=ws://gastown-relay:3334`
-  - `ADMIN_API_TOKEN=<your-token>` (optional but recommended)
+  - `ADMIN_API_TOKEN=<your-token>` (required for `/mappings` below; without it
+    admin routes return `503`. Required at startup in production.)
 - Verify bridge health:
   - `curl http://localhost:8090/health`
 
@@ -39,7 +45,7 @@
 - Fetch the resolved owner from the bridge:
   - `curl -H "Authorization: Bearer <token>" http://localhost:8090/mappings`
 - Verify in gitea web UI that the resolved org/repo exists (may be NIP-05 name or hex prefix, NOT raw npub).
-- Verify hook exists at the resolved path:
+- Verify hook exists at the resolved path (`<GITEA_REPOSITORIES_PATH>/<owner>/<repo>.git/hooks/pre-receive`):
   - `/gitea-data/git/repositories/{resolved-owner}/{repo-id}.git/hooks/pre-receive`
 
 ## 5) push validation

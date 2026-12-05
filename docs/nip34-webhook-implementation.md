@@ -27,20 +27,24 @@ BRIDGE_NSEC=nsec1...
 # Required: HMAC secret shared with Gitea webhook
 GITEA_WEBHOOK_SECRET=your-secret-here
 
-# Optional: relay URLs to publish to
+# Relay URLs. Required unless EMBEDDED_RELAY=true (full build).
 RELAY_URLS=wss://relay1.example.com,wss://relay2.example.com
 
-# Optional: admin API bearer token for /signer/authorize and /outbound-events
+# Admin API bearer token for /signer/authorize and /outbound-events. Without it
+# those routes return 503. Required at startup in production.
 ADMIN_API_TOKEN=admin-secret
 
 # Optional but recommended: enables user-signed NIP-46 grants.
 # Must decode to exactly 32 bytes from base64 or hex.
 SIGNER_MASTER_KEY=base64-or-hex-32-byte-key
 
-# Optional: proactive state sync cadence and archive behavior
+# Optional: proactive state sync cadence (at most 1h)
 PROACTIVE_SYNC_INTERVAL=1h
-GRASP05_ARCHIVE_MODE=false
 ```
+
+`GRASP05_ARCHIVE_MODE` is a legacy setting with no effect; GRASP-05 archive is
+`GRASP05_ENABLED` (see `docs/deploy/grasp05-archive.md`). The bridge reads
+these values from its process environment; it does not load env files.
 
 When `SIGNER_MASTER_KEY` is empty, the persistent signer service is disabled and the bridge runs in legacy bridge-signed transition mode where applicable. This fallback is intentional for migration compatibility and should not be removed from code during documentation-only work.
 
@@ -105,7 +109,7 @@ Gitea Event → /webhook/gitea → HMAC Verification → Event Builder
                                                 publish to relays
 ```
 
-If `SIGNER_MASTER_KEY` is unset, signer/outbox user-signing is disabled and bridge-signed transition fallbacks remain in effect where implemented. If a contributor actor has not linked a signer while user-signing is enabled, their event is skipped and `unlinked_actor_skipped` is incremented; it is not later backfilled automatically.
+If `SIGNER_MASTER_KEY` is unset, signer/outbox user-signing is disabled and bridge-signed transition fallbacks remain in effect where implemented. If a contributor actor has not linked a signer while user-signing is enabled, their event is skipped and `unlinked_actor_skipped` is incremented. It is kept in a bounded pending queue and backfilled when that user links a NIP-46 signer.
 
 ## Supported webhook events
 
