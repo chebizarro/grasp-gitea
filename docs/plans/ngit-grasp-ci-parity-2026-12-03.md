@@ -65,6 +65,19 @@ Recorded as each work item landed. Earlier amendments are inline in sections 3.2
 - **`grasp-audit` does not pass yet.** First real runs (W6, `docs/reviews/grasp06-isolated-audit.md`): 27 pass, 46 fail, 1 skip with GRASP-02 and GRASP-06 on; 11, 52, 11 with every switch off. The dominant cause is that held events are released asynchronously after a push while the audit checks once after 200 ms. Tracked as W14, `phase1-b33.17`, which the final gate depends on.
 - **Not verified anywhere yet:** a deployed nginx and Gitea stack for archive, private and lifecycle enforcement; direct Gitea SSH isolation (an operator obligation the bridge cannot check); GRASP-02 on staging; shared-ledger Postgres with a configured DSN; a stock `ngit` client end to end.
 
+### 2.5 Decisions made during implementation (W9, W11, W13, W14, secret sealing)
+
+- **`grasp-audit` passes 72 of 74** with GRASP-02, GRASP-06 and lifecycle on (W14). The one failure, `close_subscription`, depends on live delivery for id-only filters, which the pinned khatru does not register and which NIP-01 only recommends; upstream `master` (`26892fc52a80`) behaves the same. Resolution chosen by the owner: ask the audit's author to test CLOSE with a non-id filter. The other non-pass applies only when GRASP-06 is off.
+- **Maintainer discovery announcements** that do not list this service are admitted in GRASP-02 mode, following the audit and the reference over the literal sentence in `grasp/01.md`. They confer no hosting, CI authority, membership or mailbox eligibility, and nothing new once their invitation is revoked; they are not proactively retracted, unlike the reference.
+- **Admission completes before a push is acknowledged**, so a held event is visible as soon as the push that satisfies it returns. Hook authority is bound to the exact coordinate and served over a private socket.
+- **Act runs through a bridge-side adapter**, one job or matrix cell per invocation of a pinned act in an operator-declared sandbox (`GRASP_CI_ACT_EXECUTOR_FILE`), because whole-workflow act output misreports per-job outcomes. No fork of act. Unsupported workflow features and job-scoped restart are refused with signed diagnostics. Contributor pull requests run only on the operator-selected hardware lane.
+- **Parity-mode remote act through Loom is not implemented**; `remote` and `both` are refused in parity mode and legacy Loom is unchanged. Follow-up `phase1-b33.18`.
+- **CI secret scopes bound to a bunker are stored sealed**; one unwrap per authorized run; unlock failure concludes the run `startup_failure`. Values stored before a binding remain readable from old database copies by anyone holding the storage key: bind first or rotate.
+- **Blossom pools refuse when full** and never evict, as the reference's baseline does (corrects section 4.4). A blob is deleted on the operator's server only when the keeper's journal proves it stored it and the accepted feed has been consumed past the last reference.
+- **Native Gitea pull requests**: Gitea's own internal write of `refs/pull/<n>/head` is exempt from the signed-state check, in parity hook mode only. A permanently refused reflection is recorded and skipped rather than retried.
+- **Server-role NIP-77 remains off**; an attempt to add validated support was not completed (`phase1-b33.15`).
+- **Release gate verdict** (`docs/reviews/parity-release-evidence.md`): (a) audit not met, 72 of 74; (b) stock `ngit` end to end passes locally, including CI status by commit and by pull-request root; (c) Nix equivalence not met, only wire compatibility through the pinned Rust parser; (d) act workflow locations met.
+
 ## 3. Current state
 
 ### 3.1 Flow and ownership
