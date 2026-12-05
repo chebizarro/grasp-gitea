@@ -204,8 +204,9 @@ func TestRepositoryConsumerDefersOneCoordinateAndRetainsOrder(t *testing.T) {
 		return nil
 	}
 	base := time.Now()
-	for range 3 {
-		if _, err := svc.consumeRepository(ctx, "test-reflector", base, slog.Default(), handle); err != nil {
+	for _, now := range []time.Time{base, base, base.Add(3 * time.Second)} {
+		// The fresh turn must take the unrelated row even when a retry is due.
+		if _, err := svc.consumeRepository(ctx, "test-reflector", now, false, slog.Default(), handle); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -217,7 +218,7 @@ func TestRepositoryConsumerDefersOneCoordinateAndRetainsOrder(t *testing.T) {
 	svc = New(db, raw, acceptedCoordinate, nil)
 	fail = false
 	for range 2 {
-		if _, err := svc.consumeRepository(ctx, "test-reflector", base.Add(3*time.Second), slog.Default(), handle); err != nil {
+		if _, err := svc.consumeRepository(ctx, "test-reflector", base.Add(3*time.Second), true, slog.Default(), handle); err != nil {
 			t.Fatal(err)
 		}
 	}

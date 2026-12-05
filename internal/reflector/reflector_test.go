@@ -8,6 +8,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
@@ -564,6 +565,51 @@ func TestNativePullRefusalAndPlacementRecheck(t *testing.T) {
 	}
 	if requests.Load() != 0 {
 		t.Fatalf("unexpected mutations: %d", requests.Load())
+	}
+}
+
+func TestNativePullConflictRecoversOnlyExactExistingPull(t *testing.T) {
+	for _, match := range []bool{true, false} {
+		t.Run(fmt.Sprintf("match=%v", match), func(t *testing.T) {
+			st, mapping, addr := newReflectorTestStore(t)
+			ev := signedEvent(t, nostr.Generate().Hex(), relay.KindPROpen, nostr.Tags{{"a", addr}}, "")
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+				switch req.Method + " " + req.URL.Path {
+				case "GET /api/v1/repositories/42":
+					fmt.Fprint(w, `{"id":42,"owner":{"username":"org1"},"name":"repo1"}`)
+				case "POST /api/v1/repos/org1/repo1/pulls":
+					w.WriteHeader(http.StatusConflict)
+					fmt.Fprint(w, `{"message":"pull request already exists for these targets [id: 52, issue_id: 3, head_repo_id: 42, base_repo_id: 42, head_branch: reflected, base_branch: main]"}`)
+				case "GET /api/v1/repos/org1/repo1/pulls/3":
+					id := 42
+					if !match {
+						id = 27
+					}
+					fmt.Fprintf(w, `{"number":3,"head":{"label":"reflected","ref":"refs/pull/3/head","repo_id":%d},"base":{"ref":"main","repo_id":42}}`, id)
+				default:
+					t.Errorf("unexpected request %s %s", req.Method, req.URL.Path)
+					http.NotFound(w, req)
+				}
+			}))
+			defer server.Close()
+			r := New(st, gitea.NewClient(server.URL, "tok"), "", nil)
+			ok, err := r.createReflectedPR(t.Context(), mapping, ev, "", "reflected", "main", func() error { return nil })
+			if !match {
+				if ok || err == nil || errors.Is(err, gitea.ErrNativePullUnavailable) {
+					t.Fatalf("mismatched conflict should defer: %v %v", ok, err)
+				}
+				if row, err := st.GetReflectedEvent(t.Context(), ev.ID.Hex()); err == nil {
+					t.Fatalf("linked mismatched PR: %+v", row)
+				}
+				return
+			}
+			if !ok || err != nil {
+				t.Fatalf("recover native pull: %v %v", ok, err)
+			}
+			if row, err := st.GetReflectedEvent(t.Context(), ev.ID.Hex()); err != nil || row.GiteaIndex != 3 {
+				t.Fatalf("missing native PR link: %+v %v", row, err)
+			}
+		})
 	}
 }
 

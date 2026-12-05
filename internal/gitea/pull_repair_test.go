@@ -66,3 +66,41 @@ func TestNativePullRepairOncePerObservedEmptyTransition(t *testing.T) {
 		t.Fatalf("second empty transition: %v %d", err, repair.Load())
 	}
 }
+
+func TestUncertainNativePullRepairIsNotRetriedOrMarkedPermanent(t *testing.T) {
+	ctx := t.Context()
+	st, err := store.Open(filepath.Join(t.TempDir(), "bridge.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	var repaired atomic.Bool
+	var attempts atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v1/repositories/42":
+			_ = json.NewEncoder(w).Encode(map[string]any{"id": 42, "owner": map[string]string{"username": "owner"}, "name": "repo", "empty": !repaired.Load()})
+		case "/owner/repo":
+			attempts.Add(1)
+			w.WriteHeader(http.StatusServiceUnavailable)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+	call := func() error {
+		return NewClient(server.URL, "token").WithNativePullRepairState(st).ReconcilePullRepository(ctx, "owner", "repo", 42, nil)
+	}
+	for range 3 {
+		if err := call(); err == nil || errors.Is(err, ErrNativePullUnavailable) {
+			t.Fatalf("uncertain repair must stay deferred: %v", err)
+		}
+	}
+	if attempts.Load() != 1 {
+		t.Fatalf("repair attempts: %d", attempts.Load())
+	}
+	repaired.Store(true)
+	if err := call(); err != nil {
+		t.Fatal(err)
+	}
+}

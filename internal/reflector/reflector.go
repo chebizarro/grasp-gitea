@@ -12,6 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -53,6 +54,7 @@ type Store interface {
 
 type GiteaClient interface {
 	ReconcilePullRepository(ctx context.Context, owner, repo string, id int64, beforeRepair func() error) error
+	RecoverNativePull(ctx context.Context, owner, repo string, id int64, head, base string, conflict *gitea.HTTPError) (gitea.PullRequest, error)
 	CreateIssue(ctx context.Context, owner string, repo string, title string, body string) (gitea.Issue, error)
 	CreateIssueComment(ctx context.Context, owner string, repo string, index int64, body string) (gitea.IssueComment, error)
 	SetIssueState(ctx context.Context, owner string, repo string, index int64, state string) (gitea.Issue, error)
@@ -616,14 +618,21 @@ func (r *Reflector) createReflectedPR(ctx context.Context, mapping store.Mapping
 	title := patchTitle(ev)
 	body := patchBody(ev)
 	pr, err := r.gitea.CreatePullRequest(ctx, mapping.Owner, mapping.RepoName, branch, base, title, body)
-	if err != nil {
-		if recheck != nil {
-			var httpErr *gitea.HTTPError
-			if errors.As(err, &httpErr) && (httpErr.StatusCode == 403 || httpErr.StatusCode == 404 || httpErr.StatusCode == 409 || httpErr.StatusCode == 422) {
+	if err != nil && recheck != nil {
+		var httpErr *gitea.HTTPError
+		if errors.As(err, &httpErr) {
+			switch httpErr.StatusCode {
+			case http.StatusConflict:
+				pr, err = r.gitea.RecoverNativePull(ctx, mapping.Owner, mapping.RepoName, mapping.GiteaRepoID, branch, base, httpErr)
+			case http.StatusForbidden, http.StatusUnprocessableEntity, http.StatusLocked:
 				return false, fmt.Errorf("%w: create returned HTTP %d", gitea.ErrNativePullUnavailable, httpErr.StatusCode)
 			}
+		}
+		if err != nil {
 			return false, fmt.Errorf("create native pull request: %w", err)
 		}
+	}
+	if err != nil {
 		r.logger.Warn("reflector: failed to create Gitea PR for patch; rejecting patch", "event", ev.ID.Hex(), "branch", branch, "base", base, "error", err)
 		return r.recordPatchRejection(ctx, mapping, ev, tip, "create pull request failed: "+err.Error())
 	}

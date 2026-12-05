@@ -35,13 +35,15 @@ func (s *SQLiteStore) ClaimNativePullRepair(ctx context.Context, id int64) (bool
 
 func (s *SQLiteStore) NativePullRepairRefused(ctx context.Context, id int64) (bool, error) {
 	var refused bool
-	err := s.db.QueryRowContext(ctx, `SELECT refused FROM repo_native_pull_repair WHERE gitea_repo_id=?`,id).Scan(&refused)
-	if err == sql.ErrNoRows { return false, nil }
-	return refused,err
+	err := s.db.QueryRowContext(ctx, `SELECT refused FROM repo_native_pull_repair WHERE gitea_repo_id=?`, id).Scan(&refused)
+	if err == sql.ErrNoRows {
+		return false, nil
+	}
+	return refused, err
 }
 
 func (s *SQLiteStore) RefuseNativePullRepair(ctx context.Context, id int64) error {
-	_,err:=s.db.ExecContext(ctx,`UPDATE repo_native_pull_repair SET refused=TRUE WHERE gitea_repo_id=?`,id)
+	_, err := s.db.ExecContext(ctx, `UPDATE repo_native_pull_repair SET refused=TRUE WHERE gitea_repo_id=?`, id)
 	return err
 }
 

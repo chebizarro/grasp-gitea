@@ -228,7 +228,9 @@ PY
   echo "native Gitea verification exit=$native_rc"
   if (( native_rc != 0 && rc == 0 )); then rc=$native_rc; fi
  fi
- if (( rc != 0 )); then
+ if (( rc != 0 )) || grep -q 'create native pull request: gitea API status=500' "$run/bridge.log"; then
+  echo 'native PR diagnostic (before cleanup)' >&2
+  grep 'create native pull request: gitea API status=500' "$run/bridge.log" | tail -12 >&2 || :
   tail -35 "$run/bridge.log" >&2
   docker logs "$forge" 2>&1 | grep -E 'base ref:|Permission Denied:|POST /api/v1/repos/[^ ]+/pulls' | tail -12 >&2 || :
   curl -fsS -H "Authorization: token $token" "http://127.0.0.1:$base/api/v1/repos/search?q=w13-local" | python3 -c 'import json,sys; print([{k:r.get(k) for k in ("full_name", "empty", "mirror", "private", "archived", "permissions", "default_branch")} for r in json.load(sys.stdin)["data"]])' >&2 || :

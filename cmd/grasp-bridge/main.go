@@ -1133,11 +1133,8 @@ func main() {
 			}
 			return reflectorSvc.HandleAcceptedEvent(ctx, &item.Event, item.SourceRelay, item.Coordinate)
 		})
-		if hydrator == nil {
-			consume("reflector", reflect)
-		} else {
-			admissionDone.Go(func() { admission.RunRepositoryConsumer(ctx, "reflector", logger, reflect) })
-		}
+		// Always drain deferred reflector work, even after disabling hydration.
+		admissionDone.Go(func() { admission.RunRepositoryConsumer(ctx, "reflector", logger, reflect) })
 		if hydrator != nil {
 			consume("git-hydration", hydrator.Accept)
 		}

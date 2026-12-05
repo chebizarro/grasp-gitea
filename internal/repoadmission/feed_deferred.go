@@ -58,8 +58,10 @@ func (s *Service) consumeRepository(ctx context.Context, name string, now time.T
 	}
 	var fresh store.AdmissionFeedItem
 	var freshErr error
-	if !retryTurn { fresh, freshErr = s.ledger.NextAdmissionFeed(ctx,name) }
-	if seq != 0 && !due.After(now) && (retryTurn || errors.Is(freshErr,sql.ErrNoRows)) {
+	if !retryTurn {
+		fresh, freshErr = s.ledger.NextAdmissionFeed(ctx, name)
+	}
+	if seq != 0 && !due.After(now) && (retryTurn || errors.Is(freshErr, sql.ErrNoRows)) {
 		row, err := s.ledger.AdmissionFeedAt(ctx, seq)
 		if err != nil {
 			return time.Time{}, err
@@ -74,8 +76,10 @@ func (s *Service) consumeRepository(ctx context.Context, name string, now time.T
 		}
 		return now, s.ledger.FinishDeferredAdmission(ctx, name, seq, retry, attempt+1)
 	}
-	if retryTurn { fresh,freshErr=s.ledger.NextAdmissionFeed(ctx,name) }
-	row,err:=fresh,freshErr
+	if retryTurn {
+		fresh, freshErr = s.ledger.NextAdmissionFeed(ctx, name)
+	}
+	row, err := fresh, freshErr
 	if errors.Is(err, sql.ErrNoRows) {
 		return due, nil
 	}
