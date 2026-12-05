@@ -1,0 +1,782 @@
+From bfb42f6038679bb7e25c73a16cac31f30ba7ec12 Mon Sep 17 00:00:00 2001
+From: Biz <chebizarro@gmail.com>
+Date: Sat, 5 Dec 2026 09:38:36 -0800
+Subject: [PATCH] khatru: fix data race between broadcasts and listener changes
+
+dispatcher.candidates() walks the listener index sets (byAuthor, byKind,
+fallbackTags, fallbackNothing) without any lock while an event is being
+broadcast, but addSubscription() and removeSubscription() modified those
+same sets in place. SliceSet.Slice() returns the set's backing array and
+Add/Remove shift its elements, so a broadcast running concurrently with a
+REQ, CLOSE or disconnect on any connection could skip listeners, deliver
+an event twice to the same listener, or read a set that had already been
+put back into setPool and handed to another kind or author. The race
+detector reports it as e.g. listener.go:86 (Add) vs listener.go:217
+(Slice).
+
+Treat stored sets as immutable instead: the writers, which are already
+serialized by Relay.clientsMutex, now build a modified copy and store it
+(through xsync's Compute for the per-author/per-kind maps and through an
+atomic.Value for the two fallback sets), so a broadcast keeps iterating a
+consistent snapshot. Sets are no longer pooled, since an old snapshot may
+still be in use by a broadcast.
+
+The broadcast path stays lock-free and allocation-free. Adding or
+removing a listener now copies the sets it touches, which is O(n) in the
+number of listeners sharing that author/kind/fallback set.
+
+The new tests drive real websocket connections against a relay while
+other goroutines call BroadcastEvent, one interleaving per test (new REQ,
+CLOSE, disconnect, REQ replacing a subscription id, and removal by id
+racing removal by connection), plus a delivery test checking that
+listeners open for the whole run get every matching event exactly once
+and that nothing is delivered after a removal was acknowledged.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ khatru/listener.go           |  86 +++---
+ khatru/listener_race_test.go | 562 +++++++++++++++++++++++++++++++++++
+ 2 files changed, 608 insertions(+), 40 deletions(-)
+ create mode 100644 khatru/listener_race_test.go
+
+diff --git a/khatru/listener.go b/khatru/listener.go
+index dac68fa..f306546 100644
+--- a/khatru/listener.go
++++ b/khatru/listener.go
+@@ -4,7 +4,7 @@ import (
+ 	"context"
+ 	"errors"
+ 	"iter"
+-	"sync"
++	"sync/atomic"
+ 
+ 	"fiatjaf.com/lib/set"
+ 	"fiatjaf.com/nostr"
+@@ -32,27 +32,45 @@ type subscription struct {
+ }
+ 
+ type dispatcher struct {
+-	serial          int
+-	subscriptions   *xsync.MapOf[int, subscription]
++	serial        int
++	subscriptions *xsync.MapOf[int, subscription]
++
++	// candidates() reads these sets without locks while events are being broadcast, so a set must
++	// never be modified once stored: addSubscription() and removeSubscription(), which are
++	// serialized by Relay.clientsMutex, store a modified copy instead (see setWith/setWithout).
+ 	byAuthor        *xsync.MapOf[nostr.PubKey, set.Set[int]]
+ 	byKind          *xsync.MapOf[nostr.Kind, set.Set[int]]
+-	fallbackTags    set.Set[int]
+-	fallbackNothing set.Set[int]
++	fallbackTags    atomic.Value // set.Set[int]
++	fallbackNothing atomic.Value // set.Set[int]
++}
++
++var emptySet = set.NewSliceSet[int]()
++
++// setWith returns a copy of s with ssid added, leaving s untouched
++func setWith(s set.Set[int], ssid int) set.Set[int] {
++	return s.Union(set.NewSliceSet(ssid))
++}
++
++// setWithout returns a copy of s without ssid, leaving s untouched
++func setWithout(s set.Set[int], ssid int) set.Set[int] {
++	if !s.Has(ssid) {
++		return s
++	}
++	return s.Difference(set.NewSliceSet(ssid))
+ }
+ 
+-var setPool = sync.Pool{
+-	New: func() any {
+-		return set.NewEmptySliceSetReusing[int](make([]int, 0, 10))
+-	},
++func loadSet(v *atomic.Value) set.Set[int] {
++	if s, ok := v.Load().(set.Set[int]); ok {
++		return s
++	}
++	return emptySet
+ }
+ 
+ func newDispatcher() dispatcher {
+ 	return dispatcher{
+-		subscriptions:   xsync.NewMapOf[int, subscription](),
+-		byAuthor:        xsync.NewMapOf[nostr.PubKey, set.Set[int]](),
+-		byKind:          xsync.NewMapOf[nostr.Kind, set.Set[int]](),
+-		fallbackTags:    setPool.Get().(set.Set[int]),
+-		fallbackNothing: setPool.Get().(set.Set[int]),
++		subscriptions: xsync.NewMapOf[int, subscription](),
++		byAuthor:      xsync.NewMapOf[nostr.PubKey, set.Set[int]](),
++		byKind:        xsync.NewMapOf[nostr.Kind, set.Set[int]](),
+ 	}
+ }
+ 
+@@ -68,10 +86,9 @@ func (d *dispatcher) addSubscription(sub subscription) int {
+ 		for _, author := range sub.filter.Authors {
+ 			d.byAuthor.Compute(author, func(s set.Set[int], loaded bool) (set.Set[int], bool) {
+ 				if !loaded {
+-					s = setPool.Get().(set.Set[int])
++					s = emptySet
+ 				}
+-				s.Add(ssid)
+-				return s, false
++				return setWith(s, ssid), false
+ 			})
+ 		}
+ 	}
+@@ -81,19 +98,18 @@ func (d *dispatcher) addSubscription(sub subscription) int {
+ 		for _, kind := range sub.filter.Kinds {
+ 			d.byKind.Compute(kind, func(s set.Set[int], loaded bool) (set.Set[int], bool) {
+ 				if !loaded {
+-					s = setPool.Get().(set.Set[int])
++					s = emptySet
+ 				}
+-				s.Add(ssid)
+-				return s, false
++				return setWith(s, ssid), false
+ 			})
+ 		}
+ 	}
+ 
+ 	if !indexed {
+ 		if sub.filter.Tags != nil {
+-			d.fallbackTags.Add(ssid)
++			d.fallbackTags.Store(setWith(loadSet(&d.fallbackTags), ssid))
+ 		} else {
+-			d.fallbackNothing.Add(ssid)
++			d.fallbackNothing.Store(setWith(loadSet(&d.fallbackNothing), ssid))
+ 		}
+ 	}
+ 
+@@ -115,13 +131,8 @@ func (d *dispatcher) removeSubscription(ssid int) nostr.Filter {
+ 					if !loaded {
+ 						return s, true
+ 					}
+-					s.Remove(ssid)
+-
+-					delete := s.Len() == 0
+-					if delete {
+-						setPool.Put(s)
+-					}
+-					return s, delete
++					s = setWithout(s, ssid)
++					return s, s.Len() == 0
+ 				})
+ 			}
+ 		}
+@@ -133,22 +144,17 @@ func (d *dispatcher) removeSubscription(ssid int) nostr.Filter {
+ 					if !loaded {
+ 						return s, true
+ 					}
+-					s.Remove(ssid)
+-
+-					delete := s.Len() == 0
+-					if delete {
+-						setPool.Put(s)
+-					}
+-					return s, delete
++					s = setWithout(s, ssid)
++					return s, s.Len() == 0
+ 				})
+ 			}
+ 		}
+ 
+ 		if !indexed {
+ 			if sub.filter.Tags != nil {
+-				d.fallbackTags.Remove(ssid)
++				d.fallbackTags.Store(setWithout(loadSet(&d.fallbackTags), ssid))
+ 			} else {
+-				d.fallbackNothing.Remove(ssid)
++				d.fallbackNothing.Store(setWithout(loadSet(&d.fallbackNothing), ssid))
+ 			}
+ 		}
+ 
+@@ -234,7 +240,7 @@ func (d *dispatcher) candidates(event nostr.Event) iter.Seq[subscription] {
+ 		}
+ 
+ 		if len(event.Tags) > 0 {
+-			for _, ssid := range d.fallbackTags.Slice() {
++			for _, ssid := range loadSet(&d.fallbackTags).Slice() {
+ 				sub, ok := d.subscriptions.Load(ssid)
+ 				if !ok {
+ 					continue
+@@ -248,7 +254,7 @@ func (d *dispatcher) candidates(event nostr.Event) iter.Seq[subscription] {
+ 			}
+ 		}
+ 
+-		for _, ssid := range d.fallbackNothing.Slice() {
++		for _, ssid := range loadSet(&d.fallbackNothing).Slice() {
+ 			sub, ok := d.subscriptions.Load(ssid)
+ 			if !ok {
+ 				continue
+diff --git a/khatru/listener_race_test.go b/khatru/listener_race_test.go
+new file mode 100644
+index 0000000..2e46d14
+--- /dev/null
++++ b/khatru/listener_race_test.go
+@@ -0,0 +1,562 @@
++package khatru
++
++import (
++	"encoding/binary"
++	"encoding/json"
++	"net/http/httptest"
++	"strconv"
++	"sync"
++	"sync/atomic"
++	"testing"
++	"time"
++
++	"fiatjaf.com/nostr"
++	"github.com/fasthttp/websocket"
++	"github.com/stretchr/testify/require"
++)
++
++// The tests in this file add, replace and remove listeners through real websocket connections
++// while other goroutines broadcast events, so `go test -race` can see every index mutation done by
++// addListener, removeListenerId and removeClientAndListeners against the lock-free reads done by
++// dispatcher.candidates() during a broadcast.
++//
++// Nothing here sleeps: a REQ is acknowledged by its EOSE (khatru only sends it after the listener
++// was added) and a removal is acknowledged by the OnListenerRemoved hook.
++
++const (
++	raceOps       = 40
++	raceKind      = nostr.Kind(1)
++	raceOtherKind = nostr.Kind(2)
++	raceSoloKind  = nostr.Kind(3) // only ever has short-lived listeners, so its index bucket keeps being deleted
++	freshKind     = nostr.Kind(4) // same, never broadcast
++	decoyKind     = nostr.Kind(7)
++	flushKind     = nostr.Kind(20001)
++)
++
++var (
++	raceAuthor      = nostr.MustPubKeyFromHex("87f5650744bed197fcb170ae05fd8d1948a24b2aac34cedf7bdb1c47d6d93273")
++	raceOtherAuthor = nostr.MustPubKeyFromHex("3bf0c63fcb93463407af97a5e5ee64fa883d107ef9e558472c4eb9aaaefa459d")
++)
++
++// one filter for each index kept by the dispatcher (byKind, byAuthor, both, fallbackTags,
++// fallbackNothing)
++var raceFilters = []nostr.Filter{
++	{Kinds: []nostr.Kind{raceKind}},
++	{Authors: []nostr.PubKey{raceAuthor}},
++	{Authors: []nostr.PubKey{raceAuthor}, Kinds: []nostr.Kind{raceKind}},
++	{Tags: nostr.TagMap{"t": []string{"race"}}},
++	{},
++}
++
++// raceEvent cycles through events that make dispatcher.candidates() take each of its branches:
++// with listeners in both the author and the kind index, only in the kind index, only in the author
++// index, and in a kind bucket that is repeatedly emptied and recreated
++func raceEvent(seq uint64) nostr.Event {
++	evt := nostr.Event{
++		PubKey:    raceAuthor,
++		CreatedAt: nostr.Now(),
++		Kind:      raceKind,
++		Tags:      nostr.Tags{{"t", "race"}},
++		Content:   strconv.FormatUint(seq, 10),
++	}
++	switch seq % 4 {
++	case 1:
++		evt.PubKey = raceOtherAuthor
++	case 2:
++		evt.Kind = raceOtherKind
++	case 3:
++		evt.PubKey = raceOtherAuthor
++		evt.Kind = raceSoloKind
++	}
++	binary.BigEndian.PutUint64(evt.ID[:], seq)
++	return evt
++}
++
++// startBroadcasting broadcasts raceEvent()s from n goroutines until the returned function is called
++// (or the test ends). that function waits for all of them and returns the last sequence number used:
++// by then every event numbered up to it has been fully broadcast.
++func startBroadcasting(t *testing.T, rl *Relay, n int, seq *atomic.Uint64) (stop func() uint64) {
++	quit := make(chan struct{})
++	stopOnce := sync.Once{}
++	wg := sync.WaitGroup{}
++	for range n {
++		wg.Add(1)
++		go func() {
++			defer wg.Done()
++			for {
++				rl.BroadcastEvent(raceEvent(seq.Add(1)))
++				select {
++				case <-quit:
++					return
++				default:
++				}
++			}
++		}()
++	}
++	stop = func() uint64 {
++		stopOnce.Do(func() { close(quit) })
++		wg.Wait()
++		return seq.Load()
++	}
++	t.Cleanup(func() { stop() })
++	return stop
++}
++
++type raceHarness struct {
++	rl  *Relay
++	url string
++
++	mu        sync.Mutex
++	removals  map[string]int
++	waiting   map[string]chan struct{}
++	onRemoved func(id string) // called with mu held
++}
++
++func newRaceHarness(t *testing.T, onRemoved func(id string)) *raceHarness {
++	h := &raceHarness{
++		rl:        NewRelay(),
++		removals:  make(map[string]int),
++		waiting:   make(map[string]chan struct{}),
++		onRemoved: onRemoved,
++	}
++	h.rl.OnListenerRemoved = func(_ *WebSocket, _ int, id string, _ nostr.Filter) {
++		h.mu.Lock()
++		defer h.mu.Unlock()
++		h.removals[id]++
++		if h.onRemoved != nil {
++			h.onRemoved(id)
++		}
++		if ch, ok := h.waiting[id]; ok {
++			delete(h.waiting, id)
++			close(ch)
++		}
++	}
++
++	server := httptest.NewServer(h.rl)
++	t.Cleanup(server.Close)
++	h.url = "ws" + server.URL[4:]
++	return h
++}
++
++// expectRemoval returns a channel that is closed when the listener with this id is removed
++func (h *raceHarness) expectRemoval(id string) <-chan struct{} {
++	ch := make(chan struct{})
++	h.mu.Lock()
++	h.waiting[id] = ch
++	h.mu.Unlock()
++	return ch
++}
++
++func (h *raceHarness) closeSub(t *testing.T, c *wireClient, id string) {
++	t.Helper()
++	removed := h.expectRemoval(id)
++	require.NoError(t, c.send(nostr.CloseEnvelope(id)))
++	waitFor(t, removed, "removal of "+id)
++}
++
++// openStable opens one connection with a listener for each of raceFilters
++func (h *raceHarness) openStable(t *testing.T) *wireClient {
++	c := h.dial(t)
++	for i, filter := range raceFilters {
++		c.req(t, "stable-"+strconv.Itoa(i), filter)
++	}
++	return c
++}
++
++func (h *raceHarness) requireListeners(t *testing.T, listeners int) {
++	t.Helper()
++	_, l := h.rl.Stats()
++	require.Equal(t, listeners, l, "listeners")
++	require.Equal(t, listeners, h.rl.dispatcher.subscriptions.Size(), "dispatcher subscriptions")
++}
++
++func (h *raceHarness) requireClients(t *testing.T, clients int) {
++	t.Helper()
++	c, _ := h.rl.Stats()
++	require.Equal(t, clients, c, "clients")
++}
++
++// flush makes sure every frame broadcast so far has been read by the given clients: writes to a
++// connection are ordered, so once a client sees an event broadcast after everything else, it has
++// seen everything else
++func (h *raceHarness) flush(t *testing.T, clients ...*wireClient) {
++	for _, c := range clients {
++		c.req(t, "flush", nostr.Filter{Kinds: []nostr.Kind{flushKind}})
++	}
++	h.rl.BroadcastEvent(nostr.Event{Kind: flushKind, CreatedAt: nostr.Now()})
++	for _, c := range clients {
++		waitFor(t, c.flushed, "flush")
++	}
++}
++
++// wireClient is a bare websocket client that records exactly what the relay sends on the wire
++type wireClient struct {
++	conn *websocket.Conn
++	wmu  sync.Mutex
++
++	mu       sync.Mutex
++	eose     map[string]chan struct{}
++	received map[string]map[uint64]int // subscription id -> raceEvent() seq -> times received
++	flushed  chan struct{}
++	done     chan struct{}
++}
++
++func (h *raceHarness) dial(t *testing.T) *wireClient {
++	t.Helper()
++	conn, _, err := websocket.DefaultDialer.Dial(h.url, nil)
++	require.NoError(t, err)
++
++	c := &wireClient{
++		conn:     conn,
++		eose:     make(map[string]chan struct{}),
++		received: make(map[string]map[uint64]int),
++		flushed:  make(chan struct{}),
++		done:     make(chan struct{}),
++	}
++	go c.readLoop()
++	t.Cleanup(func() {
++		conn.Close()
++		<-c.done
++	})
++	return c
++}
++
++func (c *wireClient) readLoop() {
++	defer close(c.done)
++	for {
++		_, msg, err := c.conn.ReadMessage()
++		if err != nil {
++			return
++		}
++		envelope, err := nostr.ParseMessage(string(msg))
++		if err != nil {
++			continue
++		}
++
++		switch env := envelope.(type) {
++		case *nostr.EOSEEnvelope:
++			c.mu.Lock()
++			ch := c.eose[env.SubscriptionID]
++			delete(c.eose, env.SubscriptionID)
++			c.mu.Unlock()
++			if ch != nil {
++				close(ch)
++			}
++		case *nostr.EventEnvelope:
++			id := *env.SubscriptionID
++			if id == "flush" {
++				select {
++				case <-c.flushed:
++				default:
++					close(c.flushed)
++				}
++				continue
++			}
++			if env.Event.Kind == flushKind {
++				continue
++			}
++			c.mu.Lock()
++			if c.received[id] == nil {
++				c.received[id] = make(map[uint64]int)
++			}
++			c.received[id][binary.BigEndian.Uint64(env.Event.ID[:])]++
++			c.mu.Unlock()
++		}
++	}
++}
++
++func (c *wireClient) send(env json.Marshaler) error {
++	b, err := env.MarshalJSON()
++	if err != nil {
++		return err
++	}
++	c.wmu.Lock()
++	defer c.wmu.Unlock()
++	return c.conn.WriteMessage(websocket.TextMessage, b)
++}
++
++// req opens a subscription and waits for its EOSE, after which the listener is in place
++func (c *wireClient) req(t *testing.T, id string, filter nostr.Filter) {
++	t.Helper()
++	ch := make(chan struct{})
++	c.mu.Lock()
++	c.eose[id] = ch
++	c.mu.Unlock()
++	require.NoError(t, c.send(nostr.ReqEnvelope{SubscriptionID: id, Filters: []nostr.Filter{filter}}))
++	waitFor(t, ch, "EOSE for "+id)
++}
++
++func (c *wireClient) receivedFor(id string) map[uint64]int {
++	c.mu.Lock()
++	defer c.mu.Unlock()
++	return c.received[id]
++}
++
++// waitFor fails the test if ch isn't closed in a reasonable time; it is a deadline, not synchronization
++func waitFor(t *testing.T, ch <-chan struct{}, what string) {
++	t.Helper()
++	select {
++	case <-ch:
++	case <-time.After(10 * time.Second):
++		require.FailNow(t, "timed out waiting for "+what)
++	}
++}
++
++func TestListenerRaceBroadcastVsReq(t *testing.T) {
++	h := newRaceHarness(t, nil)
++	h.openStable(t)
++	other := h.dial(t)
++
++	stop := startBroadcasting(t, h.rl, 2, new(atomic.Uint64))
++	for i := range raceOps {
++		other.req(t, "req-"+strconv.Itoa(i), raceFilters[i%len(raceFilters)])
++	}
++	stop()
++
++	h.requireClients(t, 2)
++	h.requireListeners(t, len(raceFilters)+raceOps)
++}
++
++func TestListenerRaceBroadcastVsClose(t *testing.T) {
++	h := newRaceHarness(t, nil)
++	h.openStable(t)
++	other := h.dial(t)
++	for i := range raceOps {
++		other.req(t, "close-"+strconv.Itoa(i), raceFilters[i%len(raceFilters)])
++	}
++
++	stop := startBroadcasting(t, h.rl, 2, new(atomic.Uint64))
++	for i := range raceOps {
++		h.closeSub(t, other, "close-"+strconv.Itoa(i))
++	}
++	stop()
++
++	h.requireClients(t, 2)
++	h.requireListeners(t, len(raceFilters))
++}
++
++func TestListenerRaceBroadcastVsDisconnect(t *testing.T) {
++	h := newRaceHarness(t, nil)
++	h.openStable(t)
++	conns := make([]*wireClient, raceOps)
++	for i := range conns {
++		conns[i] = h.dial(t)
++		conns[i].req(t, "drop-"+strconv.Itoa(i), raceFilters[i%len(raceFilters)])
++	}
++
++	stop := startBroadcasting(t, h.rl, 2, new(atomic.Uint64))
++	for i, c := range conns {
++		removed := h.expectRemoval("drop-" + strconv.Itoa(i))
++		c.conn.Close()
++		waitFor(t, removed, "removal of drop-"+strconv.Itoa(i))
++	}
++	stop()
++
++	// the removal hook runs inside removeClientAndListeners, which holds the lock that Stats() waits
++	// for until the client is gone too
++	h.requireClients(t, 1)
++	h.requireListeners(t, len(raceFilters))
++}
++
++func TestListenerRaceBroadcastVsReplace(t *testing.T) {
++	const slots = 8
++
++	h := newRaceHarness(t, nil)
++	h.openStable(t)
++	other := h.dial(t)
++	for i := range slots {
++		other.req(t, "slot-"+strconv.Itoa(i), raceFilters[i%len(raceFilters)])
++	}
++
++	stop := startBroadcasting(t, h.rl, 2, new(atomic.Uint64))
++	for i := range raceOps {
++		// same subscription id, different filter: the REQ replaces the previous listener
++		other.req(t, "slot-"+strconv.Itoa(i%slots), raceFilters[(i+1)%len(raceFilters)])
++	}
++	stop()
++
++	h.requireClients(t, 2)
++	h.requireListeners(t, len(raceFilters)+slots)
++}
++
++func TestListenerRaceRemoveByIdVsRemoveByConnection(t *testing.T) {
++	const conns, subsPerConn = 8, 6
++
++	h := newRaceHarness(t, nil)
++	h.openStable(t)
++
++	clients := make([]*wireClient, conns)
++	removed := make([]<-chan struct{}, 0, conns*subsPerConn)
++	for c := range clients {
++		clients[c] = h.dial(t)
++		for s := range subsPerConn {
++			id := strconv.Itoa(c) + ":" + strconv.Itoa(s)
++			clients[c].req(t, id, raceFilters[(c+s)%len(raceFilters)])
++			removed = append(removed, h.expectRemoval(id))
++		}
++	}
++
++	stop := startBroadcasting(t, h.rl, 2, new(atomic.Uint64))
++
++	// one goroutine CLOSEs every subscription walking the connections forwards, another drops the
++	// connections walking backwards, so some listeners go by id, some by connection and some
++	// connections see both at once
++	wg := sync.WaitGroup{}
++	wg.Add(2)
++	go func() {
++		defer wg.Done()
++		for c, client := range clients {
++			for s := range subsPerConn {
++				// errors are expected once the other goroutine has dropped this connection
++				client.send(nostr.CloseEnvelope(strconv.Itoa(c) + ":" + strconv.Itoa(s)))
++			}
++		}
++	}()
++	go func() {
++		defer wg.Done()
++		for c := len(clients) - 1; c >= 0; c-- {
++			clients[c].conn.Close()
++		}
++	}()
++	wg.Wait()
++
++	for _, ch := range removed {
++		waitFor(t, ch, "listener removal")
++	}
++	stop()
++
++	// not checking clients here: a connection whose listeners were all CLOSEd may not have been
++	// noticed as dropped yet
++	h.requireListeners(t, len(raceFilters))
++	h.mu.Lock()
++	defer h.mu.Unlock()
++	for c := range conns {
++		for s := range subsPerConn {
++			id := strconv.Itoa(c) + ":" + strconv.Itoa(s)
++			require.Equal(t, 1, h.removals[id], "listener %s must be removed exactly once", id)
++		}
++	}
++}
++
++// TestListenerBroadcastDeliveryUnderChurn checks that concurrent listener changes don't cost
++// deliveries: every listener that is open for the whole time gets every matching event exactly
++// once, no listener gets an event twice, and no listener gets an event whose broadcast started
++// after the listener's removal was acknowledged.
++func TestListenerBroadcastDeliveryUnderChurn(t *testing.T) {
++	var seq atomic.Uint64
++	closedAt := make(map[string]uint64)
++	h := newRaceHarness(t, func(id string) { closedAt[id] = seq.Load() })
++
++	// these are opened before the stable listeners, so they get lower internal ids and removing
++	// them shifts the stable listeners around inside the index sets being iterated
++	churn := h.dial(t)
++	churnFilters := make(map[string]nostr.Filter)
++	churnReq := func(id string, filter nostr.Filter) {
++		churnFilters[id] = filter
++		churn.req(t, id, filter)
++	}
++	for i := range raceOps {
++		churnReq("early-"+strconv.Itoa(i), raceFilters[i%len(raceFilters)])
++	}
++
++	stable := make([]*wireClient, len(raceFilters))
++	for i, filter := range raceFilters {
++		stable[i] = h.dial(t)
++		stable[i].req(t, "stable", filter)
++	}
++	decoy := h.dial(t)
++	decoy.req(t, "decoy", nostr.Filter{Kinds: []nostr.Kind{decoyKind}})
++
++	stop := startBroadcasting(t, h.rl, 2, &seq)
++	for i := range raceOps {
++		h.closeSub(t, churn, "early-"+strconv.Itoa(i))
++		late := "late-" + strconv.Itoa(i)
++		churnReq(late, raceFilters[(i+2)%len(raceFilters)])
++		if i%2 == 0 {
++			h.closeSub(t, churn, late)
++		}
++
++		// the only listener in its kind bucket: closing it deletes the bucket while broadcasts of
++		// that kind may still be reading it, then another bucket is created right away
++		solo := "solo-" + strconv.Itoa(i)
++		churnReq(solo, nostr.Filter{Kinds: []nostr.Kind{raceSoloKind}})
++		h.closeSub(t, churn, solo)
++		fresh := "fresh-" + strconv.Itoa(i)
++		churnReq(fresh, nostr.Filter{Kinds: []nostr.Kind{freshKind}})
++		h.closeSub(t, churn, fresh)
++	}
++	total := stop()
++	require.NotZero(t, total)
++
++	h.flush(t, append(stable, churn, decoy)...)
++
++	for i, c := range stable {
++		got := c.receivedFor("stable")
++		var missing, duplicated, unexpected []uint64
++		matching := 0
++		for s := uint64(1); s <= total; s++ {
++			if !raceFilters[i].Matches(raceEvent(s)) {
++				if got[s] != 0 {
++					unexpected = append(unexpected, s)
++				}
++				continue
++			}
++			matching++
++			switch got[s] {
++			case 1:
++			case 0:
++				missing = append(missing, s)
++			default:
++				duplicated = append(duplicated, s)
++			}
++		}
++		require.Empty(t, missing, "stable listener %v missed events", raceFilters[i])
++		require.Empty(t, duplicated, "stable listener %v got events more than once", raceFilters[i])
++		require.Empty(t, unexpected, "stable listener %v got events it doesn't match", raceFilters[i])
++		require.Len(t, got, matching, "stable listener %v got unknown events", raceFilters[i])
++	}
++
++	h.mu.Lock()
++	defer h.mu.Unlock()
++	churn.mu.Lock()
++	defer churn.mu.Unlock()
++	for id, got := range churn.received {
++		for s, n := range got {
++			require.True(t, churnFilters[id].Matches(raceEvent(s)), "listener %s got event %d it doesn't match", id, s)
++			require.Equal(t, 1, n, "listener %s got event %d more than once", id, s)
++			if last, closed := closedAt[id]; closed {
++				require.LessOrEqual(t, s, last, "listener %s got event %d after its removal", id, s)
++			}
++		}
++	}
++
++	require.Empty(t, decoy.receivedFor("decoy"), "kind %d listener got events of other kinds", decoyKind)
++}
++
++func BenchmarkDispatcherCandidates(b *testing.B) {
++	d := newDispatcher()
++	for i := range 1000 {
++		d.addSubscription(subscription{id: strconv.Itoa(i), filter: raceFilters[i%len(raceFilters)]})
++	}
++	evt := raceEvent(1)
++
++	b.ReportAllocs()
++	for b.Loop() {
++		for range d.candidates(evt) {
++		}
++	}
++}
++
++func BenchmarkDispatcherAddRemove(b *testing.B) {
++	d := newDispatcher()
++	for i := range 1000 {
++		d.addSubscription(subscription{id: strconv.Itoa(i), filter: raceFilters[i%len(raceFilters)]})
++	}
++
++	b.ReportAllocs()
++	i := 0
++	for b.Loop() {
++		d.removeSubscription(d.addSubscription(subscription{id: "x", filter: raceFilters[i%len(raceFilters)]}))
++		i++
++	}
++}
+-- 
+2.54.0
+
