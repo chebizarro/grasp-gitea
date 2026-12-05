@@ -155,12 +155,12 @@ func openCIAct(cfg config.Config, sqlite *store.SQLiteStore, admission *repoadmi
 		}
 		return cfg.ActLane(selector)
 	}
-	w.RunGuarded = func(ctx context.Context, l config.ActExecutorLane, id, event string, cell workflow.ActCell, archive []byte, secrets map[string][]byte, reserve func(context.Context) error) (graspci.ActInvocationEvidence, error) {
+	w.RunGuarded = func(ctx context.Context, l config.ActExecutorLane, id, event string, cell workflow.ActCell, archive []byte, secrets map[string][]byte, reserve graspci.ActLaunch) (graspci.ActInvocationEvidence, error) {
 		if executor == nil {
 			return graspci.ActInvocationEvidence{}, errors.New("act executor is unavailable")
 		}
 		result, err := executor.RunGuardedUnit(ctx, l, id, event, cell, archive, secrets, reserve)
-		if err != nil && ctx.Err() == nil {
+		if err != nil && !errors.Is(err, graspci.ErrSecretStartupFailure) && ctx.Err() == nil {
 			setReady(ctx, "act:"+cell.Label, executor.Ready(ctx, l) == nil)
 		}
 		return result, err
@@ -217,12 +217,12 @@ func openCIAct(cfg config.Config, sqlite *store.SQLiteStore, admission *repoadmi
 		return a, nil
 	}
 	if inbox != nil {
-		w.Release = func(ctx context.Context, b graspci.NixPlanBinding, names []string) (map[string][]byte, error) {
+		w.Release = func(ctx context.Context, b graspci.NixPlanBinding, keys *graspci.RunSecretKeys, names []string) (map[string][]byte, error) {
 			if b.PRBound {
 				return nil, graspci.ErrSecretStartupFailure
 			}
 			coordinate := b.Trigger.Coordinate.String()
-			return inbox.Frontier.Release(ctx, b.Trigger, []string{coordinate}, names, nil, func(ctx context.Context, _ graspci.Trigger, scope string) (bool, error) {
+			return inbox.Frontier.ReleaseForRun(ctx, keys, b.Trigger, []string{coordinate}, names, nil, func(ctx context.Context, _ graspci.Trigger, scope string) (bool, error) {
 				a, err := w.Authorize(ctx, b)
 				return err == nil && scope == coordinate && a.Allowed && a.ConfirmedMaintainer, err
 			})

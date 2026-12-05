@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 )
@@ -137,6 +138,55 @@ func (s *ParityCILedger) ReserveActCell(ctx context.Context, l ParityCILease, jo
 		return false, err
 	}
 	return true, tx.Commit()
+}
+
+var ErrCIActLaunchDenied = errors.New("act cell was not started: launch lease is no longer active")
+
+// StartActSecretCell fences a local secret grant at process start. ReserveActCell
+// must already have durably owned the effect. The coordinate lock is shared
+// with frontier writes, so a seal committed first invalidates this grant. Hold
+// the lock only through start, never for Docker execution or teardown.
+func (s *ParityCILedger) StartActSecretCell(ctx context.Context, l ParityCILease, job, revision string, start func() error) error {
+	if l.Fence != 1 || job == "" || revision == "" || start == nil {
+		return ErrCISecretFrontierChanged
+	}
+	c := s.claims
+	tx, err := c.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	var coordinate string
+	err = tx.QueryRowContext(ctx, c.query(`UPDATE ci_runs SET fence=fence WHERE run_id=$1 AND revision=$2 AND fence=$3 AND coordinator_pubkey=$4 AND lease_owner=$5 AND lease_until>DB_NOW AND backend='act-local' AND state='active' AND EXISTS(SELECT 1 FROM ci_jobs WHERE run_id=$1 AND job_id=$6 AND state='running' AND result_id IS NULL) RETURNING coordinate`), l.RunID, l.Revision, l.Fence, s.coordinator, c.owner, job).Scan(&coordinate)
+	if errors.Is(err, sql.ErrNoRows) {
+		return ErrCIActLaunchDenied
+	}
+	if err != nil {
+		return err
+	}
+	if err := s.lockSecretScope(ctx, tx, coordinate); err != nil {
+		return err
+	}
+	frontier, err := s.readSecretFrontier(ctx, tx, coordinate)
+	if err != nil {
+		return err
+	}
+	if CISecretRevision(frontier) != revision {
+		return ErrCISecretFrontierChanged
+	}
+	// Taking the scope lock can outlast this lease while its row lock
+	// prevents the heartbeat from renewing it. Use a new DB clock read.
+	var live bool
+	if err := tx.QueryRowContext(ctx, c.query(`SELECT lease_until>DB_NOW FROM ci_runs WHERE run_id=$1`), l.RunID).Scan(&live); err != nil {
+		return err
+	}
+	if !live {
+		return ErrCIActLaunchDenied
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return start()
 }
 
 // ActProgress retains the exact 39842 and its monotonic clock before delivery.

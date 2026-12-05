@@ -32,11 +32,25 @@ type ActWorker struct {
 	SignAct         func(*nostr.Event) error
 	Lane            func(selector string) (config.ActExecutorLane, bool)
 	Acting          func(context.Context, NixPlanBinding)
-	Release         func(context.Context, NixPlanBinding, []string) (map[string][]byte, error)
-	RunGuarded      func(context.Context, config.ActExecutorLane, string, string, workflow.ActCell, []byte, map[string][]byte, func(context.Context) error) (ActInvocationEvidence, error)
+	Release         func(context.Context, NixPlanBinding, *RunSecretKeys, []string) (map[string][]byte, error)
+	RunGuarded      func(context.Context, config.ActExecutorLane, string, string, workflow.ActCell, []byte, map[string][]byte, ActLaunch) (ActInvocationEvidence, error)
 	Run             func(context.Context, config.ActExecutorLane, string, string, workflow.ActCell, []byte) (ActInvocationEvidence, error)
 	Source          func(context.Context, store.ParityCIRunSnapshot, int) ([]byte, error)
 	Authorize       func(context.Context, NixPlanBinding) (ActAuthorization, error)
+}
+
+func clearActSecretValues(values map[string][]byte) {
+	for _, value := range values {
+		clear(value)
+	}
+}
+func actSecretValuesComplete(names []string, values map[string][]byte) bool {
+	for _, name := range names {
+		if !actSecretValueValid(values[name]) {
+			return false
+		}
+	}
+	return true
 }
 
 func actHandoffAllowed(prBound, requiresSecrets bool, lane config.ActExecutorLane, frozen, current ActAuthorization) bool {
@@ -159,28 +173,8 @@ func (w *ActWorker) Execute(ctx context.Context, r store.ParityCIRunSnapshot, le
 	if err != nil {
 		return ExecutionResult{}, err
 	}
-	var released map[string][]byte
-	defer func() {
-		for _, value := range released {
-			clear(value)
-		}
-	}()
-	if len(secretNames) > 0 {
-		if b.PRBound || !auth.ConfirmedMaintainer || w.Release == nil || w.RunGuarded == nil {
-			return w.terminalAct(ctx, b, lease, "startup_failure", auth.Request, nil)
-		}
-		released, err = w.Release(ctx, b, slices.Sorted(maps.Keys(secretNames)))
-		if err != nil {
-			return w.terminalAct(ctx, b, lease, "startup_failure", auth.Request, nil)
-		}
-		for name := range secretNames {
-			if len(released[name]) == 0 {
-				return w.terminalAct(ctx, b, lease, "startup_failure", auth.Request, nil)
-			}
-		}
-	}
-	if w.Acting != nil {
-		w.Acting(ctx, b)
+	if len(secretNames) > 0 && (b.PRBound || !auth.ConfirmedMaintainer || w.Release == nil || w.RunGuarded == nil) {
+		return w.terminalAct(ctx, b, lease, "startup_failure", auth.Request, nil)
 	}
 	life, stop := context.WithCancel(ctx)
 	defer stop()
@@ -224,6 +218,32 @@ func (w *ActWorker) Execute(ctx context.Context, r store.ParityCIRunSnapshot, le
 		}
 	}()
 	defer func() { stop(); <-done }()
+	keys := &RunSecretKeys{}
+	defer keys.Close()
+	var preflightRevision string
+	if len(secretNames) > 0 {
+		names := slices.Sorted(maps.Keys(secretNames))
+		values, err := w.Release(life, b, keys, names)
+		complete := actSecretValuesComplete(names, values)
+		clearActSecretValues(values)
+		preflightRevision = keys.revisions[r.Coordinate]
+		if err != nil || !complete || preflightRevision == "" || life.Err() != nil {
+			keys.Close()
+			stop()
+			<-done
+			_, state, _, owned, leaseErr := w.Ledger.RefreshLease(ctx, lease)
+			if leaseErr != nil || !owned {
+				return ExecutionResult{}, ErrSecretStartupFailure
+			}
+			if state == "cancelling" {
+				return w.terminalAct(ctx, b, lease, "cancelled", auth.Request, nil)
+			}
+			return w.terminalAct(ctx, b, lease, "startup_failure", auth.Request, nil)
+		}
+	}
+	if w.Acting != nil && life.Err() == nil {
+		w.Acting(life, b)
+	}
 	var quotes nostr.Tags
 	_, out, err := executeActPlan(life, plan, func(jobCtx context.Context, id string, cell workflow.ActCell) (ActInvocationEvidence, error) {
 		_, state, _, ok, err := w.Ledger.RefreshLease(ctx, lease)
@@ -242,13 +262,21 @@ func (w *ActWorker) Execute(ctx context.Context, r store.ParityCIRunSnapshot, le
 			return ActInvocationEvidence{}, errors.New("act lane is not eligible at cell launch")
 		}
 		var values map[string][]byte
-		if len(cell.SecretNames()) > 0 {
+		if names := cell.SecretNames(); len(names) > 0 {
 			if b.PRBound || !current.ConfirmedMaintainer {
-				return ActInvocationEvidence{}, errors.New("act secret authority changed before launch")
+				return ActInvocationEvidence{}, ErrSecretStartupFailure
 			}
-			values = released
+			frontier, err := w.Ledger.SecretFrontier(jobCtx, r.Coordinate)
+			if err != nil || store.CISecretRevision(frontier) != preflightRevision {
+				return ActInvocationEvidence{}, ErrSecretStartupFailure
+			}
+			values, err = w.Release(jobCtx, b, keys, names)
+			defer clearActSecretValues(values)
+			if err != nil || !actSecretValuesComplete(names, values) || keys.revisions[r.Coordinate] != preflightRevision {
+				return ActInvocationEvidence{}, ErrSecretStartupFailure
+			}
 		}
-		reserve := func(launch context.Context) error {
+		reserve := func(launch context.Context, start func() error) error {
 			current, err := w.Authorize(launch, b)
 			if err != nil || !actHandoffAllowed(b.PRBound, len(values) > 0, lane, auth, current) {
 				return errors.New("act authorization changed at launch boundary")
@@ -260,12 +288,19 @@ func (w *ActWorker) Execute(ctx context.Context, r store.ParityCIRunSnapshot, le
 			if !ok {
 				return errActStoppedAtBoundary
 			}
-			return nil
+			if preflightRevision != "" {
+				err := w.Ledger.StartActSecretCell(launch, lease, id, preflightRevision, start)
+				if errors.Is(err, store.ErrCISecretFrontierChanged) {
+					return ErrSecretStartupFailure
+				}
+				return err
+			}
+			return start()
 		}
 		if w.RunGuarded != nil {
 			return w.RunGuarded(jobCtx, lane, id, doc.Event, cell, source, values, reserve)
 		}
-		if err := reserve(jobCtx); err != nil {
+		if err := reserve(jobCtx, func() error { return nil }); err != nil {
 			return ActInvocationEvidence{}, err
 		}
 		return w.Run(jobCtx, lane, id, doc.Event, cell, source)
@@ -305,10 +340,15 @@ func (w *ActWorker) Execute(ctx context.Context, r store.ParityCIRunSnapshot, le
 		quotes = append(quotes, nostr.Tag{"q", ev.ID.Hex(), b.ResultRelays[0], ev.PubKey.Hex(), job.Job, job.Conclusion})
 		return nil
 	})
+	keys.Close()
 	stop()
 	<-done
 	_, state, _, ok, readErr := w.Ledger.RefreshLease(ctx, lease)
-	if readErr == nil && ok && state == "cancelling" && (err == nil || errors.Is(err, errActStoppedAtBoundary)) {
+	if readErr == nil && ok && state == "active" && errors.Is(err, ErrSecretStartupFailure) {
+		out = "startup_failure"
+		err = nil
+	}
+	if readErr == nil && ok && state == "cancelling" && (err == nil || errors.Is(err, errActStoppedAtBoundary) || errors.Is(err, ErrSecretStartupFailure) || errors.Is(err, store.ErrCIActLaunchDenied)) {
 		out = "cancelled"
 		err = nil
 	}

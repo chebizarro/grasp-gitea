@@ -84,7 +84,7 @@ jobs:
 	guarded := 0
 	values := map[string][]byte{"CANARY": []byte("isolated-canary")}
 	results, out, err := ExecuteActPlan(ctx, plan, func(ctx context.Context, id string, cell workflow.ActCell) (ActInvocationEvidence, error) {
-		return x.RunGuardedUnit(ctx, lane, id, "push", cell, buf.Bytes(), values, func(context.Context) error { guarded++; return nil })
+		return x.RunGuardedUnit(ctx, lane, id, "push", cell, buf.Bytes(), values, func(_ context.Context, start func() error) error { guarded++; return start() })
 	})
 	if err != nil || guarded != 2 || out != "success" || len(results) != 2 || len(results[0].Cells) != 2 || results[0].Cells[0].Conclusion != "failure" || results[0].Cells[1].Conclusion != "success" || results[1].Conclusion != "skipped" {
 		t.Fatalf("production execution: %v %s %+v", err, out, results)

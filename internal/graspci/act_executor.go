@@ -79,7 +79,7 @@ func (x *ActExecutor) Ready(ctx context.Context, l config.ActExecutorLane) error
 	if err := x.inspectImage(ctx, l); err != nil {
 		return err
 	}
-	o, code, err := x.run(ctx, l, nil, []string{l.ActBinary, "--version"}, true)
+	o, code, err := x.run(ctx, l, nil, []string{l.ActBinary, "--version"}, true, nil)
 	if err != nil || code != 0 || strings.TrimSpace(string(o)) != "act version "+config.ActPinnedVersion {
 		if err != nil {
 			return fmt.Errorf("pinned act sandbox readiness: %w", err)
@@ -106,7 +106,15 @@ func (x *ActExecutor) RunUnit(ctx context.Context, l config.ActExecutorLane, job
 	return x.RunGuardedUnit(ctx, l, job, event, cell, source, nil, nil)
 }
 
-func (x *ActExecutor) RunGuardedUnit(ctx context.Context, l config.ActExecutorLane, job, event string, cell workflow.ActCell, source []byte, secrets map[string][]byte, launch func(context.Context) error) (ActInvocationEvidence, error) {
+func actSecretValueValid(value []byte) bool {
+	return len(value) > 0 && len(value) <= 8192 && !bytes.ContainsAny(value, "'\\\n\r\x00")
+}
+
+// ActLaunch wraps the actual process start, allowing a secret grant to be
+// checked and consumed at the same boundary as the launcher receives stdin.
+type ActLaunch func(context.Context, func() error) error
+
+func (x *ActExecutor) RunGuardedUnit(ctx context.Context, l config.ActExecutorLane, job, event string, cell workflow.ActCell, source []byte, secrets map[string][]byte, launch ActLaunch) (ActInvocationEvidence, error) {
 	if err := x.Ready(ctx, l); err != nil {
 		return ActInvocationEvidence{}, err
 	}
@@ -114,28 +122,41 @@ func (x *ActExecutor) RunGuardedUnit(ctx context.Context, l config.ActExecutorLa
 	if err != nil {
 		return ActInvocationEvidence{}, err
 	}
-	if int64(len(source))+int64(len(manifest)) > int64(l.Resources.ScratchMiB)<<19 {
-		return ActInvocationEvidence{}, errors.New("act snapshot exceeds lane input budget")
-	}
-	var secretFile bytes.Buffer
-	defer func() { clear(secretFile.Bytes()) }()
-	for _, name := range cell.SecretNames() {
+	names := cell.SecretNames()
+	secretBytes := 0
+	for _, name := range names {
 		value, ok := secrets[name]
-		if !ok || len(value) == 0 || len(value) > 8192 || bytes.ContainsAny(value, "'\\\n\r\x00") {
+		if !ok || !actSecretValueValid(value) {
 			return ActInvocationEvidence{}, errors.New("act secret cannot be represented safely")
 		}
+		secretBytes += len(name) + len(value) + 4 // =, two quotes, and newline
+	}
+	const blockSize = 512
+	packedSize := func(n int) int { return blockSize + ((n+blockSize-1)/blockSize)*blockSize }
+	archiveBytes := 2*blockSize + packedSize(len(source)) + packedSize(len(manifest)) + packedSize(secretBytes)
+	if int64(archiveBytes) > int64(l.Resources.ScratchMiB)<<19 {
+		return ActInvocationEvidence{}, errors.New("act snapshot exceeds lane input budget")
+	}
+	// Allocate both backing arrays before copying plaintext, so growing a
+	// buffer cannot strand a previous secret-bearing heap allocation.
+	var secretFile bytes.Buffer
+	secretFile.Grow(secretBytes)
+	defer func() { clear(secretFile.Bytes()) }()
+	for _, name := range names {
+		value := secrets[name]
 		secretFile.WriteString(name + "='")
 		secretFile.Write(value)
 		secretFile.WriteString("'\n")
 	}
 	var envelope bytes.Buffer
+	envelope.Grow(archiveBytes)
 	defer func() { clear(envelope.Bytes()) }()
 	tw := tar.NewWriter(&envelope)
 	for _, file := range []struct {
 		name string
 		data []byte
 	}{{"source.tar", source}, {"workflow.yml", manifest}, {"secrets.env", secretFile.Bytes()}} {
-		if err := tw.WriteHeader(&tar.Header{Name: file.name, Mode: 0600, Size: int64(len(file.data))}); err != nil {
+		if err := tw.WriteHeader(&tar.Header{Name: file.name, Mode: 0600, Size: int64(len(file.data)), Format: tar.FormatUSTAR}); err != nil {
 			return ActInvocationEvidence{}, err
 		}
 		if _, err := tw.Write(file.data); err != nil {
@@ -148,12 +169,7 @@ func (x *ActExecutor) RunGuardedUnit(ctx context.Context, l config.ActExecutorLa
 	// timeout inside the lane also covers bridge loss; normal cancellation
 	// removes the exact container and waits for the attached process to reap.
 	workload := `cd /tmp && umask 077 && tar -xf - && mkdir home source && tar -xf source.tar -C source && cd source && test ! -e .actrc && test ! -L .actrc && exec env -i HOME=/tmp/home PATH=/usr/local/bin:/usr/bin:/bin "$1" "$2" -W /tmp/workflow.yml -P "$3=-self-hosted" --container-daemon-socket=- --no-cache-server --env-file=/dev/null --secret-file=/tmp/secrets.env --var-file=/dev/null --input-file=/dev/null --json -v --rm -j "$4"`
-	if launch != nil {
-		if err := launch(ctx); err != nil {
-			return ActInvocationEvidence{}, err
-		}
-	}
-	o, code, err := x.run(ctx, l, bytes.NewReader(envelope.Bytes()), []string{"/bin/sh", "-c", workload, "act-lane", l.ActBinary, event, cell.Label, job}, false)
+	o, code, err := x.run(ctx, l, bytes.NewReader(envelope.Bytes()), []string{"/bin/sh", "-c", workload, "act-lane", l.ActBinary, event, cell.Label, job}, false, launch)
 	if err != nil {
 		return ActInvocationEvidence{}, err
 	}
@@ -168,7 +184,7 @@ func (x *ActExecutor) RunGuardedUnit(ctx context.Context, l config.ActExecutorLa
 	}
 }
 
-func (x *ActExecutor) run(ctx context.Context, l config.ActExecutorLane, input io.Reader, args []string, probe bool) ([]byte, int, error) {
+func (x *ActExecutor) run(ctx context.Context, l config.ActExecutorLane, input io.Reader, args []string, probe bool, launch ActLaunch) ([]byte, int, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, 0, err
 	}
@@ -183,6 +199,12 @@ func (x *ActExecutor) run(ctx context.Context, l config.ActExecutorLane, input i
 	flags = append(flags, l.Image, "-k", "2", strconv.Itoa(r.TimeoutSeconds+10))
 	cmd := x.docker(bound, l, append(flags, args...)...)
 	var capture actOutputLimit
+	keepOutput := false
+	defer func() {
+		if !keepOutput {
+			clear(capture.buf.Bytes())
+		}
+	}()
 	capture.max = r.OutputBytes
 	cmd.Stdout = &capture
 	var probeStderr actOutputLimit
@@ -192,7 +214,19 @@ func (x *ActExecutor) run(ctx context.Context, l config.ActExecutorLane, input i
 		cmd.Stderr = &probeStderr
 	}
 	cmd.Stdin = input
-	runErr := cmd.Run()
+	var launchErr error
+	if launch == nil {
+		launchErr = cmd.Start()
+	} else {
+		launchErr = launch(bound, cmd.Start)
+	}
+	if cmd.Process == nil {
+		if launchErr == nil {
+			launchErr = errors.New("act launcher did not start a process")
+		}
+		return nil, 0, launchErr
+	}
+	runErr := cmd.Wait()
 	runContextErr := bound.Err()
 	teardown, stop := context.WithTimeout(context.Background(), 10*time.Second)
 	defer stop()
@@ -206,15 +240,22 @@ func (x *ActExecutor) run(ctx context.Context, l config.ActExecutorLane, input i
 		// proof that an uncertain start was cancelled or cleaned up.
 		return nil, 0, errors.New("act container cleanup could not be verified")
 	}
+	if launchErr != nil {
+		clear(capture.buf.Bytes())
+		return nil, 0, launchErr
+	}
 	if capture.exceeded {
+		clear(capture.buf.Bytes())
 		return nil, 0, errors.New("act evidence output overflow")
 	}
 	if runErr == nil {
+		keepOutput = true
 		return capture.buf.Bytes(), 0, nil
 	}
 	var ee *exec.ExitError
 	if errors.As(runErr, &ee) {
 		if ee.ExitCode() >= 0 {
+			keepOutput = true
 			return capture.buf.Bytes(), ee.ExitCode(), nil
 		}
 		if errors.Is(runContextErr, context.DeadlineExceeded) {

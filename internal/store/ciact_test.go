@@ -3,6 +3,7 @@ package store
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -63,6 +64,70 @@ func TestActPostgresLedgerKeepsReceiptsAndDoesNotRelaunch(t *testing.T) {
 		t.Fatal(err)
 	}
 	checkActLedger(t, a, b)
+	t.Run("lease-expires-while-waiting-for-scope", func(t *testing.T) { testActLeaseExpiryAtSecretStart(t, a, b) })
+}
+
+func testActLeaseExpiryAtSecretStart(t *testing.T, a, b *ParityCILedger) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	r := ParityCIRun{RunID: "scope-lock-run", ClaimKey: "scope-lock-claim", Coordinate: "scope-lock-coordinate", Family: "act", Backend: "act-local", Binding: `{"schema_version":1}`, Plan: `{"schema_version":1}`}
+	if ok, err := a.QueueActWithGraph(ctx, r, nil, nil, []string{"build"}, nil); err != nil || !ok {
+		t.Fatalf("queue: %t %v", ok, err)
+	}
+	lease, ok, err := a.Claim(ctx, r.RunID, 0, 4*time.Second)
+	if err != nil || !ok {
+		t.Fatalf("claim: %t %v", ok, err)
+	}
+	if ok, err := a.ReserveActCell(ctx, lease, "build"); err != nil || !ok {
+		t.Fatalf("reserve: %t %v", ok, err)
+	}
+	scope, err := b.claims.db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer scope.Rollback()
+	if err := b.lockSecretScope(ctx, scope, r.Coordinate); err != nil {
+		t.Fatal(err)
+	}
+	var blocker int
+	if err := scope.QueryRowContext(ctx, `SELECT pg_backend_pid()`).Scan(&blocker); err != nil {
+		t.Fatal(err)
+	}
+	result := make(chan error, 1)
+	go func() {
+		result <- a.StartActSecretCell(ctx, lease, "build", CISecretRevision(nil), func() error { return errors.New("start called for expired lease") })
+	}()
+	for {
+		select {
+		case err := <-result:
+			t.Fatalf("start did not wait for scope: %v", err)
+		default:
+		}
+		var waiting bool
+		if err := b.claims.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE $1=ANY(pg_blocking_pids(pid)))`, blocker).Scan(&waiting); err != nil {
+			t.Fatal(err)
+		}
+		if waiting {
+			break
+		}
+	}
+	// Wait on the actual database lease deadline, after observing the waiter.
+	// Do not release the scope lock until that durable deadline has expired.
+	if _, err := scope.ExecContext(ctx, `SELECT pg_sleep_until(to_timestamp((lease_until+1)/1000.0)) FROM ci_runs WHERE run_id=$1`, r.RunID); err != nil {
+		t.Fatal(err)
+	}
+	if err := scope.Rollback(); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-result:
+		if !errors.Is(err, ErrCIActLaunchDenied) {
+			t.Fatalf("expired lease passed guard: %v", err)
+		}
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
 }
 
 func checkActLedger(t *testing.T, a, b *ParityCILedger) {
@@ -99,6 +164,26 @@ func checkActLedger(t *testing.T, a, b *ParityCILedger) {
 	}
 	if !x.won {
 		x, y = y, x
+	}
+	if ok, err := x.ledger.ReserveActCell(ctx, x.lease, "build"); err != nil || !ok {
+		t.Fatalf("reserve secret cell: %t %v", ok, err)
+	}
+	previous := CISecretRevision(nil)
+	// The other connection commits a binding after release and before start.
+	if n, err := y.ledger.ApplySecretFrontier(ctx, CISecretReceipt{Coordinate: run.Coordinate, EventID: "binding", Author: "owner", AdvertisementID: "advert"}, []CISecretOperation{{Name: "WORKFLOW_SECRETS_DECRYPTION_BUNKER", KeyID: "test", Ciphertext: []byte("fixture-ciphertext")}}); err != nil || n != 1 {
+		t.Fatalf("commit binding: %d %v", n, err)
+	}
+	started := false
+	startCell := func() error { started = true; return nil }
+	if err := x.ledger.StartActSecretCell(ctx, x.lease, "build", previous, startCell); !errors.Is(err, ErrCISecretFrontierChanged) || started {
+		t.Fatalf("stale secret grant started: %t %v", started, err)
+	}
+	frontier, err := x.ledger.SecretFrontier(ctx, run.Coordinate)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := x.ledger.StartActSecretCell(ctx, x.lease, "build", CISecretRevision(frontier), startCell); err != nil || !started {
+		t.Fatalf("current secret grant not started: %t %v", started, err)
 	}
 	const relay = "wss://repo.example/"
 	rec := ActJobReceipt{Job: "build", EventID: "id", Author: "act-key", State: "accepted", Relay: relay, Raw: []byte(`{"fixture_only":"terminal raw"}`)}
