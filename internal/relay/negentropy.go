@@ -1,9 +1,7 @@
 package relay
 
 import (
-	"bytes"
 	"context"
-	"encoding/hex"
 	"errors"
 	"slices"
 	"strings"
@@ -11,75 +9,16 @@ import (
 	"fiatjaf.com/nostr"
 	"fiatjaf.com/nostr/nip77/negentropy"
 	"fiatjaf.com/nostr/nip77/negentropy/storage/vector"
+	"github.com/sharegap/grasp-gitea/internal/negserver"
 )
 
 var errNegIncompatible = errors.New("peer cannot reconcile this NIP-77 scope")
 
-// The pinned decoder allocates from wire lengths. Validate the length-bearing
-// fields before calling it, including on a peer that advertised NIP-77.
+// The pinned decoder allocates from wire lengths. Validate every
+// length-bearing field before calling it, including on a peer that
+// advertised NIP-77.
 func validNegMessage(message string) bool {
-	if len(message) > 2<<20 {
-		return false
-	}
-	raw, err := hex.DecodeString(message)
-	if err != nil || len(raw) < 2 || raw[0] != negentropy.ProtocolVersion {
-		return false
-	}
-	r := bytes.NewReader(raw[1:])
-	var ts nostr.Timestamp
-	var prefix []byte
-	for r.Len() > 0 {
-		delta, err := negentropy.ReadVarInt(r)
-		if err != nil || delta < 0 {
-			return false
-		}
-		next := negentropy.InfiniteBound.Timestamp
-		if delta > 0 {
-			if int64(delta-1) >= int64(next-ts) {
-				return false
-			}
-			next = ts + nostr.Timestamp(delta-1)
-		}
-		length, err := negentropy.ReadVarInt(r)
-		if err != nil || length < 0 || length > 32 || length > r.Len() {
-			return false
-		}
-		id := make([]byte, length)
-		_, _ = r.Read(id)
-		if next == ts && bytes.Compare(prefix, id) >= 0 && (ts != 0 || prefix != nil) {
-			return false
-		}
-		if delta == 0 && length != 0 {
-			return false
-		}
-		ts, prefix = next, id
-		mode, err := negentropy.ReadVarInt(r)
-		if err != nil {
-			return false
-		}
-		var payload int
-		switch negentropy.Mode(mode) {
-		case negentropy.SkipMode:
-		case negentropy.FingerprintMode:
-			payload = negentropy.FingerprintSize
-		case negentropy.IdListMode:
-			count, err := negentropy.ReadVarInt(r)
-			if err != nil || count < 0 || count > r.Len()/32 {
-				return false
-			}
-			payload = count * 32
-		default:
-			return false
-		}
-		if payload > r.Len() {
-			return false
-		}
-		_, _ = r.Seek(int64(payload), 1)
-		if delta == 0 && r.Len() != 0 {
-			return false
-		}
-	}
-	return true
+	return len(message) <= 2<<20 && negserver.ValidMessage(message)
 }
 
 func (s *Session) reconcile(ctx context.Context, filter nostr.Filter, page int, snapshot Snapshot, process ProcessEvent) error {

@@ -120,6 +120,21 @@ func (s *Service) WalkVisible(ctx context.Context, f nostr.Filter, visit func(no
 	return s.walk(ctx, f, 0, visit)
 }
 
+// Snapshot is the fallible, bounded view a NIP-77 session reconciles over:
+// the same visibility predicate as REQ (lifecycle, blacklist, archive, held
+// and NIP-40 expiry), at most limit events, and the read error rather than a
+// silently shortened set. The filter's own limit is not applied.
+func (s *Service) Snapshot(ctx context.Context, f nostr.Filter, limit int, visit func(nostr.Event) bool) error {
+	if limit <= 0 {
+		return errors.New("snapshot requires a positive bound")
+	}
+	f.Limit = 0
+	if err := s.walk(ctx, f, limit, visit); err != nil {
+		return err
+	}
+	return ctx.Err()
+}
+
 func (s *Service) Query(ctx context.Context, f nostr.Filter, maxLimit int) iter.Seq[nostr.Event] {
 	if f.Limit > 0 {
 		maxLimit = min(f.Limit, maxLimit)

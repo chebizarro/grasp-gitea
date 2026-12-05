@@ -4,6 +4,7 @@ package main
 
 import (
 	"context"
+	"net/http"
 	"net/http/httptest"
 	"path/filepath"
 	"strings"
@@ -18,21 +19,34 @@ import (
 	"fiatjaf.com/nostr/nip77/negentropy/storage/vector"
 	"github.com/coder/websocket"
 	"github.com/coder/websocket/wsjson"
+	"github.com/sharegap/grasp-gitea/internal/config"
+	"github.com/sharegap/grasp-gitea/internal/negserver"
 	"github.com/sharegap/grasp-gitea/internal/repoadmission"
 	"github.com/sharegap/grasp-gitea/internal/repolifecycle"
 )
 
 // NEG-OPEN snapshots visible IDs; REQ must still consult the admission
 // ledger and expiry for an ID learned from an older snapshot.
+// The khatru variants document the pinned library's own NIP-77 behaviour;
+// production never enables it. The served variants run the same checks on
+// the path the embedded relay actually serves (negserver behind the splice).
 func TestKhatruNegentropyVisibilitySnapshot(t *testing.T) {
-	testKhatruNegentropyVisibilitySnapshot(t, false)
+	testKhatruNegentropyVisibilitySnapshot(t, false, false)
 }
 
 func TestLifecycleNegentropyVisibilitySnapshot(t *testing.T) {
-	testKhatruNegentropyVisibilitySnapshot(t, true)
+	testKhatruNegentropyVisibilitySnapshot(t, true, false)
 }
 
-func testKhatruNegentropyVisibilitySnapshot(t *testing.T, lifecycle bool) {
+func TestServedNegentropyVisibilitySnapshot(t *testing.T) {
+	testKhatruNegentropyVisibilitySnapshot(t, false, true)
+}
+
+func TestServedLifecycleNegentropyVisibilitySnapshot(t *testing.T) {
+	testKhatruNegentropyVisibilitySnapshot(t, true, true)
+}
+
+func testKhatruNegentropyVisibilitySnapshot(t *testing.T, lifecycle, served bool) {
 	var now atomic.Int64
 	now.Store(100)
 	event := nostr.Event{Kind: 39842, CreatedAt: 99, Tags: nostr.Tags{{"d", "probe"}, {"expiration", "101"}}}
@@ -40,7 +54,7 @@ func testKhatruNegentropyVisibilitySnapshot(t *testing.T, lifecycle bool) {
 		t.Fatal(err)
 	}
 	r := khatru.NewRelay()
-	r.Negentropy = true
+	r.Negentropy = !served
 	raw := &lmdb.LMDBBackend{Path: filepath.Join(t.TempDir(), "lmdb")}
 	if err := raw.Init(); err != nil {
 		t.Fatal(err)
@@ -59,8 +73,16 @@ func testKhatruNegentropyVisibilitySnapshot(t *testing.T, lifecycle bool) {
 	admission := repoadmission.New(ledger, raw, func(context.Context, repoadmission.Input) (repoadmission.Decision, error) {
 		return repoadmission.Decision{}, nil
 	}, nil, options...)
-	wireEmbeddedAdmission(context.Background(), r, admission, "")
-	server := httptest.NewServer(r)
+	drain := wireEmbeddedAdmission(context.Background(), r, admission, "")
+	var handler http.Handler = r
+	if served {
+		registry := &profileRegistry{}
+		if err := serveEmbeddedNegentropy(registry, r, nil, negserver.DefaultLimits(), embeddedNegentropySnapshot(context.Background(), drain, admission), func(r *http.Request) string { return r.RemoteAddr }, nil); err != nil {
+			t.Fatal(err)
+		}
+		handler = drain.wrap(graspNIP11Handler(r, config.Config{ParityConfig: config.ParityConfig{GRASP02Enabled: true}}, nil, registry))
+	}
+	server := httptest.NewServer(handler)
 	defer server.Close()
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
@@ -110,7 +132,7 @@ func testKhatruNegentropyVisibilitySnapshot(t *testing.T, lifecycle bool) {
 		t.Fatalf("fresh NEG-OPEN did not exclude the expired ID: %s", got)
 	}
 	if got := exchange("NEG-MSG", "old", message); !strings.HasPrefix(got, `["NEG-MSG","old",`) || !strings.Contains(got, id) {
-		t.Fatalf("pinned khatru no longer returns the ID from its sealed snapshot: %s", got)
+		t.Fatalf("the session no longer returns the ID from its NEG-OPEN snapshot: %s", got)
 	}
 	if got := exchange("REQ", "req", filter); got != `["EOSE","req"]` {
 		t.Fatalf("REQ for a stale ID should return only EOSE: %s", got)

@@ -6,6 +6,7 @@ import (
 
 	"github.com/sharegap/grasp-gitea/internal/grasp06"
 	"github.com/sharegap/grasp-gitea/internal/graspprivate"
+	"github.com/sharegap/grasp-gitea/internal/negserver"
 )
 
 // profileRegistry is boot wiring plus runtime worker readiness, not an
@@ -18,6 +19,23 @@ type profileRegistry struct {
 	private     *graspprivate.Gate // assigned before any private listener is served
 	submissions *grasp06.Service
 	contributor atomic.Bool
+	// negentropy is set before serving when NIP-77 is wired: through
+	// publicRelay in public mode, through the private gate in private mode.
+	negentropy  *negserver.Server
+	publicRelay *negserver.Ingress
+}
+
+// negentropyServed reports whether new connections get NIP-77 answered, so
+// NIP-11 never advertises a responder that is no longer on the path.
+func negentropyServed(registry []*profileRegistry) bool {
+	if len(registry) == 0 || registry[0] == nil || registry[0].negentropy == nil {
+		return false
+	}
+	r := registry[0]
+	if r.private != nil {
+		return r.private.Negentropy == r.negentropy
+	}
+	return r.publicRelay.Serving()
 }
 
 func (p *profileRegistry) relayReady(live, retained bool) {
