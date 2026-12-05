@@ -438,6 +438,22 @@ Run this to execute the bridge test suite in a single container (no live service
 make selftest
 ```
 
+### Go race gate
+
+Run `./scripts/test-race.sh` on a Go race-supported platform with cgo enabled
+and a C toolchain available. It runs `go test -race -count=1` over `./...`
+in both the default and `full` build modes, even if the first mode fails.
+It exits nonzero if either run reports a race or fails for any other reason.
+
+The gate disables Go's `checkptr` instrumentation only for the exact
+`fiatjaf.com/nostr` package, not its subpackages or any other package.
+Race instrumentation stays enabled, including for `fiatjaf.com/nostr`.
+The pinned version stores a string data pointer in a `uintptr` and converts
+it back during event serialization (`event.go:196,245`), which Go 1.26
+rejects under `checkptr`. The exemption does not fix that invalid conversion
+or check other unsafe pointer operations in that package. Remove it when a
+compatible pin with the upstream `unsafe.Add` fix is adopted (phase1-36y).
+
 ## Build modes
 
 - Sidecar/default build:
