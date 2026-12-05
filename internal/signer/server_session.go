@@ -29,15 +29,19 @@ type bridgeSessionStore interface {
 }
 
 type DurableSignetSigner struct {
-	bunker    BunkerSigner
-	pubKey    string
-	bunkerURI string
-	st        bridgeSessionStore
-	logger    *slog.Logger
+	bunker       BunkerSigner
+	pubKey       string
+	clientPubKey nostr.PubKey
+	bunkerURI    string
+	st           bridgeSessionStore
+	logger       *slog.Logger
 }
 
 // PublicKey returns the remote signer's pubkey (hex).
 func (d *DurableSignetSigner) PublicKey() string { return d.pubKey }
+
+// ClientPublicKey identifies the persisted NIP-46 app without exposing its secret.
+func (d *DurableSignetSigner) ClientPublicKey() nostr.PubKey { return d.clientPubKey }
 
 // Close releases the long-lived NIP-46 relay subscription.
 func (d *DurableSignetSigner) Close() error {
@@ -167,11 +171,12 @@ func connectSignetSession(ctx context.Context, st bridgeSessionStore, clientKey 
 	}
 
 	signer := &DurableSignetSigner{
-		bunker:    client,
-		pubKey:    pubKey.Hex(),
-		bunkerURI: durableURI,
-		st:        st,
-		logger:    logger,
+		bunker:       client,
+		pubKey:       pubKey.Hex(),
+		clientPubKey: clientKey.Public(),
+		bunkerURI:    durableURI,
+		st:           st,
+		logger:       logger,
 	}
 	retained = true
 	return signer, nil

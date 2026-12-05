@@ -25,17 +25,27 @@ type secretAdvertisement struct {
 
 // SecretInbox owns ephemeral recipient keys. Advertisement bindings are
 // indexed by exact ID and never cause the incoming event to be stored.
+type enrollment struct {
+	scope, ad string
+	started   time.Time
+	expired   bool
+	done      chan struct{}
+	count     int
+	err       error
+}
+
 type SecretInbox struct {
-	Frontier  SecretFrontier
-	Authorize func(context.Context, string, nostr.PubKey) (bool, error)
-	Reserved  func(string) bool
-	Relays    []string
-	mu        sync.Mutex
-	current   *secretGeneration
-	ads       map[string]secretAdvertisement
-	closed    bool
-	ready     map[string]bool
-	changed   chan struct{}
+	Frontier    SecretFrontier
+	Authorize   func(context.Context, string, nostr.PubKey) (bool, error)
+	Reserved    func(string) bool
+	Relays      []string
+	mu          sync.Mutex
+	current     *secretGeneration
+	ads         map[string]secretAdvertisement
+	closed      bool
+	ready       map[string]bool
+	changed     chan struct{}
+	enrollments map[nostr.ID]*enrollment
 }
 
 func (s *SecretInbox) changes() <-chan struct{} {
@@ -110,6 +120,12 @@ func (s *SecretInbox) announce(ctx context.Context, p Publisher, now time.Time, 
 			return
 		}
 		delete(s.ads, id)
+		for _, a := range s.enrollments {
+			if a.ad == id {
+				a.expired = true
+			}
+		}
+		s.pruneEnrollments(time.Now())
 		gen.references--
 		if gen != s.current && gen.references == 0 {
 			clear(gen.key[:])
@@ -141,8 +157,77 @@ func (s *SecretInbox) Receive(ctx context.Context, ev nostr.Event, source string
 		return ErrInvalidSecretUpdate
 	}
 	defer clear(key[:])
-	_, err = s.Frontier.AcceptUpdate(ctx, &ev, &ad.event, key, normalized, nostr.Now(), s.Authorize, s.Reserved)
+	_, err = s.Frontier.acceptUpdate(ctx, &ev, &ad.event, key, normalized, nostr.Now(), s.Authorize, s.Reserved,
+		func(scope string, apply func() (int, error)) (int, error) {
+			return s.enroll(ctx, ev.ID, adID, scope, time.Now(), apply)
+		})
 	return err
+}
+
+// enroll limits only authenticated binding mutations. Retain outcomes (including
+// failures) until their exact advertisement expires; never evict valid replays
+// just to make room for more pairing attempts.
+func (s *SecretInbox) enroll(ctx context.Context, event nostr.ID, ad, scope string, now time.Time, apply func() (int, error)) (int, error) {
+	s.mu.Lock()
+	s.pruneEnrollments(now)
+	if prior := s.enrollments[event]; prior != nil {
+		s.mu.Unlock()
+		select {
+		case <-ctx.Done():
+			return 0, ctx.Err()
+		case <-prior.done:
+			return prior.count, prior.err
+		}
+	}
+	_, known := s.ads[ad]
+	if !known || s.closed || len(s.enrollments) >= 4096 {
+		s.mu.Unlock()
+		return 0, ErrInvalidSecretUpdate
+	}
+	var pending, recentScope, recentGlobal int
+	for _, entry := range s.enrollments {
+		select {
+		case <-entry.done:
+		default:
+			pending++
+			if entry.scope == scope {
+				s.mu.Unlock()
+				return 0, ErrInvalidSecretUpdate
+			}
+		}
+		if now.Sub(entry.started) < time.Minute {
+			recentGlobal++
+			if entry.scope == scope {
+				recentScope++
+			}
+		}
+	}
+	if pending >= 4 || recentScope >= 2 || recentGlobal >= 16 {
+		s.mu.Unlock()
+		return 0, ErrInvalidSecretUpdate
+	}
+	entry := &enrollment{scope: scope, ad: ad, started: now, done: make(chan struct{})}
+	if s.enrollments == nil {
+		s.enrollments = make(map[nostr.ID]*enrollment)
+	}
+	s.enrollments[event] = entry
+	s.mu.Unlock()
+	entry.count, entry.err = apply()
+	close(entry.done)
+	return entry.count, entry.err
+}
+
+// Retain expired entries while in flight and for their full rate window.
+func (s *SecretInbox) pruneEnrollments(now time.Time) {
+	for id, a := range s.enrollments {
+		if a.expired && now.Sub(a.started) >= time.Minute {
+			select {
+			case <-a.done:
+				delete(s.enrollments, id)
+			default:
+			}
+		}
+	}
 }
 
 func (s *SecretInbox) Close() {

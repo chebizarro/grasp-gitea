@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -44,6 +45,7 @@ type ParityConfig struct {
 	GRASPCIExecutionPolicy, GRASPCIStateMode                                            string
 	GRASPCIRelays, GRASPCIActSelectors                                                  []string
 	GRASPCIProviderPubkeys, GRASPCISecretProviderPubkeys, GRASPCISecretInboxRelays      []string
+	GRASPPrivateCIBunkerRelays                                                          []string
 	GRASPCISecretStorageKeyFile, GRASPCIOperatorSecretsFile                             string
 
 	prsRootExplicit, bootstrapRelaysExplicit, ciRelaysExplicit bool
@@ -131,6 +133,7 @@ func (c *Config) loadParity() error {
 		{"GRASP_CI_RELAYS", &p.GRASPCIRelays, parityRelay}, {"GRASP_CI_ACT_SELECTORS", &p.GRASPCIActSelectors, parityActSelector},
 		{"GRASP_CI_PROVIDER_PUBKEYS", &p.GRASPCIProviderPubkeys, parityPubkey}, {"GRASP_CI_SECRET_PROVIDER_PUBKEYS", &p.GRASPCISecretProviderPubkeys, parityPubkey},
 		{"GRASP_CI_SECRET_INBOX_RELAYS", &p.GRASPCISecretInboxRelays, parityRelay},
+		{"GRASP_PRIVATE_CI_BUNKER_RELAYS", &p.GRASPPrivateCIBunkerRelays, parityRelay},
 	} {
 		raw := strings.TrimSpace(os.Getenv(setting.key))
 		if raw == "" {
@@ -280,6 +283,7 @@ func (c *Config) ValidateParityStartup() error {
 		{"GRASP03_BOOTSTRAP_RELAYS", p.GRASP03BootstrapRelays, p.GRASP03Enabled},
 		{"GRASP_CI_RELAYS", p.GRASPCIRelays, p.GRASPCIEnabled},
 		{"GRASP_CI_SECRET_INBOX_RELAYS", p.GRASPCISecretInboxRelays, true},
+		{"GRASP_PRIVATE_CI_BUNKER_RELAYS", p.GRASPPrivateCIBunkerRelays, p.GRASP08Enabled},
 	} {
 		if !group.enabled {
 			continue
@@ -633,9 +637,33 @@ func (p ParityConfig) OpenCICoordinatorSigner() (nostr.SecretKey, error) {
 	return signer, nil
 }
 
+// CIReservedSigningKeys identifies locally configured signing roles that
+// cannot be reused by a repository's NIP-46 bunker connection.
+func (c Config) CIReservedSigningKeys() []nostr.PubKey {
+	keys := []nostr.PubKey{c.servicePub, c.ciCoordinatorPub, c.ciActPub, c.keeperPub}
+	if kind, decoded, err := nip19.Decode(c.BridgeNsec); err == nil && kind == "nsec" {
+		if sk, ok := decoded.(nostr.SecretKey); ok {
+			keys = append(keys, sk.Public())
+			clear(sk[:])
+		}
+	}
+	return keys
+}
+
 // OpenCIStorageKey rechecks decoded key separation using the actual bytes
 // read at worker startup, not file identity or filename alone.
-func (c Config) OpenCIStorageKey() ([32]byte, error) {
+// CIStoragePublicKey detects key reuse without exposing secret storage bytes.
+func CIStoragePublicKey(key [32]byte) nostr.PubKey {
+	defer clear(key[:])
+	var scalar btcec.ModNScalar
+	defer scalar.Zero()
+	if scalar.SetByteSlice(key[:]) || scalar.IsZero() {
+		return nostr.PubKey{}
+	}
+	return nostr.SecretKey(key).Public()
+}
+
+func (c Config) OpenCIStorageKey(activeBridgeKeys ...nostr.PubKey) ([32]byte, error) {
 	keyFile, err := os.OpenFile(c.GRASPCISecretStorageKeyFile, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
 	if err != nil {
 		return [32]byte{}, fmt.Errorf("cannot open CI secret storage key")
@@ -665,6 +693,10 @@ func (c Config) OpenCIStorageKey() ([32]byte, error) {
 
 	if key == ([32]byte{}) {
 		return [32]byte{}, fmt.Errorf("CI secret storage key must not be zero")
+	}
+	if pub := CIStoragePublicKey(key); pub != (nostr.PubKey{}) && slices.Contains(activeBridgeKeys, pub) {
+		clear(key[:])
+		return [32]byte{}, fmt.Errorf("CI secret storage key must not reuse an active bridge signing identity")
 	}
 	if typ, decoded, err := nip19.Decode(c.BridgeNsec); err == nil && typ == "nsec" {
 		if signer, ok := decoded.(nostr.SecretKey); ok && subtle.ConstantTimeCompare(signer[:], key[:]) == 1 {

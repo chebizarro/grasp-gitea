@@ -13,9 +13,11 @@ import (
 	"github.com/sharegap/grasp-gitea/internal/graspci/nixprovider"
 	"github.com/sharegap/grasp-gitea/internal/graspci/wire"
 	"github.com/sharegap/grasp-gitea/internal/graspci/workflow"
+	"github.com/sharegap/grasp-gitea/internal/graspprivate"
 	"github.com/sharegap/grasp-gitea/internal/nostrauthz"
 	"github.com/sharegap/grasp-gitea/internal/nostrstate"
 	"github.com/sharegap/grasp-gitea/internal/policy"
+	"github.com/sharegap/grasp-gitea/internal/publisher"
 	"github.com/sharegap/grasp-gitea/internal/relay"
 	"github.com/sharegap/grasp-gitea/internal/repoadmission"
 	"net/http"
@@ -176,15 +178,29 @@ func ciStatusPlacement(sqlite *store.SQLiteStore) func(context.Context, string) 
 	}
 }
 
-func openCISecretInbox(cfg config.Config, intake *graspci.Coordinator, ledger *store.ParityCILedger) (*graspci.SecretInbox, error) {
+func openCISecretInbox(ctx context.Context, cfg config.Config, intake *graspci.Coordinator, ledger *store.ParityCILedger, bridge publisher.ServerSigner) (*graspci.SecretInbox, error) {
 	if intake == nil || cfg.GRASPCISecretStorageKeyFile == "" {
 		return nil, nil
 	}
-	key, err := cfg.OpenCIStorageKey()
+	var activeBridgeKeys []nostr.PubKey
+	if bridge != nil {
+		user, err := nostr.PubKeyFromHex(bridge.PublicKey())
+		if err != nil {
+			return nil, errors.New("invalid active bridge signer identity")
+		}
+		activeBridgeKeys = append(activeBridgeKeys, user)
+		if remote, ok := bridge.(interface{ ClientPublicKey() nostr.PubKey }); ok {
+			activeBridgeKeys = append(activeBridgeKeys, remote.ClientPublicKey())
+		}
+	}
+	key, err := cfg.OpenCIStorageKey(activeBridgeKeys...)
 	if err != nil {
 		return nil, err
 	}
 	defer clear(key[:])
+	if err := ledger.ScrubCISecretWAL(ctx); err != nil {
+		return nil, err
+	}
 	digest := sha256.Sum256(key[:])
 	id := hex.EncodeToString(digest[:])
 	ring, err := graspci.NewSecretKeyring(id, map[string][32]byte{id: key})
@@ -201,7 +217,11 @@ func openCISecretInbox(cfg config.Config, intake *graspci.Coordinator, ledger *s
 			inboxes = append(inboxes, normalized)
 		}
 	}
-	return &graspci.SecretInbox{Frontier: graspci.SecretFrontier{Keys: ring, Store: ledger}, Relays: inboxes,
+	bunker, err := openCISecretBunker(cfg, digest, config.CIStoragePublicKey(key), activeBridgeKeys...)
+	if err != nil {
+		return nil, err
+	}
+	return &graspci.SecretInbox{Frontier: graspci.SecretFrontier{Keys: ring, Store: ledger, Bunker: bunker}, Relays: inboxes,
 		Authorize: func(ctx context.Context, raw string, actor nostr.PubKey) (bool, error) {
 			coord, err := nostrauthz.ParseRepositoryCoordinate(raw)
 			if err != nil || coord.OwnerPubkey != actor.Hex() {
@@ -214,6 +234,42 @@ func openCISecretInbox(cfg config.Config, intake *graspci.Coordinator, ledger *s
 			return name == "PATH" || name == "HOME" || name == "SHELL" || name == "PWD" || name == "TMPDIR" || strings.HasPrefix(name, "NGIT_CI_") || strings.HasPrefix(name, "GITHUB_") || strings.HasPrefix(name, "LD_") || strings.HasPrefix(name, "DYLD_")
 		},
 	}, nil
+}
+
+func openCISecretBunker(cfg config.Config, storageDigest [32]byte, storagePub nostr.PubKey, activeBridgeKeys ...nostr.PubKey) (*graspci.SecretBunker, error) {
+	reserved := append(cfg.CIReservedSigningKeys(), activeBridgeKeys...)
+	reserved = append(reserved, storagePub)
+	bunker := &graspci.SecretBunker{
+		PermitClient: func(key nostr.SecretKey) bool {
+			defer clear(key[:])
+			return sha256.Sum256(key[:]) != storageDigest && !slices.Contains(reserved, key.Public())
+		},
+		PermitUser: func(key nostr.PubKey) bool { return !slices.Contains(reserved, key) },
+	}
+	if !cfg.GRASP08Enabled {
+		return bunker, nil
+	}
+	var approved []string
+	for _, raw := range cfg.GRASPPrivateCIBunkerRelays {
+		endpoint, err := relay.NormalizeEndpoint(raw)
+		if err != nil || !strings.HasPrefix(endpoint, "wss://") {
+			return nil, errors.New("invalid private CI bunker relay")
+		}
+		approved = append(approved, endpoint)
+	}
+	bunker.EstablishedOnly = true
+	bunker.Connect = func(ctx context.Context, endpoint string, sign relay.AuthSigner) (*relay.Session, error) {
+		if !slices.Contains(approved, endpoint) {
+			return nil, graspci.ErrSecretStartupFailure
+		}
+		client := relay.NewClient(sign)
+		caps, err := client.Probe(ctx, endpoint)
+		if err != nil || !graspprivate.PrivatePeer(endpoint, caps) {
+			return nil, graspci.ErrSecretStartupFailure
+		}
+		return client.Connect(ctx, endpoint)
+	}
+	return bunker, nil
 }
 
 type ciRelayDialer struct {
@@ -382,11 +438,11 @@ func openCINix(cfg config.Config, sqlite *store.SQLiteStore, admission *repoadmi
 		return a, nil
 	}
 	if inbox != nil {
-		worker.Secrets = func(ctx context.Context, b graspci.NixPlanBinding, names []string) (map[string][]byte, error) {
+		worker.Secrets = func(ctx context.Context, b graspci.NixPlanBinding, keys *graspci.RunSecretKeys, names []string) (map[string][]byte, error) {
 			if b.PRBound {
 				return nil, graspci.ErrSecretStartupFailure
 			}
-			return inbox.Frontier.Release(ctx, b.Trigger, []string{b.Trigger.Coordinate.String()}, names, nil, func(ctx context.Context, t graspci.Trigger, coordinate string) (bool, error) {
+			return inbox.Frontier.ReleaseForRun(ctx, keys, b.Trigger, []string{b.Trigger.Coordinate.String()}, names, nil, func(ctx context.Context, t graspci.Trigger, coordinate string) (bool, error) {
 				current, err := intake.ResolveScope(ctx, t.Coordinate)
 				return err == nil && coordinate == t.Coordinate.String() && current.Eligible && current.Maintainers[t.Event.PubKey.Hex()] && intake.RepositoryReady(coordinate), err
 			})

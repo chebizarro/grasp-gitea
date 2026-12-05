@@ -684,6 +684,13 @@ func (s *Session) Publish(ctx context.Context, event nostr.Event) (Frame, error)
 // PublishSignedJSON sends persisted signed event bytes verbatim and waits for
 // the exact event's OK. It does not reserialize the supplied JSON object.
 func (s *Session) PublishSignedJSON(ctx context.Context, raw []byte) (Frame, error) {
+	return s.PublishSignedJSONFenced(ctx, raw, nil)
+}
+
+// PublishSignedJSONFenced runs fence around each exact wire write, including
+// an AUTH retry. The correlated OK is awaited after the fence is released.
+func (s *Session) PublishSignedJSONFenced(ctx context.Context, raw []byte, fence func(context.Context, func() error) error) (Frame, error) {
+
 	var event nostr.Event
 	if err := json.Unmarshal(raw, &event); err != nil {
 		return Frame{}, fmt.Errorf("invalid persisted event JSON: %w", err)
@@ -696,7 +703,11 @@ func (s *Session) PublishSignedJSON(ctx context.Context, raw []byte) (Frame, err
 	frame = append(frame, raw...)
 	frame = append(frame, ']')
 	return s.publish(ctx, event.ID, func(ctx context.Context) error {
-		return s.writeFrame(ctx, frame)
+		write := func() error { return s.writeFrame(ctx, frame) }
+		if fence != nil {
+			return fence(ctx, write)
+		}
+		return write()
 	})
 }
 

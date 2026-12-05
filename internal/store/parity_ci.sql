@@ -149,3 +149,11 @@ CREATE TABLE IF NOT EXISTS ci_outbox (
 CREATE UNIQUE INDEX IF NOT EXISTS ci_outbox_wire_key ON ci_outbox(event_id,destination) WHERE event_id IS NOT NULL;
 CREATE UNIQUE INDEX IF NOT EXISTS ci_outbox_gitea_key ON ci_outbox(run_id,transition_revision,destination) WHERE run_id IS NOT NULL;
 CREATE INDEX IF NOT EXISTS ci_outbox_due ON ci_outbox(next_attempt_at) WHERE acknowledged_at IS NULL;
+
+CREATE TABLE IF NOT EXISTS ci_nix_secret_grants (
+    allocation_id TEXT NOT NULL PRIMARY KEY REFERENCES ci_allocations(allocation_id) ON DELETE CASCADE,
+    revision TEXT NOT NULL,
+    possibly_sent INTEGER NOT NULL DEFAULT 0 CHECK (possibly_sent IN (0,1)),
+    first_token TEXT NOT NULL DEFAULT '',
+    first_fence BIGINT NOT NULL DEFAULT 0
+);
