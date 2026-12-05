@@ -15,8 +15,8 @@ HTTP without ever holding Gitea credentials.
 
 - relay subscriber for NIP-34 repository announcements (kind `30617`)
 - automatic Gitea org/repo provisioning for clone URLs matching `CLONE_PREFIX`
-- automatic repo archival when a later announcement removes this server from `clone` tags
-- proactive sync listener for repository state events (best-effort local ref update)
+- embedded GRASP service in the `full` build, with opt-in sync, archive, contributor and private profiles (see below)
+- best-effort repository-state listener in legacy deployments
 - user-signed NIP-34 publishing: owner/contributor events are built unsigned, queued, and signed through the user's NIP-46 bunker grant when `SIGNER_MASTER_KEY` is configured
 - transition fallback to legacy bridge-signed publishing when the signer subsystem is disabled; unlinked contributor actors are skipped rather than bridge-signed
 - SQLite mapping store for `{npub}/{repo-id} -> gitea repo`
@@ -58,6 +58,51 @@ cp .env.example .env
 make build
 ./bin/grasp-bridge
 ```
+
+## GRASP profiles and CI
+
+The profiles below are opt-in, boot-time settings. Build with `-tags full`
+(and the LMDB build dependencies) and set `EMBEDDED_RELAY=true`. The sidecar
+build cannot enforce or advertise these profiles. GRASP-01 is the base
+embedded service. Advertisement is not proof of conformance: read the
+[release evidence](docs/reviews/parity-release-evidence.md) before enabling a
+profile. See [upgrading](docs/UPGRADING.md) for ingress and storage requirements.
+
+| Feature | Enable and configure |
+|---|---|
+| GRASP-02 proactive sync | `GRASP02_ENABLED=true` and `GRASP_SERVICE_SIGNER_FILE`. The service follows accepted announcements' relay targets, with historical catch-up and live subscriptions, and reconciles missing Git data. Client-role negentropy falls back to REQ/EOSE; server-role NIP-77 is off. |
+| GRASP-03 Sync+ | `GRASP03_ENABLED=true` plus GRASP-02. `GRASP03_BOOTSTRAP_RELAYS` defaults to effective `RELAY_URLS`; discovery follows eligible authors' inboxes. |
+| GRASP-05 archive | `GRASP05_ENABLED=true` plus GRASP-02 and guarded full proxy. Choose archive sources with `GRASP_ARCHIVE_ALL`, `GRASP_ARCHIVE_WHITELIST`, `GRASP_ARCHIVE_SERVICES`; cap archive-all growth with `GRASP_ARCHIVE_MAX_REPOS` (128) and `GRASP_ARCHIVE_MAX_BYTES` (16 GiB). `GRASP_ARCHIVE_READ_ONLY` defaults to true. Legacy `GRASP05_ARCHIVE_MODE` is inert; it neither enables GRASP-05 nor archives on clone-tag removal. |
+| GRASP-06 contributor submissions | `GRASP06_ENABLED=true` plus GRASP-02, never with GRASP-08. `/prs/` stages pushes and promotes matching signed PR events in either arrival order. Set `GRASP_PRS_ROOT` (defaults to `prs` beside `DB_PATH`; separate from Gitea, relay and database storage, no symlinks or writable ancestors) and optionally `GRASP_PRS_MAX_PUSH_BYTES` (128 MiB), `GRASP_PRS_MAX_REFS` (64) and `GRASP_PRS_MAX_DISK_BYTES` (10 GiB). |
+| GRASP-08 private service | `GRASP08_ENABLED=true` plus GRASP-02, guarded full proxy, fresh private storage and explicit `GRASP_PRIVATE_MEMBERS`. `GRASP_PRIVATE_PUBLIC_ORIGIN` defaults to `GRASP_PUBLIC_URL` and must be a canonical HTTPS origin. NIP-42 gates relay sessions, NIP-98 gates Git, and the service signer is the NIP-11 owner and outbound authentication identity. |
+| Repository lifecycle | `GRASP_LIFECYCLE_ENABLED=true` plus GRASP-02 and guarded full proxy. Enforces NIP-09 and NIP-62; `GRASP_DELETION_DISRESPECTOR=true` accepts requests without enforcement or advertisement. `GRASP_HOLDING_RETENTION` defaults to `2160h` (90 days); request retention windows are separate and fixed. |
+| Blossom retention | Set both `GRASP_BLOSSOM_KEEPER_URL` (HTTPS origin) and `GRASP_BLOSSOM_KEEPER_SIGNER_FILE`. `GRASP_BLOSSOM_MEMBER_BYTES` (50 GiB) and `GRASP_BLOSSOM_NONMEMBER_BYTES` (10 GiB) cap retention. This is a keeper, not an upload service; unavailable in private mode. |
+
+Public admission also supports `GRASP_REPO_BLACKLIST` and `GRASP_REPO_WHITELIST`.
+Match and denial lists accept `npub`, `npub/identifier`, or identifier; the
+blacklist wins. Archive service matches use hostnames. Lists in this section
+are comma-separated. Signer files must be absolute, owner-only regular files
+containing distinct `nsec` keys; do not reuse `BRIDGE_NSEC`.
+
+**NIP-C1 CI:** set `GRASP_CI_ENABLED=true`, `CI_TRIGGER_REPOS`, and
+`GRASP_CI_COORDINATOR_SIGNER_FILE`. `GRASP_CI_EXECUTION_POLICY` is `automatic`
+(default) or `request-required`. `GRASP_CI_RELAYS` defaults to effective
+`RELAY_URLS` in public mode; private CI requires explicit protected `wss://`
+relays. `GRASP_CI_STATE_MODE=shared` requires `POSTGRES_DSN`; keep one relay and
+repository-maintenance owner per storage domain. The ledger binds signing
+identities at startup; do not replace those keys as an ordinary restart.
+
+`GRASP_CI_NIX_ENABLED=true` requires public CI, discovery relays and
+`GRASP_CI_PROVIDER_PUBKEYS`. `GRASP_CI_SECRET_PROVIDER_PUBKEYS` must be a subset
+of those providers. Configure `GRASP_CI_SECRET_INBOX_RELAYS` and
+`GRASP_CI_SECRET_STORAGE_KEY_FILE` together for secret intake; optional
+operator secrets use `GRASP_CI_OPERATOR_SECRETS_FILE`. Private bunker sealing
+uses explicitly approved `GRASP_PRIVATE_CI_BUNKER_RELAYS`. PR-bound runs do not
+receive secrets. `GRASP_CI_ACT_SELECTORS` entries (`act:<label>`) require a
+separate `GRASP_CI_ACT_SIGNER_FILE`; those settings alone do not install an
+executor. See [the parity deployment guide](docs/deploy/grasp-parity.md) for
+act executor setup and limitations. Legacy Loom mode is separate; NIP-C1
+remote act through Loom is not implemented.
 
 ## Environment
 

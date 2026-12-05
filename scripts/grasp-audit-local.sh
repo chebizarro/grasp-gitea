@@ -3,6 +3,11 @@
 set -euo pipefail
 
 usage() { echo "Usage: $0 NGIT_GRASP_CHECKOUT [02,03,05,06,lifecycle|off] [PORT_BASE]" >&2; exit 2; }
+mode=audit
+if [[ ${1:-} == --ngit-e2e ]]; then
+ mode=ngit
+ shift
+fi
 [[ $# -ge 1 && $# -le 3 ]] || usage
 reference=$(cd "$1" && pwd -P)
 profiles=${2:-02,06}
@@ -14,7 +19,11 @@ case "$profiles" in
 esac
 has() { [[ ",$profiles," == *",$1,"* ]]; }
 if (has 03 || has 05 || has 06 || has lifecycle) && ! has 02; then usage; fi
-[[ -f "$reference/grasp-audit/Cargo.toml" ]] || usage
+if [[ $mode == audit ]]; then
+ [[ -f "$reference/grasp-audit/Cargo.toml" ]] || usage
+else
+ [[ -x "$reference/ngit" && -x "$reference/git-remote-nostr" && $base -le 65531 ]] || usage
+fi
 repo=$(cd "$(dirname "$0")/.." && pwd -P)
 if [[ -d "$HOME/Library/Caches" ]]; then parent="$HOME/Library/Caches"; else parent="$HOME"; fi
 # Production rejects world-writable ancestors (including /tmp) for PR storage.
@@ -22,7 +31,8 @@ run=$(mktemp -d "$parent/grasp-audit-local.XXXXXXXX")
 label="grasp-audit-local=${run##*.}"
 forge="grasp-audit-gitea-${run##*.}"
 builder="grasp-audit-hook-${run##*.}"
-bridge_pid= child_pid=
+bridge_pid='' child_pid='' edge_pid=''
+# shellcheck disable=SC2329 # Invoked by the EXIT trap via cleanup.
 stop_group() {
  local pid=$1
  [[ -n $pid ]] || return 0
@@ -43,11 +53,13 @@ except ProcessLookupError:
 PY
  wait "$pid" 2>/dev/null || :
 }
+# shellcheck disable=SC2329 # Invoked by the EXIT trap.
 cleanup() {
  local rc=$?
  trap - EXIT
  trap '' INT TERM HUP
  stop_group "$child_pid"
+ stop_group "$edge_pid"
  stop_group "$bridge_pid"
  docker rm -fv "$builder" "$forge" >/dev/null 2>&1 || :
  local remaining
@@ -85,7 +97,9 @@ managed() {
 cd "$repo"
 export GIT_TERMINAL_PROMPT=0
 printf 'Building disposable binaries\n' >&2
-managed env CARGO_TARGET_DIR="$run/cargo" cargo build --locked --manifest-path "$reference/grasp-audit/Cargo.toml" --bin grasp-audit >&2
+if [[ $mode == audit ]]; then
+ managed env CARGO_TARGET_DIR="$run/cargo" cargo build --locked --manifest-path "$reference/grasp-audit/Cargo.toml" --bin grasp-audit >&2
+fi
 managed go build -tags full -o "$run/bridge" ./cmd/grasp-bridge >&2
 # Build the Linux hook against the same checkout and cached modules. Do not
 # mount host credentials into the container or fetch dependencies from it.
@@ -103,6 +117,14 @@ for address, port in zip(('127.0.0.1', '127.0.0.1', '0.0.0.0', '127.0.0.1'), sys
         s.bind((address, int(port)))
 PY
 mkdir -p "$run/gitea/git/repositories" "$run/state"
+relay_url="ws://127.0.0.1:$public"
+bridge_launcher=()
+if [[ $mode == ngit ]]; then
+ tls=$((base+4))
+ # shellcheck source=scripts/ngit-e2e-local.sh
+ source "$repo/scripts/ngit-e2e-local.sh"
+ start_ngit_edge "$run" "$public" "$tls"
+fi
 forge_password="Audit-$(openssl rand -hex 20)"
 forge_flags=()
 flags=()
@@ -141,15 +163,15 @@ if has 02; then flags+=("GRASP_SERVICE_SIGNER_FILE=$run/service-key"); fi
 if has lifecycle; then flags+=(GRASP_LIFECYCLE_ENABLED=true GITEA_FULL_PROXY_ENABLED=true); fi
 # The empty environment prevents loading operator credentials, relay URLs,
 # policy files or features other than those enabled above.
-python3 "$run/child.py" env -i PATH="$PATH" HOME="$run" TMPDIR="$run/tmp" \
+python3 "$run/child.py" "${bridge_launcher[@]+"${bridge_launcher[@]}"}" env -i PATH="$PATH" HOME="$run" TMPDIR="$run/tmp" \
  GITEA_URL="http://127.0.0.1:$base" GITEA_ADMIN_TOKEN="$token" GITEA_ADMIN_USER=auditadmin \
  LISTEN="127.0.0.1:$public" DB_PATH="$run/state/bridge.db" GRASP_CONFIG_PATH="$run/state/config.json" \
  GITEA_REPOSITORIES_PATH="$run/gitea/git/repositories" EMBEDDED_RELAY=true EMBEDDED_RELAY_PORT="$embedded" EMBEDDED_RELAY_DB="$run/state/relay" \
- GRASP_PUBLIC_URL="$origin" BRIDGE_PUBLIC_URL="$origin" GRASP_RELAY_URL="ws://127.0.0.1:$public" CLONE_PREFIX="$origin" \
+ GRASP_PUBLIC_URL="$origin" BRIDGE_PUBLIC_URL="$origin" GRASP_RELAY_URL="$relay_url" CLONE_PREFIX="$origin" \
  HOOK_BINARY_PATH=/usr/local/bin/grasp-pre-receive HOOK_RELAY_URL="ws://host.docker.internal:$embedded" \
  RELAY_URLS= NOSTR_RELAYS= BRIDGE_TOKENS_ENABLED=false AUTH_ENABLED=false \
  "${flags[@]}" "$run/bridge" >"$run/bridge.log" 2>&1 & bridge_pid=$!
-if ! managed curl --retry 15 --retry-all-errors --retry-delay 1 --max-time 3 -fsS -H 'Accept: application/nostr+json' "$origin/" >"$run/nip11.json"; then
+if ! managed curl --retry 15 --retry-all-errors --retry-delay 1 --max-time 3 -fsS -H 'Accept: application/nostr+json' "http://127.0.0.1:$public/" >"$run/nip11.json"; then
  tail -30 "$run/bridge.log" >&2; exit 2
 fi
 python3 - "$run/nip11.json" "$profiles" <<'PY'
@@ -159,6 +181,12 @@ expected = {'GRASP-01'} | ({'GRASP-'+p for p in sys.argv[2].split(',') if p != '
 if advertised != expected:
     raise SystemExit('unexpected advertised profiles: %s (expected %s)' % (sorted(advertised), sorted(expected)))
 PY
+if [[ $mode == ngit ]]; then
+ rc=0
+ managed env -i PATH="$PATH" HOME="$run" bash "$repo/scripts/ngit-e2e-local.sh" --client "$run" "$reference" "$public" "$tls" || rc=$?
+ if (( rc != 0 )); then tail -25 "$run/bridge.log" >&2; fi
+ exit "$rc"
+fi
 cmd=("$run/cargo/debug/grasp-audit" audit --service "$origin" --spec all --mode isolated --local --nsec-file "$run/audit-key" --json)
 printf '%q ' "${cmd[@]}" >&2; echo >&2
 rc=0
