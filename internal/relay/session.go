@@ -262,11 +262,20 @@ func (s *Session) read() {
 
 func (s *Session) route(raw []byte) error {
 	var v []json.RawMessage
-	if json.Unmarshal(raw, &v) != nil || len(v) < 2 {
+	if json.Unmarshal(raw, &v) != nil || len(v) == 0 {
 		return nil
 	}
 	var typ, key string
-	if json.Unmarshal(v[0], &typ) != nil || json.Unmarshal(v[1], &key) != nil {
+	if json.Unmarshal(v[0], &typ) != nil {
+		return nil
+	}
+	if typ == "CLOSED" || typ == "NEG-ERR" || typ == "NEG-ERROR" {
+		var id *string
+		if len(v) < 3 || json.Unmarshal(v[1], &id) != nil || id == nil {
+			return errors.New("malformed relay refusal")
+		}
+		key = *id
+	} else if len(v) < 2 || json.Unmarshal(v[1], &key) != nil {
 		return nil
 	}
 	if typ == "AUTH" && len(v) == 2 && key != "" && len(key) <= 1024 {
@@ -314,9 +323,12 @@ func (s *Session) route(raw []byte) error {
 		} else {
 			key = "neg:" + key
 		}
-		if len(v) != 3 || json.Unmarshal(v[2], &f.Reason) != nil {
+		// NIP-77 permits a trailing record limit; routing only needs the reason.
+		var reason *string
+		if (typ == "CLOSED" && len(v) != 3) || json.Unmarshal(v[2], &reason) != nil || reason == nil {
 			return errors.New("malformed relay refusal")
 		}
+		f.Reason = *reason
 	case "COUNT":
 		key = "count:" + key
 		var count struct {
