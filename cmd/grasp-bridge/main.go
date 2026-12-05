@@ -634,6 +634,11 @@ func main() {
 	remoteRequested := cfg.LoomEnabled &&
 		(cfg.LoomDispatchMode == "remote" || cfg.LoomDispatchMode == "both")
 	var loomWallet cashuwallet.Wallet
+	cloneCredentials, credentialErr := loom.NewFileCloneCredentialResolver(cfg.LoomGitCredentialsFile)
+	if credentialErr != nil {
+		logger.Error("Loom clone credential resolver unavailable", "error", credentialErr)
+		os.Exit(1)
+	}
 	if remoteRequested && cfg.LoomPaymentMode == "cashu" {
 		walletErr := safefetch.ValidateHTTPSURL(ctx, cfg.LoomMintURL)
 		var wallet *cashuwallet.GonutsWallet
@@ -665,6 +670,7 @@ func main() {
 		PaymentMode: cfg.LoomPaymentMode, MintURL: cfg.LoomMintURL, MaxPayment: cfg.LoomCashuMaxPayment,
 		ContextPrefix: cfg.LoomStatusContextPrefix, RelayURLs: loomRelayURLs,
 		JobTTL: cfg.LoomJobTTL, MaxJobs: cfg.LoomMaxJobs,
+		CloneCredentials: cloneCredentials,
 	}, workerPool, st, dispatchSigner, logger, loomWallet)
 	if remoteRequested && !loomDispatcher.Enabled() {
 		if cfg.LoomDispatchMode == "remote" {

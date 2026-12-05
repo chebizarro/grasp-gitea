@@ -110,6 +110,7 @@ type Config struct {
 	LoomMaxJobs             int
 	LoomFutureSkew          time.Duration
 	LoomResultGrace         time.Duration
+	LoomGitCredentialsFile  string
 
 	// NIP34StatusSyncEnabled updates Gitea issue state from inbound NIP-34 status events.
 	NIP34StatusSyncEnabled bool
@@ -247,6 +248,7 @@ func Load() (Config, error) {
 		LoomMaxJobs:                 boundedIntEnv("LOOM_MAX_JOBS", 4096, 1, 100000),
 		LoomFutureSkew:              boundedDurationEnv("LOOM_FUTURE_SKEW", 5*time.Minute, time.Second, time.Hour),
 		LoomResultGrace:             boundedDurationEnv("LOOM_RESULT_GRACE", 30*time.Second, time.Second, 10*time.Minute),
+		LoomGitCredentialsFile:      strings.TrimSpace(os.Getenv("LOOM_GIT_CREDENTIALS_FILE")),
 		NIP34StatusSyncEnabled:      boolEnv("NIP34_STATUS_SYNC_ENABLED", false),
 		BridgeTokensEnabled:         boolEnv("BRIDGE_TOKENS_ENABLED", false),
 		GiteaAdminUser:              strings.TrimSpace(os.Getenv("GITEA_ADMIN_USER")),
@@ -340,6 +342,9 @@ func Load() (Config, error) {
 	}
 	if !cfg.LoomEnabled && cfg.LoomDispatchMode != "local" {
 		return Config{}, fmt.Errorf("LOOM_ENABLED=true is required for non-local LOOM_DISPATCH_MODE")
+	}
+	if cfg.LoomGitCredentialsFile != "" && !filepath.IsAbs(cfg.LoomGitCredentialsFile) {
+		return Config{}, fmt.Errorf("LOOM_GIT_CREDENTIALS_FILE must be an absolute path")
 	}
 	if !hasPersistedPolicy && cfg.HiveCIEnabled && len(cfg.CITriggerRepos) == 0 {
 		return Config{}, fmt.Errorf("CI_TRIGGER_REPOS is required when HIVE_CI_ENABLED=true")

@@ -82,28 +82,30 @@ type DispatcherConfig struct {
 	RelayURLs          []string
 	JobTTL             time.Duration
 	MaxJobs            int
+	CloneCredentials   CloneCredentialResolver
 }
 
 type Dispatcher struct {
-	sharedClaims    *store.CIClaims
-	enabled         bool
-	maxDuration     time.Duration
-	commandTemplate string
-	paymentToken    string
-	paymentMode     string
-	mintURL         string
-	maxPayment      uint64
-	wallet          cashu.Wallet
-	contextPrefix   string
-	relayURLs       []string
-	ttl             time.Duration
-	maxJobs         int
-	pool            *WorkerPool
-	store           DispatchStore
-	signer          DispatchSigner
-	logger          *slog.Logger
-	publish         func(context.Context, *nostr.Event) error
-	wake            chan struct{}
+	sharedClaims     *store.CIClaims
+	enabled          bool
+	maxDuration      time.Duration
+	commandTemplate  string
+	paymentToken     string
+	paymentMode      string
+	mintURL          string
+	maxPayment       uint64
+	wallet           cashu.Wallet
+	contextPrefix    string
+	relayURLs        []string
+	ttl              time.Duration
+	maxJobs          int
+	cloneCredentials CloneCredentialResolver
+	pool             *WorkerPool
+	store            DispatchStore
+	signer           DispatchSigner
+	logger           *slog.Logger
+	publish          func(context.Context, *nostr.Event) error
+	wake             chan struct{}
 }
 
 func NewDispatcher(cfg DispatcherConfig, pool *WorkerPool, st DispatchStore, signer DispatchSigner, logger *slog.Logger, wallets ...cashu.Wallet) *Dispatcher {
@@ -137,7 +139,8 @@ func NewDispatcher(cfg DispatcherConfig, pool *WorkerPool, st DispatchStore, sig
 		paymentToken: strings.TrimSpace(cfg.StaticPaymentToken), contextPrefix: cfg.ContextPrefix,
 		paymentMode: mode, mintURL: strings.TrimSpace(cfg.MintURL), maxPayment: cfg.MaxPayment, wallet: wallet,
 		relayURLs: append([]string(nil), cfg.RelayURLs...), ttl: cfg.JobTTL, maxJobs: cfg.MaxJobs,
-		pool: pool, store: st, signer: signer, logger: logger, wake: make(chan struct{}, 1),
+		cloneCredentials: cfg.CloneCredentials,
+		pool:             pool, store: st, signer: signer, logger: logger, wake: make(chan struct{}, 1),
 	}
 	d.publish = d.publishToRelays
 	if d.paymentMode == "cashu" && (d.wallet == nil || d.mintURL == "" || d.maxPayment == 0) {
@@ -349,6 +352,27 @@ func (d *Dispatcher) buildAttempt(ctx context.Context, req DispatchRequest, key,
 	tags := nostr.Tags{
 		{"p", workerPub}, {"cmd", cmd}, append(nostr.Tag{"args"}, args...),
 		{"e", run.ID.Hex()}, {"secret", "HIVE_CI_NSEC", encrypted},
+	}
+	if d.cloneCredentials != nil {
+		if cmd != "loom-ci" {
+			return store.LoomJob{}, errors.New("Loom clone credentials require the trusted loom-ci command profile")
+		}
+		credentials, resolveErr := d.cloneCredentials.Resolve(ctx, req)
+		if resolveErr != nil {
+			return store.LoomJob{}, fmt.Errorf("resolve Loom clone credentials: %w", resolveErr)
+		}
+		username, encryptErr := d.signer.NIP44Encrypt(ctx, worker, credentials.Username)
+		if encryptErr != nil {
+			return store.LoomJob{}, fmt.Errorf("NIP-44 encrypt HIVE_CI_GIT_USERNAME: %w", encryptErr)
+		}
+		password, encryptErr := d.signer.NIP44Encrypt(ctx, worker, credentials.Password)
+		if encryptErr != nil {
+			return store.LoomJob{}, fmt.Errorf("NIP-44 encrypt HIVE_CI_GIT_PASSWORD: %w", encryptErr)
+		}
+		tags = append(tags,
+			nostr.Tag{"secret", "HIVE_CI_GIT_USERNAME", username},
+			nostr.Tag{"secret", "HIVE_CI_GIT_PASSWORD", password},
+		)
 	}
 	if paymentToken != "" {
 		tags = append(tags, nostr.Tag{"payment", paymentToken})

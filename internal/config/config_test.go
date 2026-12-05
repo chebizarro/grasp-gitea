@@ -472,6 +472,26 @@ func TestLoadRejectsRetiredCISelection(t *testing.T) {
 	}
 }
 
+func TestLoadLoomCloneCredentialFileRequiresAbsolutePath(t *testing.T) {
+	base := map[string]string{
+		"GITEA_ADMIN_TOKEN": "tok", "CLONE_PREFIX": "https://git.example.com",
+		"RELAY_URLS": "wss://repo-relay", "LOOM_GIT_CREDENTIALS_FILE": "relative/credential.json",
+	}
+	setEnvs(t, base)
+	if _, err := Load(); err == nil {
+		t.Fatal("relative Loom clone credential file accepted")
+	}
+	base["LOOM_GIT_CREDENTIALS_FILE"] = "/run/secrets/loom-git-credentials"
+	setEnvs(t, base)
+	cfg, err := Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.LoomGitCredentialsFile != "/run/secrets/loom-git-credentials" {
+		t.Fatalf("LoomGitCredentialsFile = %q", cfg.LoomGitCredentialsFile)
+	}
+}
+
 func TestLoadLoomCashuModeRequiresSafeMint(t *testing.T) {
 	base := map[string]string{
 		"GITEA_ADMIN_TOKEN": "tok", "CLONE_PREFIX": "https://git.example.com",

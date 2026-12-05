@@ -1,0 +1,16 @@
+# Canonical remote Hive-CI/Loom overlay. Apply only after the allowlisted Loom
+# workers advertise the trusted `loom-ci` profile and their rollout tasks are
+# independently accepted.
+services:
+  grasp-bridge:
+    environment:
+      LOOM_GIT_CREDENTIALS_FILE: /run/secrets/loom-git-credentials
+    secrets:
+      - loom-git-credentials
+
+secrets:
+  loom-git-credentials:
+    # JSON schema: {"host":"git.example","username":"ci-reader","password":"..."}
+    # The source file must be owner-only (0400 or 0600). Use a dedicated,
+    # read-only Gitea service credential; never an administrator token.
+    file: ${LOOM_GIT_CREDENTIAL_SOURCE_FILE:?set LOOM_GIT_CREDENTIAL_SOURCE_FILE}

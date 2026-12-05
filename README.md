@@ -167,7 +167,7 @@ still starts.
 | Gitea webhook to NIP-34 | `GITEA_WEBHOOK_SECRET`; Gitea system webhook to `/webhook/gitea`; `SIGNET_BUNKER_URL` (production) or `BRIDGE_NSEC` (development only) | [webhook guide](docs/nip34-webhook-implementation.md) |
 | Profile sync (kind 0 to Gitea) | `PROFILE_SYNC_ENABLED=true`, `GITEA_ADMIN_USER`; one bridge only | [Profile sync](#nostr-profile-sync-kind0--gitea) |
 | Shared Postgres auth store | `POSTGRES_DSN`; migrate SQLite auth state first or set `POSTGRES_ALLOW_EMPTY_TAKEOVER=true` | [active-active design](docs/designs/phase6-active-active.md) |
-| Legacy Hive-CI and Loom | `HIVE_CI_ENABLED`, `LOOM_ENABLED`, `LOOM_DISPATCH_MODE`, `CI_TRIGGER_REPOS`; the image has no `act` | [`.env.example`](.env.example) |
+| Legacy Hive-CI and Loom | `HIVE_CI_ENABLED`, `LOOM_ENABLED`, `LOOM_DISPATCH_MODE`, `CI_TRIGGER_REPOS`; the image has no `act`. Remote Loom jobs run the worker's `loom-ci` profile by default, so workers must advertise `loom-ci`, `git` and `act`; `LOOM_GIT_CREDENTIALS_FILE` adds private clones | [`.env.example`](.env.example), [private clone credentials](#private-clone-credentials-for-remote-loom-jobs) |
 | OpenTelemetry export | `GRASP_OTEL_ENABLED=true` plus standard `OTEL_*` exporter settings | [`.env.example`](.env.example) |
 
 `.env.example` lists every setting read by `internal/config` with its default.
@@ -580,6 +580,29 @@ it execs `grasp-pre-receive` at `HOOK_BINARY_PATH`. `grasp-pre-receive`:
 - rejects push when no state event exists
 - applies one end-to-end verification deadline (`GRASP_HOOK_TIMEOUT`, default 15s) and closes relay resources
 - deletes stale temporary refs after 20 minutes and runs bounded, grace-period Git cleanup
+
+## Private clone credentials for remote Loom jobs
+
+The optional `deploy/docker-compose.loom-ci.yml` overlay mounts one dedicated
+read-only Gitea credential for trusted `loom-ci` workers. Its source is an
+owner-only JSON file:
+
+```json
+{"host":"git.example","username":"ci-reader","password":"replace-through-the-secret-store"}
+```
+
+Set `LOOM_GIT_CREDENTIAL_SOURCE_FILE` to that protected file's path when
+rendering Compose. The bridge receives only the mounted path
+`/run/secrets/loom-git-credentials`. For each new immutable dispatch it checks
+the exact HTTPS clone host, encrypts username and password separately to the
+selected allowlisted worker with NIP-44, and persists only ciphertext. Relay
+retries replay the exact signed event without reopening the credential file.
+
+Credentials are rejected for legacy `sh` jobs. They are delivered only when
+the resolved worker command is the trusted `loom-ci` profile. Missing,
+partial, symlinked, oversized, world-readable, host-mismatched, or malformed
+credential files fail closed before publication. Public repositories continue
+to work when `LOOM_GIT_CREDENTIALS_FILE` is unset.
 
 ## Build modes
 

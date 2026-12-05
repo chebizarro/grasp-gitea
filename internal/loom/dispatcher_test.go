@@ -30,6 +30,17 @@ func (s testDispatchSigner) PublicKey() string { return s.key.Public().Hex() }
 func (s testDispatchSigner) SignEvent(_ context.Context, ev *nostr.Event) error {
 	return ev.Sign(s.key)
 }
+
+type testCloneCredentialResolver struct {
+	credentials CloneCredentials
+	err         error
+	calls       int
+}
+
+func (r *testCloneCredentialResolver) Resolve(_ context.Context, _ DispatchRequest) (CloneCredentials, error) {
+	r.calls++
+	return r.credentials, r.err
+}
 func (s testDispatchSigner) NIP44Encrypt(_ context.Context, target nostr.PubKey, plaintext string) (string, error) {
 	key, err := nip44.GenerateConversationKey(target, s.key)
 	if err != nil {
@@ -313,6 +324,107 @@ func TestDispatcherRetryReusesExactEventIDs(t *testing.T) {
 	}
 	if len(retryIDs) != 2 || retryIDs[0] != firstIDs[0] || retryIDs[1] != firstIDs[1] {
 		t.Fatalf("retry IDs = %v, want %v", retryIDs, firstIDs)
+	}
+}
+
+func TestDispatcherEncryptsCloneCredentialsOnceAndPersistsOnlyCiphertext(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(filepath.Join(t.TempDir(), "clone-credential.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	now := time.Now().UTC()
+	worker, operator := nostr.Generate(), nostr.Generate()
+	pool := NewWorkerPool(WorkerPoolConfig{Allowlist: []string{worker.Public().Hex()}, AdTTL: time.Hour})
+	if err := pool.HandleEvent(signedWorkerAd(t, worker, now, "act", "0"), now); err != nil {
+		t.Fatal(err)
+	}
+	resolver := &testCloneCredentialResolver{credentials: CloneCredentials{
+		Username: "ci-reader-sensitive", Password: "clone-password-sensitive",
+	}}
+	d := NewDispatcher(DispatcherConfig{
+		Enabled: true, MaxDuration: 15 * time.Minute, RelayURLs: []string{"wss://relay.invalid"},
+		CommandTemplate:  `["loom-ci","{clone_url}","{commit}","{trigger}","{workflow}","{branch}"]`,
+		CloneCredentials: resolver,
+	}, pool, st, testDispatchSigner{operator}, nil)
+	var published []nostr.Event
+	d.publish = func(_ context.Context, ev *nostr.Event) error {
+		published = append(published, *ev)
+		return errors.New("relay unavailable")
+	}
+	req := testDispatchRequest(operator.Public().Hex())
+	if handled, err := d.Dispatch(ctx, req); !handled || err == nil {
+		t.Fatalf("dispatch = %v, %v", handled, err)
+	}
+	if resolver.calls != 1 || len(published) != 2 {
+		t.Fatalf("resolver calls=%d publications=%d", resolver.calls, len(published))
+	}
+	request := published[1]
+	conversation, err := nip44.GenerateConversationKey(operator.Public(), worker)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := map[string]string{}
+	for _, tag := range request.Tags {
+		if len(tag) != 3 || tag[0] != "secret" {
+			continue
+		}
+		plain, err := nip44.Decrypt(tag[2], conversation)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got[tag[1]] = plain
+	}
+	if got["HIVE_CI_GIT_USERNAME"] != resolver.credentials.Username || got["HIVE_CI_GIT_PASSWORD"] != resolver.credentials.Password {
+		t.Fatalf("decrypted clone credential tags = %#v", got)
+	}
+	key, _ := dispatchKey(req)
+	job, err := st.GetLoomJobByDispatchKey(ctx, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, secret := range []string{resolver.credentials.Username, resolver.credentials.Password} {
+		if strings.Contains(job.JobRequestEvent, secret) || strings.Contains(job.WorkflowRunEvent, secret) {
+			t.Fatal("plaintext clone credential persisted")
+		}
+	}
+
+	// Relay retries replay the exact signed ciphertext and never reopen the
+	// credential source, preventing rotation from mutating an attempt.
+	d.publish = func(_ context.Context, _ *nostr.Event) error { return nil }
+	if handled, err := d.Dispatch(ctx, req); err != nil || !handled {
+		t.Fatalf("retry = %v, %v", handled, err)
+	}
+	if resolver.calls != 1 {
+		t.Fatalf("credential resolver called %d times across retry", resolver.calls)
+	}
+}
+
+func TestDispatcherCloneCredentialsRequireTrustedProfileAndFailBeforePublish(t *testing.T) {
+	now := time.Now().UTC()
+	worker, operator := nostr.Generate(), nostr.Generate()
+	pool := NewWorkerPool(WorkerPoolConfig{Allowlist: []string{worker.Public().Hex()}, AdTTL: time.Hour})
+	if err := pool.HandleEvent(signedWorkerAd(t, worker, now, "act", "0"), now); err != nil {
+		t.Fatal(err)
+	}
+	resolver := &testCloneCredentialResolver{credentials: CloneCredentials{Username: "user", Password: "password"}}
+	// The default command is the trusted loom-ci profile; an operator template
+	// that selects any other executable must not receive clone credentials.
+	d := NewDispatcher(DispatcherConfig{Enabled: true, RelayURLs: []string{"wss://relay.invalid"}, CloneCredentials: resolver,
+		CommandTemplate: `["sh","-c","git clone {clone_url}"]`},
+		pool, nil, testDispatchSigner{operator}, nil)
+	if _, err := d.buildAttempt(context.Background(), testDispatchRequest(operator.Public().Hex()), "key", worker.Public().Hex(), "", now); err == nil || !strings.Contains(err.Error(), "trusted loom-ci") {
+		t.Fatalf("legacy command accepted clone credentials: %v", err)
+	}
+	if resolver.calls != 0 {
+		t.Fatal("credential resolved before trusted-profile check")
+	}
+
+	d.commandTemplate = `["loom-ci","{clone_url}","{commit}","{trigger}","{workflow}","{branch}"]`
+	resolver.err = errors.New("credential source unavailable")
+	if _, err := d.buildAttempt(context.Background(), testDispatchRequest(operator.Public().Hex()), "key", worker.Public().Hex(), "", now); err == nil {
+		t.Fatal("credential resolution failure was accepted")
 	}
 }
 
