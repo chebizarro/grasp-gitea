@@ -21,9 +21,12 @@ import (
 // NEG-* frame, and its own decoder path is unreachable.
 //
 // The adapter only sees the client's bytes. On a websocket upgrade it wraps
-// the hijacked connection; a data message whose first frame begins with the
-// label NEG-OPEN, NEG-MSG or NEG-CLOSE is removed from the stream and handed
-// to the server, and every other byte reaches khatru unchanged and in order.
+// the hijacked connection; a data message that begins with the label
+// NEG-OPEN, NEG-MSG or NEG-CLOSE is removed from the stream and handed to the
+// server. Every other byte reaches khatru unchanged. While a message's label
+// is still unread, at most holdMax bytes of its data frames are held back;
+// control frames are never held, so they may reach khatru ahead of those
+// data fragments, which RFC 6455 permits and khatru cannot distinguish.
 // Replies are written with khatru's own serialized writer. Call Khatru once,
 // before serving; it chains rl.OnConnect.
 func (s *Server) Khatru(rl *khatru.Relay, next http.Handler) http.Handler {
@@ -97,11 +100,13 @@ func (h *hijacker) Hijack() (net.Conn, *bufio.ReadWriter, error) {
 }
 
 const (
-	// classifyMax bounds how much of a first frame is held to read its label.
+	// classifyMax bounds how much payload is read to find a message's label.
 	// A label later than this (only possible with padding whitespace) is not
 	// recognized, and khatru answers the frame as an unknown label.
 	classifyMax = 256
-	maxHeader   = 14
+	// holdMax bounds the raw bytes (payload and frame headers) held while
+	// classifying, so empty continuation frames cannot grow the buffer.
+	holdMax = 1024
 )
 
 type frameMode uint8
@@ -139,11 +144,12 @@ type spliceConn struct {
 	mask    [4]byte
 	off     uint64 // payload offset in the current frame
 
-	hold      []byte // raw bytes of a frame held for classification
-	head      []byte // unmasked payload prefix of that frame
-	negMsg    bool   // inside a removed message, awaiting continuations
-	payload   []byte // unmasked payload of the removed message
-	truncated bool
+	hold        []byte // raw data-frame bytes held while classifying
+	head        []byte // unmasked payload prefix of the message
+	classifying bool   // a data message's label is not yet known
+	negMsg      bool   // inside a removed message, awaiting continuations
+	payload     []byte // unmasked payload of the removed message
+	truncated   bool
 }
 
 func (c *spliceConn) Read(p []byte) (int, error) {
@@ -178,7 +184,7 @@ func (c *spliceConn) Read(p []byte) (int, error) {
 			if len(c.hdr)+len(c.hold) > 0 {
 				// An incomplete held frame reaches khatru, which then sees
 				// the same truncated stream it would have seen directly.
-				c.out = append(append(c.out, c.hdr...), c.hold...)
+				c.out = append(append(c.out, c.hold...), c.hdr...)
 				c.hdr, c.hold = c.hdr[:0], c.hold[:0]
 				continue
 			}
@@ -283,18 +289,27 @@ func (c *spliceConn) header() bool {
 	}
 	c.inFrame, c.off = true, 0
 	control := opcode&0x08 != 0
+	continuation := opcode == 0 && rsv == 0 && masked
 	switch {
 	case control:
 		c.mode = modePass
 	case c.negMsg:
-		if opcode != 0 || rsv != 0 || !masked {
+		if !continuation {
 			c.protocolError()
 			return false
 		}
 		c.mode = modeSwallow
+	case c.classifying && continuation:
+		c.mode = modeClassify
+	case c.classifying:
+		// Not a valid continuation: release the held message unchanged and
+		// let khatru see, and reject, the stream as the client sent it.
+		c.release()
+		c.mode = modePass
 	case (opcode == 1 || opcode == 2) && rsv == 0 && masked && c.sp.conn.Load() != nil:
 		c.mode = modeClassify
-		c.head = c.head[:0]
+		c.classifying = true
+		c.head, c.hold = c.head[:0], c.hold[:0]
 	default:
 		c.mode = modePass
 	}
@@ -302,7 +317,7 @@ func (c *spliceConn) header() bool {
 	case modePass:
 		c.out = append(c.out, c.hdr...)
 	case modeClassify:
-		c.hold = append(c.hold[:0], c.hdr...)
+		c.hold = append(c.hold, c.hdr...)
 	}
 	c.hdr = c.hdr[:0]
 	if c.mode == modeClassify {
@@ -314,24 +329,34 @@ func (c *spliceConn) header() bool {
 	return true
 }
 
-// classify decides a held first frame once its label is known, the frame
-// ends, or classifyMax bytes have been read.
+// classify decides a held message once its label is known, the message
+// ends, or the classification budget is spent.
 func (c *spliceConn) classify() {
-	verdict := label(c.head, c.left == 0 || len(c.head) >= classifyMax)
+	verdict := label(c.head, c.left == 0 && c.fin || len(c.head) >= classifyMax)
+	if verdict == 0 && len(c.hold) >= holdMax {
+		verdict = -1
+	}
 	switch verdict {
 	case 0:
 		return
 	case 1:
 		c.hold = c.hold[:0]
+		c.classifying = false
 		c.mode = modeSwallow
 		c.negMsg = true
 		c.truncated = false
 		c.payload = append(make([]byte, 0, len(c.head)+int(min(c.left, 4096))), c.head...)
 	default:
-		c.out = append(c.out, c.hold...)
-		c.hold = c.hold[:0]
+		c.release()
 		c.mode = modePass
 	}
+}
+
+// release hands the held bytes of an ordinary message to khatru.
+func (c *spliceConn) release() {
+	c.out = append(c.out, c.hold...)
+	c.hold = c.hold[:0]
+	c.classifying = false
 }
 
 func (c *spliceConn) endFrame() {

@@ -428,3 +428,23 @@ func TestServerStopsWhenWriterFails(t *testing.T) {
 		t.Fatal("lease leaked after the writer failed")
 	}
 }
+
+func TestServerSnapshotDeadline(t *testing.T) {
+	limits := DefaultLimits()
+	limits.MaxSessions, limits.SnapshotTimeout = 1, time.Millisecond
+	blocked := true
+	s := New(limits, func(ctx context.Context, _ nostr.Filter, _ int, _ func(nostr.Event) bool) error {
+		if blocked {
+			<-ctx.Done() // a read that only stops when cancelled
+			return ctx.Err()
+		}
+		return nil
+	})
+	h := &harness{t: t, s: s, clock: &fakeClock{now: time.Unix(1, 0)}}
+	c := h.connect()
+	c.send("NEG-OPEN", "slow", map[string]any{}, emptyStart())
+	c.expect("NEG-ERR", "slow", "error:")
+	blocked = false
+	c.send("NEG-OPEN", "next", map[string]any{}, emptyStart())
+	c.expect("NEG-MSG", "next", "")
+}

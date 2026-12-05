@@ -26,6 +26,7 @@ type Limits struct {
 	IdleTimeout        time.Duration // session closed after this long without a NEG-MSG
 	MaxLifetime        time.Duration // session closed this long after NEG-OPEN regardless
 	FrameSizeLimit     int           // reconciliation payload limit for replies, in bytes
+	SnapshotTimeout    time.Duration // longest a NEG-OPEN may spend reading its set
 }
 
 // DefaultLimits keeps the frame cap at khatru's MaxMessageSize, so a NEG-*
@@ -40,6 +41,7 @@ func DefaultLimits() Limits {
 		IdleTimeout:        2 * time.Minute,
 		MaxLifetime:        10 * time.Minute,
 		FrameSizeLimit:     128 << 10,
+		SnapshotTimeout:    30 * time.Second,
 	}
 }
 
@@ -327,7 +329,13 @@ func (c *Conn) open(id string, parts []json.RawMessage) bool {
 	vec := vector.New()
 	seen := make(map[nostr.ID]struct{})
 	over := false
-	err := c.s.snapshot(c.ctx, f, c.s.limits.MaxSetSize+1, func(ev nostr.Event) bool {
+	// The worker cannot expire other sessions while it reads, so the read
+	// has its own deadline; its lease is held until the read returns.
+	readCtx, cancel := c.ctx, context.CancelFunc(func() {})
+	if c.s.limits.SnapshotTimeout > 0 {
+		readCtx, cancel = context.WithTimeout(c.ctx, c.s.limits.SnapshotTimeout)
+	}
+	err := c.s.snapshot(readCtx, f, c.s.limits.MaxSetSize+1, func(ev nostr.Event) bool {
 		if _, dup := seen[ev.ID]; dup {
 			return true
 		}
@@ -339,6 +347,7 @@ func (c *Conn) open(id string, parts []json.RawMessage) bool {
 		vec.Insert(ev.CreatedAt, ev.ID)
 		return true
 	})
+	cancel()
 	if err != nil || over {
 		<-c.s.slots
 		if err != nil {

@@ -81,9 +81,10 @@ func passthroughCorpus() []byte {
 		clientFrame(false, 1, []byte(`["COUNT",`)),
 		clientFrame(true, 9, nil),
 		clientFrame(true, 0, []byte(`"c",{}]`)),
-		// Too short to classify in its first frame: khatru gets it.
+		// An ordinary label split across fragments.
 		clientFrame(false, 1, []byte(`[`)),
-		clientFrame(true, 0, []byte(`"NEG-OPEN","late",{},"61"]`)),
+		clientFrame(false, 0, []byte(`"RE`)),
+		clientFrame(true, 0, []byte(`Q","s",{}]`)),
 		// Labels that are not NIP-77 client frames.
 		text(`["NEG-ERR","x","y"]`),
 		text(`["NEG-OPENX","x"]`),
@@ -129,9 +130,13 @@ func TestSpliceRemovesNegentropyMessages(t *testing.T) {
 		clientFrame(false, 0, open[14:30]),
 		clientFrame(true, 0, open[30:]),
 		text(` [ "NEG-CLOSE" , "n" ]`),
+		// The label itself split across fragments, with a ping between.
+		clientFrame(false, 1, []byte(`[ "NE`)),
+		ping,
+		clientFrame(true, 0, []byte(`G-CLOSE","n"]`)),
 		req,
 	}, nil)
-	want := bytes.Join([][]byte{req, ping, req}, nil)
+	want := bytes.Join([][]byte{req, ping, ping, req}, nil)
 	for _, chunked := range []bool{false, true} {
 		sc, c := newSplice(t, 512000, true, stream, chunked)
 		out, err := readAll(sc)
@@ -182,5 +187,47 @@ func TestSpliceIncompleteHeldFrameIsDelivered(t *testing.T) {
 	out, err := readAll(sc)
 	if !errors.Is(err, io.EOF) || !bytes.Equal(out, frame[:9]) {
 		t.Fatalf("got %q, %v", out, err)
+	}
+}
+
+// While a label is unread, control frames are not held behind data
+// fragments: a client waiting for a pong before continuing is not stalled.
+func TestSpliceControlFramesOvertakeUnclassifiedFragments(t *testing.T) {
+	first := clientFrame(false, 1, []byte(`[`))
+	ping := clientFrame(true, 9, []byte("p"))
+	rest := clientFrame(true, 0, []byte(`"REQ","x",{}]`))
+	sc, _ := newSplice(t, 512000, true, bytes.Join([][]byte{first, ping}, nil), false)
+	out, err := readAll(sc)
+	// The ping is delivered before the stream ends; the undecided fragment
+	// is released, unchanged, at end of stream.
+	if !errors.Is(err, io.EOF) || !bytes.Equal(out, append(append([]byte{}, ping...), first...)) {
+		t.Fatalf("got %q, %v", out, err)
+	}
+	sc, _ = newSplice(t, 512000, true, bytes.Join([][]byte{first, ping, rest}, nil), false)
+	out, err = readAll(sc)
+	if !errors.Is(err, io.EOF) || !bytes.Equal(out, bytes.Join([][]byte{ping, first, rest}, nil)) {
+		t.Fatalf("got %q, %v", out, err)
+	}
+}
+
+// Empty continuation frames cannot grow the held buffer without bound.
+func TestSpliceHoldIsBounded(t *testing.T) {
+	stream := clientFrame(false, 1, []byte(`[`))
+	for range 400 {
+		stream = append(stream, clientFrame(false, 0, nil)...)
+	}
+	stream = append(stream, clientFrame(true, 0, []byte(`"NEG-OPEN","x",{},"61"]`))...)
+	sc, c := newSplice(t, 512000, true, stream, true)
+	out, err := readAll(sc)
+	if !errors.Is(err, io.EOF) || !bytes.Equal(out, stream) {
+		t.Fatalf("%d of %d bytes, %v", len(out), len(stream), err)
+	}
+	if len(sc.hold) != 0 || cap(sc.hold) > 2*holdMax {
+		t.Fatalf("hold grew to %d", cap(sc.hold))
+	}
+	select {
+	case f := <-c.out:
+		t.Fatalf("server answered %v", f)
+	default:
 	}
 }
