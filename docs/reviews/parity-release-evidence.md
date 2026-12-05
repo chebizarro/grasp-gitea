@@ -1,5 +1,91 @@
 # W13 release evidence — parity gate not met
 
+## Independent review follow-up
+
+Tested bridge `3225497179f1cb1a85c0b79d3b07ca5a45ba0e66` on 2026-12-04 PST
+(2026-12-05 UTC), Go 1.26.2 on Darwin arm64, Docker 29.8.2, and Gitea
+1.24.6 (`sha256:2edc102cbb636ae1ddac5fa0c715aa5b03079dee13ac6800b2cef6d4e912e718`).
+`ngit-grasp` and `grasp-audit` are at `9807a7a89473548c860523c043dc4858d4699a70`;
+`ngit-ci` is still `8b2b76914e343b316f608989e3e334065f6961b2`. Stock `ngit`
+3.2.0 and `git-remote-nostr` hashes match the revision table below. This
+follow-up did not rerun the Rust wire checks, audit-off profile, or execute `act`.
+
+| Review finding | Disposition and regression evidence |
+|---|---|
+| 1. One refusal blocks the feed | Definitive refusals record a no-index reflected event and log the reason, then acknowledge the feed item. Transient failures advance the cursor only after durably deferring work; retries retain order per repository and alternate with fresh work. `TestPermanentNativePullRefusalDoesNotBlockAnotherRepository` and `TestRepositoryConsumerDefersOneCoordinateAndRetainsOrder`. |
+| 2. Exemption not parity-gated | The exemption requires the installer’s `GRASP_HOOK_HELD_PR_LOOKUP=1`. The installed-hook test verifies that an otherwise valid native head update is still rejected all-off, as on `main`. |
+| 3. Wrong transport | Authenticated `/repository-state/push-access` is now on the dedicated hook listener. `TestInstalledNativePullHookUsesOnlyDedicatedSocketAndChecksPlacement` executes an actual receive with that socket as the only access-check endpoint. |
+| 4. Private native-PR ingress | No membership bypass found: the bridge’s private edge does not expose native PR creation, even to a member, and a client cannot select the backend identity. `TestGRASP08PrivateBoundary` tests denial on the direct native Gitea API path, including with the bridge admin bearer on the untrusted listener. This does not prove that a separately exposed Gitea service or SSH port is isolated. |
+| 5. Recheck placement at mutation | Native creation runs inside the placement fence. Gitea metadata is read by repository ID and checked against the physical name; Gitea’s repair and PR creation endpoints are name-addressed. The bridge rechecks generation and writability immediately before mutation. `TestNativePullRefusalAndPlacementRecheck` and the installed-hook test cover denied placement. The bridge fence is not a lock against an out-of-band Gitea admin rename. |
+| 6. Bound emptiness repair | At most one mutating repair GET per observed empty episode, including across restart. A definitive refusal is recorded; an uncertain repair remains deferred and rereads metadata without resending the repair GET. Observing nonempty clears the claim. Tested by `TestNativePullRepairOncePerObservedEmptyTransition` and `TestUncertainNativePullRepairIsNotRetriedOrMarkedPermanent`. |
+| 7. Restore legacy path | All-off uses the stored case-preserving owner/name without fallback. `TestLegacyReflectorDoesNotFallBackToLogicalRepoName`. |
+| 8. Test the actual contracts | A 1619 update with a distinct 1618 root goes through both production planners and the durable outbox, then the embedded relay returns the result kinds to stock-client filters through EOSE. `TestCILiveOnlyAndEarlyJobAttribution/stock_client_discovery`, `TestCIRelayWrongIDAndNegativeOKParkWithoutAck` and the real installed-hook receive test. |
+
+`TestNativePullConflictRecoversOnlyExactExistingPull` also covers a POST
+whose response was lost: a Gitea duplicate response is not a permanent skip.
+The index from the response is only a hint; read the PR and verify both repo
+IDs and branch names before recording the link.
+
+The SQLite upgrade adds **only** `repo_feed_deferred` (consumer, accepted
+sequence FK to `repo_feed`, coordinate, due time, attempts; indexed by
+consumer/coordinate/sequence) and `repo_native_pull_repair` (Gitea repository
+ID and refusal bit). No existing table or column is replaced or rewritten.
+`TestUpgradeAddsReflectorBookkeepingWithoutResettingFeed` reopens a populated
+pre-change database in place, checks existing feed rows and the reflector
+offset, and exercises the new durable deferral and repair bookkeeping.
+
+### Final review-gate commands
+
+| Command | Exit | Result |
+|---|---:|---|
+| `go vet ./...` | 0 | Default build |
+| `go vet -tags full ./...` | 0 | Embedded build |
+| `go test -count=1 ./...` | 0 | Default tests |
+| `go test -tags full -count=1 ./...` | 0 | Embedded tests, including the review regressions above |
+| `scripts/ngit-e2e-local.sh "$HOME/.local/bin" 24560` | 0 | Stock run; both native PR heads and both native CI statuses verified |
+| `scripts/grasp-audit-local.sh /Users/bizarro/Documents/Dev/ngit-grasp 02,06,lifecycle 24570` | 1 | **72 pass / 1 fail / 1 not applicable.** GRASP-01: 61/1/0 (`close_subscription` timed out); GRASP-06: 11/0/1 (`prs_namespace_404_when_grasp06_not_advertised`). |
+
+Stock run at port base `24560`. `<run>` is the disposable scratch root,
+`<npub>` is the throwaway owner, and `<root1>` and `<root2>` are the event IDs
+below encoded as `nevent` for the stock CLI.
+
+| Step | Exit |
+|---|---:|
+| Network preflight `python3 - 24561 24564`, `ngit --version`, `ngit --customize` | 0 each |
+| `ngit --nsec-file <run>/client/owner.key --repo-relay-only init --name w13-local --identifier w13-local --description 'Disposable W13 test' --grasp-server http://127.0.0.1:24561 --json` | 0 |
+| `git clone nostr://<npub>/ws%3A%2F%2F127.0.0.1%3A24561/w13-local <run>/client/nostr-clone` and `git clone https://127.0.0.1:24564/<npub>/w13-local.git <run>/client/https-clone` | 0 each |
+| `ngit account login --nsec-file <run>/client/owner.key --secret-storage file` and two signed-state `git push origin main` | 0 each |
+| `ngit --nsec-file <run>/client/contributor.key --repo-relay-only send --force-pr --subject 'Local audit PR' --description 'Disposable PR' --json HEAD~1`, `ngit pr list --json`, and `ngit pr checkout <root1>` in a fresh clone | 0 each |
+| `ngit --nsec-file <run>/client/contributor.key --repo-relay-only --verbose send --git-server http://127.0.0.1:24561 --force-pr --subject 'Local audit event-first PR' --description 'Disposable second PR' --json HEAD~1` and `ngit pr checkout <root2>` | 0 each |
+| `ngit ci status 7f3170f6a3b7c2f36270653dc9b430b6e37438c9 --watch --json` and the same command without `--watch` | 0 each, concluded / success |
+| `ngit ci status <root1> --watch --json` and the same command without `--watch` | 0 each, concluded / success |
+| Authenticated native PR-head and CI-status checks | 0 |
+
+Native PR #1 linked root
+`c5a9fca5e41428089e0dc3a17dcdae0cb99faa4e847f4f19941f5a15ccd88e6d` to
+`3696d103d1a35d32e90160aa13b4244a4081cbfc`. Native PR #2 linked root
+`5c2b410d652e2cf1a231ff12f301a1fd2a5bd632960e4ae3bbac3bf771e8d1a2` to
+`90012e64455908c6b2e632e231b72b3bb166bf25`. Gitea recorded `success` for
+`hive-ci/.grasp/nix/workflows/disposable.yaml` on the pushed commit and PR #1
+commit. For PR #2, the client reported an already-existing `refs/nostr` on the
+additional canonical push after the `/prs/` submission; the overall command,
+checkout, and exact native-head check passed. No create-PR HTTP 500 was
+observed in this run; `phase1-4wf` remains unresolved. The harness now prints
+the bridge/Gitea diagnostic on a native-create 500 even if deferred work later
+succeeds.
+
+The stock run used only the two disposable loopback endpoints and isolated
+HOME, XDG directories, Git configuration, and signing keys. Preflight denied
+non-loopback IPv4, non-loopback IPv6 and the unrelated loopback backend port.
+No test events were published outside the machine. No disposable containers,
+volumes, listeners, or scratch directories remained.
+
+**Release verdict: FAIL.** (a) fails on `close_subscription`; (b) passes in
+this local run; (c) is not met (no hardware Nix provider or side-by-side real
+coordinator test); (d) remains met by the W11 discovery coverage in the full
+Go suite. This run does not prove the deployed enforcement or other items in
+[Not verified](#not-verified).
+
 ## Rebased release matrix (phase1-rro)
 
 Run on 2026-12-04 PST / 2026-12-05 UTC (Darwin arm64, Go 1.26.2, Docker
