@@ -21,6 +21,10 @@ type ActJobEvidence struct {
 // sequential: a failed fast cell can prevent further starts without racing
 // another cell's acceptance or teardown.
 func ExecuteActPlan(ctx context.Context, p *workflow.ActPlan, run ActRunUnit) ([]ActJobEvidence, string, error) {
+	return executeActPlan(ctx, p, run, func(ActJobEvidence) error { return nil })
+}
+
+func executeActPlan(ctx context.Context, p *workflow.ActPlan, run ActRunUnit, observe func(ActJobEvidence) error) ([]ActJobEvidence, string, error) {
 	if p == nil || run == nil {
 		return nil, "", errors.New("act execution requires a plan and an isolated runner")
 	}
@@ -45,6 +49,9 @@ func ExecuteActPlan(ctx context.Context, p *workflow.ActPlan, run ActRunUnit) ([
 				r.SkipReason = "condition"
 			}
 			states[j.ID] = state{failed: ancestry.failed, conditionSkip: r.SkipReason == "condition"}
+			if err := observe(r); err != nil {
+				return results, "", err
+			}
 			results = append(results, r)
 			continue
 		}
@@ -91,6 +98,9 @@ func ExecuteActPlan(ctx context.Context, p *workflow.ActPlan, run ActRunUnit) ([
 		states[j.ID] = state{
 			passed: r.Conclusion == "success" || r.Conclusion == "failure" && j.TolerateFailure,
 			failed: ancestry.failed || r.Conclusion == "failure" && !j.TolerateFailure,
+		}
+		if err := observe(r); err != nil {
+			return results, "", err
 		}
 		results = append(results, r)
 	}

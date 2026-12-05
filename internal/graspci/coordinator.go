@@ -388,6 +388,16 @@ func (c *Coordinator) queue(ctx context.Context, trigger Trigger) error {
 				}
 				resolvedRuns[id] = reused.RunID
 			}
+		} else if p.Backend == "act-local" {
+			ledger, ok := c.Ledger.(interface {
+				QueueActWithGraph(context.Context, store.ParityCIRun, []store.ParityCIPublish, *store.CIStatusIntent, []string, []store.CIPlanEdge) (bool, error)
+			})
+			if !ok {
+				return errors.New("act CI requires a durable graph ledger")
+			}
+			if _, err := ledger.QueueActWithGraph(ctx, run, publications, status, p.Jobs, p.Edges); err != nil {
+				return err
+			}
 		} else if _, err := c.Ledger.QueueWithStatus(ctx, run, publications, status, p.Jobs...); err != nil {
 			return err
 		}

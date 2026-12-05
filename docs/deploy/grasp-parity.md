@@ -27,3 +27,36 @@ Set `WORKFLOW_SECRETS_DECRYPTION_BUNKER` **before provisioning values**. Public 
 Private mode requires an explicit comma-separated `GRASP_PRIVATE_CI_BUNKER_RELAYS` allowlist. The bridge only dials listed `wss://` endpoints that advertise GRASP-08. **Fresh pairing is rejected in private mode:** provision a dedicated NIP-46 client out of band, approve its client public key as a member at the private relay(s), establish it with the bunker, then submit the sanitized `nbunksec` for that client. The bunker also needs whatever membership the relay requires for its own access. Do not enroll a bridge, coordinator, act, or keeper signing key as a bunker client.
 
 **Retroactive sealing is not historical erasure.** Treat every value accepted before binding as exposed to anyone with the storage key and an old database copy. If you could not bind before provisioning, rotate those credentials after binding. SQLite uses secure deletion for superseded live rows, then requests a truncating WAL checkpoint after resealing commits and again at CI secret startup. Readers may block truncation, and a crash between commit and checkpoint can leave old WAL frames. Investigate a truncation error; stop readers and checkpoint the live database before treating it as scrubbed. Neither step removes old copies, prior backups, filesystem snapshots, nor old data in pages freed before secure deletion was enabled. On PostgreSQL the transaction replaces the live frontier but does not erase old MVCC tuples, WAL, replicas, snapshots, or backups; apply the same credential-rotation rule.
+
+## Parity act executor manifest
+
+`GRASP_CI_ACT_EXECUTOR_FILE=/etc/grasp/act-executor.json` is parity-only. The bridge does not open it when `GRASP_CI_ENABLED` is off. The path must be absolute and the manifest must be a regular, non-symlink file owned by root or the bridge account, with no group or other permissions (for example, mode `0600`). Put no credentials or secret values in it. Use a protected parent directory. The legacy `HIVE_CI_*` settings do not configure a parity executor.
+
+Example for `GRASP_CI_ACT_SELECTORS=act:linux-amd64` (replace the example digest with the approved, preloaded image's actual digest):
+
+```json
+{
+  "schema_version": 1,
+  "lanes": {
+    "act:linux-amd64": {
+      "runtime_endpoint": "unix:///run/grasp-act/linux-amd64.sock",
+      "image": "registry.example.org/ci/act-linux@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+      "act_binary": "/usr/local/bin/act",
+      "act_version": "0.2.99",
+      "isolation": "container",
+      "resources": {
+        "cpu_quota_millis": 1000,
+        "memory_mib": 512,
+        "scratch_mib": 512,
+        "output_bytes": 1048576,
+        "pids": 128,
+        "timeout_seconds": 300
+      }
+    }
+  }
+}
+```
+
+The executor requires an operator-installed Docker CLI, a dedicated Docker-compatible engine exposed through an approved Unix socket under `/run/grasp-act/`, and an image containing the pinned act binary, `/bin/sh`, `/usr/bin/timeout`, and standard Linux tools including `tar` and `env`. The bridge image does not supply these. Operators preload the digest from their approved registry; the bridge does not pull images or load registry credentials. Image-declared volumes are refused. The isolation class `container` uses the dedicated engine's container runtime; `hardware-vm` requires its `kata` runtime. The launcher can check socket identity against known shared sockets and start a sandbox with the requested runtime, bounds, and version probe. It cannot verify that a proxy is not forwarding to a shared daemon, that a runtime named `kata` really creates a fresh hardware-isolated VM, or that remote engine limits and teardown are enforced. The operator attests to those properties, owns the engine, and must not share it with the bridge or other workloads. A `container` lane is not sufficient for an ordinary contributor PR.
+
+This implementation checkpoint parses the manifest and supplies the local launcher; it does not yet register the executor with the coordinator or advertise selectors.
