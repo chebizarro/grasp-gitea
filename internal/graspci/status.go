@@ -31,6 +31,9 @@ func statusIntent(run store.ParityCIRunSnapshot, prefix, conclusion string) (*st
 		projected.State = "failure"
 	case "timed_out", "cancelled", "startup_failure", "skipped":
 		projected.State = "error"
+	case "interrupted":
+		projected.State = "error"
+		projected.Description = "interrupted; execution outcome unknown"
 	default:
 		return nil, errors.New("invalid parity CI conclusion")
 	}

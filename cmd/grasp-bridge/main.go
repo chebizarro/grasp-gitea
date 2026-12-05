@@ -1008,6 +1008,7 @@ func main() {
 			admissionDone.Add(1)
 			go func() { defer admissionDone.Done(); admission.RunConsumer(ctx, name, logger, fn) }()
 		}
+		actParityActive := false
 		if ciIntake != nil {
 			key, err := cfg.OpenCICoordinatorSigner()
 			if err != nil {
@@ -1027,12 +1028,6 @@ func main() {
 					}
 				}
 			}
-			admissionDone.Go(func() {
-				if err := publisher.RunCoordinatorAdvertisement(ctx, cfg.GRASPCIExecutionPolicy, adRelays, inbox); err != nil && ctx.Err() == nil {
-					logger.Error("CI coordinator advertisement failed", "error", err)
-					cancel()
-				}
-			})
 			client := parityRelayClient
 			if client == nil {
 				client = relay.NewClient(nil)
@@ -1058,6 +1053,32 @@ func main() {
 					}
 				})
 			}
+			act, err := openCIAct(cfg, st, admission, ciIntake, ciLedger, &publisher, inbox, embeddedRelayURL, func(err error) {
+				if errors.Is(err, errActLoomStorage) {
+					logger.Warn(errActLoomStorage.Error())
+					return
+				}
+				logger.Warn("act CI declined a workflow or encountered an execution error")
+			})
+			if err != nil {
+				logger.Error("failed to initialize act CI", "error", err)
+				os.Exit(1)
+			}
+			actParityActive = act != nil
+			if actParityActive {
+				admissionDone.Go(func() {
+					if err := act(ctx); err != nil && ctx.Err() == nil {
+						logger.Error("act CI scheduler stopped")
+						cancel()
+					}
+				})
+			}
+			admissionDone.Go(func() {
+				if err := publisher.RunCoordinatorAdvertisement(ctx, cfg.GRASPCIExecutionPolicy, adRelays, inbox); err != nil && ctx.Err() == nil {
+					logger.Error("CI coordinator advertisement failed", "error", err)
+					cancel()
+				}
+			})
 			consume("nip-c1:"+ciIntake.PublicKey.Hex(), func(ctx context.Context, item repoadmission.FeedItem) error {
 				return handleAcceptedParityCI(ctx, ciIntake, item)
 			})
@@ -1109,6 +1130,9 @@ func main() {
 			profiles.contributor.Store(true)
 		}
 		consume("hive-ci", admission.HostedContributorConsumer(func(ctx context.Context, item repoadmission.FeedItem) error {
+			if actParityActive {
+				return nil
+			}
 			return handleAcceptedHiveCI(ctx, st, hiveRunner, item)
 		}))
 		consume("reflector", admission.HostedContributorConsumer(func(ctx context.Context, item repoadmission.FeedItem) error {

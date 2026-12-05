@@ -24,6 +24,8 @@ func ExecuteActPlan(ctx context.Context, p *workflow.ActPlan, run ActRunUnit) ([
 	return executeActPlan(ctx, p, run, func(ActJobEvidence) error { return nil })
 }
 
+var errActStoppedAtBoundary = errors.New("act stopped between invocations")
+
 func executeActPlan(ctx context.Context, p *workflow.ActPlan, run ActRunUnit, observe func(ActJobEvidence) error) ([]ActJobEvidence, string, error) {
 	if p == nil || run == nil {
 		return nil, "", errors.New("act execution requires a plan and an isolated runner")
@@ -41,11 +43,11 @@ func executeActPlan(ctx context.Context, p *workflow.ActPlan, run ActRunUnit, ob
 			ancestry.conditionSkip = ancestry.conditionSkip || s.conditionSkip
 			ancestry.passed = ancestry.passed && s.passed
 		}
-		if err := ctx.Err(); err != nil && aggregate != "cancelled" && aggregate != "timed_out" {
-			return results, "", err
+		if err := ctx.Err(); err != nil && aggregate != "cancelled" {
+			return results, "", errActStoppedAtBoundary
 		}
-		if aggregate == "cancelled" || aggregate == "timed_out" || !actCondition(j.Condition, ancestry.passed, ancestry.failed) {
-			if aggregate != "cancelled" && aggregate != "timed_out" && (j.Condition != "success()" || ancestry.conditionSkip && !ancestry.failed) {
+		if aggregate == "cancelled" || !actCondition(j.Condition, ancestry.passed, ancestry.failed) {
+			if aggregate != "cancelled" && (j.Condition != "success()" || ancestry.conditionSkip && !ancestry.failed) {
 				r.SkipReason = "condition"
 			}
 			states[j.ID] = state{failed: ancestry.failed, conditionSkip: r.SkipReason == "condition"}
@@ -57,8 +59,8 @@ func executeActPlan(ctx context.Context, p *workflow.ActPlan, run ActRunUnit, ob
 		}
 		r.Conclusion = "success"
 		for _, cell := range j.Cells {
-			if err := ctx.Err(); err != nil {
-				return results, "", err
+			if ctx.Err() != nil {
+				return results, "", errActStoppedAtBoundary
 			}
 			e, err := run(ctx, j.ID, cell)
 			if err != nil {
@@ -85,7 +87,7 @@ func executeActPlan(ctx context.Context, p *workflow.ActPlan, run ActRunUnit, ob
 		case "cancelled", "timed_out":
 			aggregate = r.Conclusion
 		case "failure":
-			if !j.TolerateFailure {
+			if !j.TolerateFailure && aggregate != "timed_out" {
 				aggregate = "failure"
 			} else if aggregate == "skipped" {
 				aggregate = "success"
@@ -97,7 +99,7 @@ func executeActPlan(ctx context.Context, p *workflow.ActPlan, run ActRunUnit, ob
 		}
 		states[j.ID] = state{
 			passed: r.Conclusion == "success" || r.Conclusion == "failure" && j.TolerateFailure,
-			failed: ancestry.failed || r.Conclusion == "failure" && !j.TolerateFailure,
+			failed: ancestry.failed || r.Conclusion == "timed_out" || r.Conclusion == "failure" && !j.TolerateFailure,
 		}
 		if err := observe(r); err != nil {
 			return results, "", err

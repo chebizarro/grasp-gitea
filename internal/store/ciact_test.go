@@ -2,13 +2,15 @@ package store
 
 import (
 	"bytes"
+	"context"
+	"fmt"
+	"os"
 	"path/filepath"
 	"testing"
 	"time"
 )
 
 func TestActLedgerKeepsReceiptsAndDoesNotRelaunch(t *testing.T) {
-	ctx := t.Context()
 	path := filepath.Join(t.TempDir(), "ci.db")
 	first, err := Open(path)
 	if err != nil {
@@ -28,6 +30,45 @@ func TestActLedgerKeepsReceiptsAndDoesNotRelaunch(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	checkActLedger(t, a, b)
+}
+
+func TestActPostgresLedgerKeepsReceiptsAndDoesNotRelaunch(t *testing.T) {
+	dsn := os.Getenv("GRASP_TEST_POSTGRES_DSN")
+	if dsn == "" {
+		t.Skip("GRASP_TEST_POSTGRES_DSN not set")
+	}
+	schema := fmt.Sprintf("w11_%d_%d", os.Getpid(), time.Now().UnixNano())
+	first, err := OpenPostgresInSchema(dsn, schema)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer first.Close()
+	defer func() {
+		if err := first.DropSchema(context.Background(), schema); err != nil {
+			t.Error(err)
+		}
+	}()
+	second, err := OpenPostgresInSchema(dsn, schema)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer second.Close()
+	a, err := first.ParityCILedger("coordinator")
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := second.ParityCILedger("coordinator")
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkActLedger(t, a, b)
+}
+
+func checkActLedger(t *testing.T, a, b *ParityCILedger) {
+	t.Helper()
+	ctx := t.Context()
+	c := a.claims
 	run := ParityCIRun{RunID: "run", ClaimKey: "claim", Coordinate: "coordinate", TriggerID: "trigger", Commit: "commit", WorkflowPath: "workflow", WorkflowSHA256: "digest", Family: "act", Backend: "act-local", Binding: `{"schema_version":1}`, Plan: `{"schema_version":1}`}
 	if ok, err := a.QueueActWithGraph(ctx, run, nil, nil, []string{"build", "test"}, []CIPlanEdge{{Job: "test", Name: "build", PrerequisiteJob: "build"}}); err != nil || !ok {
 		t.Fatalf("queue: %t %v", ok, err)
@@ -69,10 +110,10 @@ func TestActLedgerKeepsReceiptsAndDoesNotRelaunch(t *testing.T) {
 		t.Fatalf("replay: %t %v", ok, err)
 	}
 	var frozen string
-	if err := first.db.QueryRowContext(ctx, "SELECT frozen_evidence FROM ci_edges WHERE run_id=? AND job_id=?", run.RunID, "test").Scan(&frozen); err != nil || frozen != rec.EventID {
+	if err := c.db.QueryRowContext(ctx, c.query("SELECT frozen_evidence FROM ci_edges WHERE run_id=$1 AND job_id=$2"), run.RunID, "test").Scan(&frozen); err != nil || frozen != rec.EventID {
 		t.Fatalf("edge evidence %q: %v", frozen, err)
 	}
-	if _, err := first.db.ExecContext(ctx, "UPDATE ci_runs SET lease_until=0 WHERE run_id=?", run.RunID); err != nil {
+	if _, err := c.db.ExecContext(ctx, c.query("UPDATE ci_runs SET lease_until=0 WHERE run_id=$1"), run.RunID); err != nil {
 		t.Fatal(err)
 	}
 	if _, ok, err := y.ledger.Claim(ctx, run.RunID, x.lease.Revision, time.Minute); err != nil || ok {
@@ -90,7 +131,7 @@ func TestActLedgerKeepsReceiptsAndDoesNotRelaunch(t *testing.T) {
 	if err != nil || len(receipts) != 1 || receipts[0].Job != rec.Job || !bytes.Equal(receipts[0].Raw, rec.Raw) {
 		t.Fatalf("stored receipts: %+v %v", receipts, err)
 	}
-	if _, err := first.db.ExecContext(ctx, "UPDATE ci_runs SET state='cancelling' WHERE run_id=?", run.RunID); err != nil {
+	if _, err := c.db.ExecContext(ctx, c.query("UPDATE ci_runs SET state='cancelling' WHERE run_id=$1"), run.RunID); err != nil {
 		t.Fatal(err)
 	}
 	rec.Job = "test"
@@ -102,7 +143,7 @@ func TestActLedgerKeepsReceiptsAndDoesNotRelaunch(t *testing.T) {
 	if ok, err := a.QueueActWithGraph(ctx, neverStarted, nil, nil, []string{"test"}, nil); err != nil || !ok {
 		t.Fatalf("queue not-started run: %t %v", ok, err)
 	}
-	if _, err := first.db.ExecContext(ctx, "UPDATE ci_runs SET state='cancelling' WHERE run_id=?", neverStarted.RunID); err != nil {
+	if _, err := c.db.ExecContext(ctx, c.query("UPDATE ci_runs SET state='cancelling' WHERE run_id=$1"), neverStarted.RunID); err != nil {
 		t.Fatal(err)
 	}
 	recovery, ok, err = b.Recover(ctx, neverStarted.RunID, 0, time.Minute)

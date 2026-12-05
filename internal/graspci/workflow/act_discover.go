@@ -117,6 +117,15 @@ func DiscoverAct(ctx context.Context, gitDir, commit string, discard func(path, 
 	return files, nil
 }
 
+// ActArchive exports only the admitted commit's tracked files. It never
+// exposes repository metadata, remotes, worktree config or credentials.
+func ActArchive(ctx context.Context, gitDir, commit string, max int) ([]byte, error) {
+	if !objectID.MatchString(commit) || max < 1 || max > 32<<20 {
+		return nil, fmt.Errorf("%w: invalid snapshot bounds", ErrInvalidActSource)
+	}
+	return actGitOutput(ctx, gitDir, max, "archive", "--format=tar", commit)
+}
+
 func actGitOutput(ctx context.Context, gitDir string, max int, args ...string) ([]byte, error) {
 	return gitOutputLimited(ctx, gitDir, max, []string{"GIT_NO_LAZY_FETCH=1", "GIT_ALLOW_PROTOCOL="}, ErrInvalidActSource, args...)
 }

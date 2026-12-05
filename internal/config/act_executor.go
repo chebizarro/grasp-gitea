@@ -12,6 +12,8 @@ import (
 	"regexp"
 	"strings"
 	"syscall"
+
+	"fiatjaf.com/nostr"
 )
 
 const ActPinnedVersion = "0.2.99"
@@ -56,6 +58,23 @@ func (p ParityConfig) ActLane(selector string) (ActExecutorLane, bool) {
 		}
 	}
 	return ActExecutorLane{}, false
+}
+
+func (p ParityConfig) OpenCIActSigner() (nostr.SecretKey, error) {
+	const role = "GRASP_CI_ACT_SIGNER_FILE"
+	info, err := os.Lstat(p.GRASPCIActSignerFile)
+	if err != nil || !info.Mode().IsRegular() || info.Mode().Perm()&0077 != 0 {
+		return nostr.SecretKey{}, fmt.Errorf("invalid %s", role)
+	}
+	key, err := readParitySigner(role, p.GRASPCIActSignerFile, info)
+	if err != nil {
+		return nostr.SecretKey{}, err
+	}
+	if key.Public() != p.ciActPub {
+		clear(key[:])
+		return nostr.SecretKey{}, fmt.Errorf("%s changed after boot validation", role)
+	}
+	return key, nil
 }
 
 func LoadActExecutorManifest(file string) (*ActExecutorManifest, error) {

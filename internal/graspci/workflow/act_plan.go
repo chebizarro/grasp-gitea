@@ -21,6 +21,7 @@ const maxActUnits = 128
 
 var actID = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_-]{0,63}$`)
 var actSelector = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`)
+var actSecretExpr = regexp.MustCompile(`^secrets\.([A-Z_][A-Z0-9_]{0,63})$`)
 var actMatrixExpr = regexp.MustCompile(`^matrix\.([A-Za-z_][A-Za-z0-9_-]{0,63})$`)
 
 // ActPlan contains an execution order and the exact invocation template for
@@ -316,12 +317,24 @@ func validateActStep(n *yaml.Node, matrix map[string]string) error {
 			}
 		}
 	}
+	secretValue := map[*yaml.Node]bool{}
+	if e := f["env"]; e != nil {
+		for i := 1; i < len(e.Content); i += 2 {
+			expr, ok := actExpression(e.Content[i].Value)
+			if ok && actSecretExpr.MatchString(expr) {
+				secretValue[e.Content[i]] = true
+			}
+		}
+	}
 	for _, field := range n.Content {
 		stack := []*yaml.Node{field}
 		for len(stack) > 0 {
 			x := stack[len(stack)-1]
 			stack = stack[:len(stack)-1]
 			stack = append(stack, x.Content...)
+			if secretValue[x] {
+				continue
+			}
 			rest := x.Value
 			for {
 				_, after, found := strings.Cut(rest, "${{")
@@ -341,6 +354,30 @@ func validateActStep(n *yaml.Node, matrix map[string]string) error {
 		}
 	}
 	return nil
+}
+
+// SecretNames returns only exact step-environment secret references. No
+// secret interpolation in shell source or computed names is supported.
+func (c ActCell) SecretNames() []string {
+	names := map[string]bool{}
+	for _, step := range c.steps {
+		for i := 0; i < len(step.Content); i += 2 {
+			if step.Content[i].Value != "env" {
+				continue
+			}
+			for j := 1; j < len(step.Content[i+1].Content); j += 2 {
+				expr, ok := actExpression(step.Content[i+1].Content[j].Value)
+				if !ok {
+					continue
+				}
+				m := actSecretExpr.FindStringSubmatch(expr)
+				if len(m) > 0 {
+					names[m[1]] = true
+				}
+			}
+		}
+	}
+	return slices.Sorted(maps.Keys(names))
 }
 
 // Manifest gives act one job and at most one matrix cell, preserving the job

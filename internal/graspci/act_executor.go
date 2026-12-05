@@ -79,9 +79,12 @@ func (x *ActExecutor) Ready(ctx context.Context, l config.ActExecutorLane) error
 	if err := x.inspectImage(ctx, l); err != nil {
 		return err
 	}
-	o, code, err := x.run(ctx, l, nil, []string{l.ActBinary, "--version"})
+	o, code, err := x.run(ctx, l, nil, []string{l.ActBinary, "--version"}, true)
 	if err != nil || code != 0 || strings.TrimSpace(string(o)) != "act version "+config.ActPinnedVersion {
-		return errors.New("pinned act failed version or sandbox readiness check")
+		if err != nil {
+			return fmt.Errorf("pinned act sandbox readiness: %w", err)
+		}
+		return fmt.Errorf("pinned act failed version or sandbox readiness check (exit %d)", code)
 	}
 	return nil
 }
@@ -100,6 +103,10 @@ func (x *ActExecutor) inspectImage(ctx context.Context, l config.ActExecutorLane
 // RunUnit consumes a credential-free archive of the admitted commit. The
 // archive is copied into ephemeral scratch, never mounted from the host.
 func (x *ActExecutor) RunUnit(ctx context.Context, l config.ActExecutorLane, job, event string, cell workflow.ActCell, source []byte) (ActInvocationEvidence, error) {
+	return x.RunGuardedUnit(ctx, l, job, event, cell, source, nil, nil)
+}
+
+func (x *ActExecutor) RunGuardedUnit(ctx context.Context, l config.ActExecutorLane, job, event string, cell workflow.ActCell, source []byte, secrets map[string][]byte, launch func(context.Context) error) (ActInvocationEvidence, error) {
 	if err := x.Ready(ctx, l); err != nil {
 		return ActInvocationEvidence{}, err
 	}
@@ -110,12 +117,24 @@ func (x *ActExecutor) RunUnit(ctx context.Context, l config.ActExecutorLane, job
 	if int64(len(source))+int64(len(manifest)) > int64(l.Resources.ScratchMiB)<<19 {
 		return ActInvocationEvidence{}, errors.New("act snapshot exceeds lane input budget")
 	}
+	var secretFile bytes.Buffer
+	defer func() { clear(secretFile.Bytes()) }()
+	for _, name := range cell.SecretNames() {
+		value, ok := secrets[name]
+		if !ok || len(value) == 0 || len(value) > 8192 || bytes.ContainsAny(value, "'\\\n\r\x00") {
+			return ActInvocationEvidence{}, errors.New("act secret cannot be represented safely")
+		}
+		secretFile.WriteString(name + "='")
+		secretFile.Write(value)
+		secretFile.WriteString("'\n")
+	}
 	var envelope bytes.Buffer
+	defer func() { clear(envelope.Bytes()) }()
 	tw := tar.NewWriter(&envelope)
 	for _, file := range []struct {
 		name string
 		data []byte
-	}{{"source.tar", source}, {"workflow.yml", manifest}} {
+	}{{"source.tar", source}, {"workflow.yml", manifest}, {"secrets.env", secretFile.Bytes()}} {
 		if err := tw.WriteHeader(&tar.Header{Name: file.name, Mode: 0600, Size: int64(len(file.data))}); err != nil {
 			return ActInvocationEvidence{}, err
 		}
@@ -128,11 +147,17 @@ func (x *ActExecutor) RunUnit(ctx context.Context, l config.ActExecutorLane, job
 	}
 	// timeout inside the lane also covers bridge loss; normal cancellation
 	// removes the exact container and waits for the attached process to reap.
-	workload := `cd /tmp && umask 077 && tar -xf - && mkdir home source && tar -xf source.tar -C source && cd source && exec env -i HOME=/tmp/home PATH=/usr/local/bin:/usr/bin:/bin "$1" "$2" -W /tmp/workflow.yml -P "$3=-self-hosted" --container-daemon-socket=- --no-cache-server --env-file=/dev/null --secret-file=/dev/null --var-file=/dev/null --input-file=/dev/null --json -v --rm -j "$4"`
-	o, code, err := x.run(ctx, l, &envelope, []string{"/bin/sh", "-c", workload, "act-lane", l.ActBinary, event, cell.Label, job})
+	workload := `cd /tmp && umask 077 && tar -xf - && mkdir home source && tar -xf source.tar -C source && cd source && test ! -e .actrc && test ! -L .actrc && exec env -i HOME=/tmp/home PATH=/usr/local/bin:/usr/bin:/bin "$1" "$2" -W /tmp/workflow.yml -P "$3=-self-hosted" --container-daemon-socket=- --no-cache-server --env-file=/dev/null --secret-file=/tmp/secrets.env --var-file=/dev/null --input-file=/dev/null --json -v --rm -j "$4"`
+	if launch != nil {
+		if err := launch(ctx); err != nil {
+			return ActInvocationEvidence{}, err
+		}
+	}
+	o, code, err := x.run(ctx, l, bytes.NewReader(envelope.Bytes()), []string{"/bin/sh", "-c", workload, "act-lane", l.ActBinary, event, cell.Label, job}, false)
 	if err != nil {
 		return ActInvocationEvidence{}, err
 	}
+	defer clear(o)
 	switch code {
 	case -1:
 		return ActInvocationEvidence{Job: job, Matrix: cell.Matrix, Conclusion: "cancelled"}, nil
@@ -143,24 +168,29 @@ func (x *ActExecutor) RunUnit(ctx context.Context, l config.ActExecutorLane, job
 	}
 }
 
-func (x *ActExecutor) run(ctx context.Context, l config.ActExecutorLane, input io.Reader, args []string) ([]byte, int, error) {
+func (x *ActExecutor) run(ctx context.Context, l config.ActExecutorLane, input io.Reader, args []string, probe bool) ([]byte, int, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, 0, err
 	}
 	r := l.Resources
 	name := "grasp-act-" + strings.ToLower(rand.Text())
-	bound, cancel := context.WithTimeout(ctx, time.Duration(r.TimeoutSeconds+10)*time.Second)
+	bound, cancel := context.WithTimeout(ctx, time.Duration(r.TimeoutSeconds)*time.Second)
 	defer cancel()
 	flags := []string{"run", "--name", name, "--pull=never", "--network=none", "--read-only", "--cap-drop=ALL", "--security-opt=no-new-privileges", "--user=65534:65534", "--cpus", fmt.Sprintf("%d.%03d", r.CPUQuotaMillis/1000, r.CPUQuotaMillis%1000), "--memory", fmt.Sprintf("%dm", r.MemoryMiB), "--memory-swap", fmt.Sprintf("%dm", r.MemoryMiB), "--pids-limit", strconv.Itoa(r.PIDs), "--tmpfs", fmt.Sprintf("/tmp:rw,nosuid,nodev,exec,size=%dm,mode=1777", r.ScratchMiB), "--log-driver=none", "--init", "--interactive", "--entrypoint=/usr/bin/timeout"}
 	if l.Isolation == "hardware-vm" {
 		flags = append(flags, "--runtime=kata")
 	}
-	flags = append(flags, l.Image, "-k", "2", strconv.Itoa(r.TimeoutSeconds))
+	flags = append(flags, l.Image, "-k", "2", strconv.Itoa(r.TimeoutSeconds+10))
 	cmd := x.docker(bound, l, append(flags, args...)...)
 	var capture actOutputLimit
 	capture.max = r.OutputBytes
 	cmd.Stdout = &capture
+	var probeStderr actOutputLimit
+	probeStderr.max = 4096
 	cmd.Stderr = &capture
+	if probe {
+		cmd.Stderr = &probeStderr
+	}
 	cmd.Stdin = input
 	runErr := cmd.Run()
 	runContextErr := bound.Err()

@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 )
 
@@ -71,6 +72,132 @@ func (s *ParityCILedger) RecordActJob(ctx context.Context, lease ParityCILease, 
 		return false, err
 	}
 	if _, err = tx.ExecContext(ctx, c.query(`UPDATE ci_edges SET frozen_evidence=$1 WHERE prerequisite_run_id=$2 AND prerequisite_job_id=$3 AND frozen_evidence IS NULL`), r.EventID, lease.RunID, r.Job); err != nil {
+		return false, err
+	}
+	return true, tx.Commit()
+}
+
+// FreezeActRequest records the authorization selected at launch. Recovery
+// cannot replace it with a more recent request after the effect.
+func (s *ParityCILedger) FreezeActRequest(ctx context.Context, l ParityCILease, request *ParityCIControl) error {
+	if request == nil {
+		return nil
+	}
+	c := s.claims
+	tx, err := c.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	var raw string
+	err = tx.QueryRowContext(ctx, c.query(`UPDATE ci_runs SET fence=fence WHERE run_id=$1 AND coordinator_pubkey=$2 AND backend='act-local' AND revision=$3 AND fence=$4 AND lease_owner=$5 AND lease_until>DB_NOW AND state='active' RETURNING binding_doc`), l.RunID, s.coordinator, l.Revision, l.Fence, c.owner).Scan(&raw)
+	if err != nil {
+		return err
+	}
+	var doc map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(raw), &doc); err != nil || doc == nil {
+		return errors.New("invalid act request binding")
+	}
+	if _, exists := doc["act_request"]; exists {
+		return errors.New("act request already bound")
+	}
+	doc["act_request"], err = json.Marshal(request)
+	if err != nil {
+		return err
+	}
+	b, err := json.Marshal(doc)
+	if err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, c.query(`UPDATE ci_runs SET binding_doc=$1 WHERE run_id=$2`), string(b), l.RunID); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// ReserveActCell serializes the right to start the next cell against durable
+// cancellation. Recovery never obtains this right. No external operation is
+// performed while the transaction is held.
+func (s *ParityCILedger) ReserveActCell(ctx context.Context, l ParityCILease, job string) (bool, error) {
+	if l.Fence != 1 {
+		return false, nil
+	}
+	c := s.claims
+	tx, err := c.db.BeginTx(ctx, nil)
+	if err != nil {
+		return false, err
+	}
+	defer tx.Rollback()
+	ok, err := ciChanged(tx.ExecContext(ctx, c.query(`UPDATE ci_runs SET fence=fence WHERE run_id=$1 AND revision=$2 AND fence=$3 AND coordinator_pubkey=$4 AND lease_owner=$5 AND lease_until>DB_NOW AND backend='act-local' AND state='active' AND started_at IS NOT NULL`), l.RunID, l.Revision, l.Fence, s.coordinator, c.owner))
+	if err != nil || !ok {
+		return false, err
+	}
+	ok, err = ciChanged(tx.ExecContext(ctx, c.query(`UPDATE ci_jobs SET state='running' WHERE run_id=$1 AND job_id=$2 AND state IN ('pending','running') AND result_id IS NULL`), l.RunID, job))
+	if err != nil || !ok {
+		return false, err
+	}
+	return true, tx.Commit()
+}
+
+// ActProgress retains the exact 39842 and its monotonic clock before delivery.
+func (s *ParityCILedger) ActProgress(ctx context.Context, l ParityCILease, out []ParityCIPublish) error {
+	if len(out) == 0 {
+		return nil
+	}
+	c := s.claims
+	tx, err := c.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	ok, err := ciChanged(tx.ExecContext(ctx, c.query(`UPDATE ci_runs SET fence=fence WHERE run_id=$1 AND coordinator_pubkey=$2 AND backend='act-local' AND revision=$3 AND fence=$4 AND lease_owner=$5 AND lease_until>DB_NOW AND state='active'`), l.RunID, s.coordinator, l.Revision, l.Fence, c.owner))
+	if err != nil {
+		return err
+	}
+	if !ok {
+		return errors.New("act progress lost its launch lease")
+	}
+	if err := s.setNixProgress(ctx, tx, l.RunID, out); err != nil {
+		return err
+	}
+	if err := s.insertPublications(ctx, tx, out); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// ActDue finds queued local work and lost launch owners, not relays.
+func (s *ParityCILedger) ActDue(ctx context.Context) ([]string, error) {
+	c := s.claims
+	rows, err := c.db.QueryContext(ctx, c.query(`SELECT run_id FROM ci_runs WHERE coordinator_pubkey=$1 AND backend='act-local' AND concluded_at IS NULL AND (state='queued' OR (state IN ('active','cancelling','interrupted') AND (lease_until<=DB_NOW OR (state='cancelling' AND started_at IS NULL AND lease_owner IS NULL)))) ORDER BY queued_at,run_id LIMIT 16`), s.coordinator)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var ids []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		ids = append(ids, id)
+	}
+	return ids, rows.Err()
+}
+
+// InterruptAct retains unknown outcome instead of minting a fictitious exit.
+func (s *ParityCILedger) InterruptAct(ctx context.Context, l ParityCILease, status *CIStatusIntent) (bool, error) {
+	c := s.claims
+	tx, err := c.db.BeginTx(ctx, nil)
+	if err != nil {
+		return false, err
+	}
+	defer tx.Rollback()
+	ok, err := ciChanged(tx.ExecContext(ctx, c.query(`UPDATE ci_runs SET state='interrupted',concluded_at=DB_NOW,lease_owner=NULL,lease_until=NULL,revision=revision+1 WHERE run_id=$1 AND coordinator_pubkey=$2 AND backend='act-local' AND revision=$3 AND fence=$4 AND lease_owner=$5 AND lease_until>DB_NOW AND concluded_at IS NULL AND state IN ('interrupted','cancelling')`), l.RunID, s.coordinator, l.Revision, l.Fence, c.owner))
+	if err != nil || !ok {
+		return false, err
+	}
+	if err := s.insertCITransitionStatus(ctx, tx, l.RunID, l.Revision+1, status); err != nil {
 		return false, err
 	}
 	return true, tx.Commit()

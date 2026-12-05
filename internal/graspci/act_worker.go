@@ -6,6 +6,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
+	"slices"
 	"time"
 
 	"fiatjaf.com/nostr"
@@ -23,14 +25,39 @@ type ActAuthorization struct {
 }
 
 type ActWorker struct {
-	Ledger    *store.ParityCILedger
-	Publisher NixWorkflowPublisher
-	ActKey    nostr.PubKey
-	SignAct   func(*nostr.Event) error
-	Lane      func(selector string) (config.ActExecutorLane, bool)
-	Run       func(context.Context, config.ActExecutorLane, string, string, workflow.ActCell, []byte) (ActInvocationEvidence, error)
-	Source    func(context.Context, store.ParityCIRunSnapshot, int) ([]byte, error)
-	Authorize func(context.Context, NixPlanBinding) (ActAuthorization, error)
+	RequestRequired bool
+	Ledger          *store.ParityCILedger
+	Publisher       NixWorkflowPublisher
+	ActKey          nostr.PubKey
+	SignAct         func(*nostr.Event) error
+	Lane            func(selector string) (config.ActExecutorLane, bool)
+	Acting          func(context.Context, NixPlanBinding)
+	Release         func(context.Context, NixPlanBinding, []string) (map[string][]byte, error)
+	RunGuarded      func(context.Context, config.ActExecutorLane, string, string, workflow.ActCell, []byte, map[string][]byte, func(context.Context) error) (ActInvocationEvidence, error)
+	Run             func(context.Context, config.ActExecutorLane, string, string, workflow.ActCell, []byte) (ActInvocationEvidence, error)
+	Source          func(context.Context, store.ParityCIRunSnapshot, int) ([]byte, error)
+	Authorize       func(context.Context, NixPlanBinding) (ActAuthorization, error)
+}
+
+func (w *ActWorker) terminalAct(ctx context.Context, b NixPlanBinding, lease store.ParityCILease, conclusion string, request *store.ParityCIControl, quotes nostr.Tags) (ExecutionResult, error) {
+	_, _, binding, ok, err := w.Ledger.RefreshLease(ctx, lease)
+	if err != nil || !ok {
+		return ExecutionResult{}, errors.New("act terminal progress lost its lease")
+	}
+	last := store.NixProgressTimestamp(binding)
+	if last >= nostr.Now() {
+		if last > nostr.Now()+1 {
+			return ExecutionResult{}, errors.New("act progress clock is ahead of the execution clock")
+		}
+		timer := time.NewTimer(time.Until(time.Unix(int64(last)+1, 0)))
+		defer timer.Stop()
+		select {
+		case <-ctx.Done():
+			return ExecutionResult{}, ctx.Err()
+		case <-timer.C:
+		}
+	}
+	return w.Publisher.Terminal(b, lease.RunID, conclusion, request, quotes, last)
 }
 
 func (w *ActWorker) PrepareQueued(_ context.Context, _ Trigger, intent WorkflowIntent, runID string) ([]store.ParityCIPublish, error) {
@@ -42,7 +69,7 @@ func (w *ActWorker) PrepareQueued(_ context.Context, _ Trigger, intent WorkflowI
 }
 
 func (w *ActWorker) Execute(ctx context.Context, r store.ParityCIRunSnapshot, lease store.ParityCILease) (ExecutionResult, error) {
-	if w.Ledger == nil || w.Lane == nil || w.Run == nil || w.Source == nil || w.Authorize == nil || lease.Fence != 1 || r.Backend != "act-local" {
+	if w.Ledger == nil || w.Lane == nil || (w.Run == nil && w.RunGuarded == nil) || w.Source == nil || w.Authorize == nil || lease.Fence != 1 || r.Backend != "act-local" {
 		return ExecutionResult{}, errors.New("act worker lacks a local launch binding")
 	}
 	var b NixPlanBinding
@@ -61,26 +88,57 @@ func (w *ActWorker) Execute(ctx context.Context, r store.ParityCIRunSnapshot, le
 	if !auth.Allowed {
 		return ExecutionResult{}, errors.New("act authorization changed before handoff")
 	}
+	if err := w.Ledger.FreezeActRequest(ctx, lease, auth.Request); err != nil {
+		return ExecutionResult{}, err
+	}
 	// Resolve and bound all selectors before starting any cell.
 	scratch := 32 << 20
+	secretNames := map[string]bool{}
 	for _, job := range plan.Jobs {
 		for _, cell := range job.Cells {
 			lane, ok := w.Lane("act:" + cell.Label)
 			if !ok || (b.PRBound && !auth.ConfirmedMaintainer && lane.Isolation != "hardware-vm") {
-				return w.Publisher.Terminal(b, r.RunID, "startup_failure", auth.Request, nil, 0)
+				return w.terminalAct(ctx, b, lease, "startup_failure", auth.Request, nil)
 			}
 			scratch = min(scratch, int(lane.Resources.ScratchMiB)<<19)
+			for _, name := range cell.SecretNames() {
+				secretNames[name] = true
+			}
 		}
 	}
 	source, err := w.Source(ctx, r, scratch)
 	if err != nil {
 		return ExecutionResult{}, err
 	}
+	var released map[string][]byte
+	defer func() {
+		for _, value := range released {
+			clear(value)
+		}
+	}()
+	if len(secretNames) > 0 {
+		if b.PRBound || !auth.ConfirmedMaintainer || w.Release == nil || w.RunGuarded == nil {
+			return w.terminalAct(ctx, b, lease, "startup_failure", auth.Request, nil)
+		}
+		released, err = w.Release(ctx, b, slices.Sorted(maps.Keys(secretNames)))
+		if err != nil {
+			return w.terminalAct(ctx, b, lease, "startup_failure", auth.Request, nil)
+		}
+		for name := range secretNames {
+			if len(released[name]) == 0 {
+				return w.terminalAct(ctx, b, lease, "startup_failure", auth.Request, nil)
+			}
+		}
+	}
+	if w.Acting != nil {
+		w.Acting(ctx, b)
+	}
 	life, stop := context.WithCancel(ctx)
 	defer stop()
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
+		progressStarted := false
 		t := time.NewTicker(time.Second)
 		defer t.Stop()
 		for {
@@ -89,10 +147,25 @@ func (w *ActWorker) Execute(ctx context.Context, r store.ParityCIRunSnapshot, le
 				return
 			case <-t.C:
 			}
-			active, state, _, ok, e := w.Ledger.RefreshLease(life, lease)
+			active, state, binding, ok, e := w.Ledger.RefreshLease(life, lease)
 			if e != nil || !ok || state == "cancelling" {
 				stop()
 				return
+			}
+			last := store.NixProgressTimestamp(binding)
+			if !progressStarted || nostr.Now()-last >= 900 {
+				out, err := w.Publisher.Progress(b, r.RunID, "in_progress", "", auth.Request, nil, last)
+				if err != nil {
+					stop()
+					return
+				}
+				if len(out) > 0 {
+					if err := w.Ledger.ActProgress(life, active, out); err != nil {
+						stop()
+						return
+					}
+					progressStarted = true
+				}
 			}
 			ok, e = w.Ledger.Renew(life, active, time.Minute)
 			if e != nil || !ok {
@@ -105,16 +178,46 @@ func (w *ActWorker) Execute(ctx context.Context, r store.ParityCIRunSnapshot, le
 	var quotes nostr.Tags
 	_, out, err := executeActPlan(life, plan, func(jobCtx context.Context, id string, cell workflow.ActCell) (ActInvocationEvidence, error) {
 		_, state, _, ok, err := w.Ledger.RefreshLease(ctx, lease)
+		if err == nil && ok && state == "cancelling" {
+			return ActInvocationEvidence{}, errActStoppedAtBoundary
+		}
 		if err != nil || !ok || state != "active" {
 			return ActInvocationEvidence{}, errors.New("act lease is no longer launchable")
 		}
-		current, err := w.Authorize(ctx, b)
+		current, err := w.Authorize(jobCtx, b)
 		if err != nil || !current.Allowed {
 			return ActInvocationEvidence{}, errors.New("act authorization changed before cell launch")
 		}
 		lane, ok := w.Lane("act:" + cell.Label)
 		if !ok || (b.PRBound && !current.ConfirmedMaintainer && lane.Isolation != "hardware-vm") {
 			return ActInvocationEvidence{}, errors.New("act lane is not eligible at cell launch")
+		}
+		var values map[string][]byte
+		if len(cell.SecretNames()) > 0 {
+			if b.PRBound || !current.ConfirmedMaintainer {
+				return ActInvocationEvidence{}, errors.New("act secret authority changed before launch")
+			}
+			values = released
+		}
+		reserve := func(launch context.Context) error {
+			current, err := w.Authorize(launch, b)
+			if err != nil || !current.Allowed || (len(values) > 0 && !current.ConfirmedMaintainer) {
+				return errors.New("act authorization changed at launch boundary")
+			}
+			ok, err := w.Ledger.ReserveActCell(launch, lease, id)
+			if err != nil {
+				return err
+			}
+			if !ok {
+				return errActStoppedAtBoundary
+			}
+			return nil
+		}
+		if w.RunGuarded != nil {
+			return w.RunGuarded(jobCtx, lane, id, doc.Event, cell, source, values, reserve)
+		}
+		if err := reserve(jobCtx); err != nil {
+			return ActInvocationEvidence{}, err
 		}
 		return w.Run(jobCtx, lane, id, doc.Event, cell, source)
 	}, func(job ActJobEvidence) error {
@@ -153,8 +256,15 @@ func (w *ActWorker) Execute(ctx context.Context, r store.ParityCIRunSnapshot, le
 		quotes = append(quotes, nostr.Tag{"q", ev.ID.Hex(), b.ResultRelays[0], ev.PubKey.Hex(), job.Job, job.Conclusion})
 		return nil
 	})
+	stop()
+	<-done
+	_, state, _, ok, readErr := w.Ledger.RefreshLease(ctx, lease)
+	if readErr == nil && ok && state == "cancelling" && (err == nil || errors.Is(err, errActStoppedAtBoundary)) {
+		out = "cancelled"
+		err = nil
+	}
 	if err != nil {
 		return ExecutionResult{}, err
 	}
-	return w.Publisher.Terminal(b, r.RunID, out, auth.Request, quotes, 0)
+	return w.terminalAct(ctx, b, lease, out, auth.Request, quotes)
 }
