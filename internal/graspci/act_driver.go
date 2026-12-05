@@ -100,28 +100,44 @@ func (w *ActWorker) recoverAct(ctx context.Context, r store.ParityCIRunSnapshot,
 			return errors.New("invalid retained act job receipt")
 		}
 		var conclusion string
+		var notStarted bool
 		for _, tag := range ev.Tags {
+			if len(tag) > 1 && tag[0] == "exec-termination" && tag[1] == "not_started" {
+				notStarted = true
+			}
 			if len(tag) > 1 && tag[0] == "conclusion" {
 				conclusion = tag[1]
 			}
 		}
-		if (conclusion == "skipped" && ev.PubKey != w.Publisher.Key) || (conclusion != "skipped" && ev.PubKey != w.ActKey) {
+		coordinatorDiagnostic := conclusion == "skipped" || (d.RefusedRestart && conclusion == "startup_failure" && notStarted)
+		if coordinatorDiagnostic && ev.PubKey != w.Publisher.Key || !coordinatorDiagnostic && ev.PubKey != w.ActKey {
 			return errors.New("wrong retained act job signer")
 		}
 		conclusions[j.Job] = conclusion
 		observedCancellation = observedCancellation || conclusion == "cancelled"
 		quotes = append(quotes, nostr.Tag{"q", ev.ID.Hex(), b.ResultRelays[0], ev.PubKey.Hex(), j.Job, conclusion})
 	}
+	expected := len(plan.Jobs)
+	if d.RefusedRestart && b.Trigger.Manual != nil && b.Trigger.Manual.RestartJob != "" {
+		expected = 1
+	}
 	result := "skipped"
-	if r.State == "cancelling" && (r.Fence == 0 || observedCancellation || len(conclusions) == len(plan.Jobs)) {
+	if r.State == "cancelling" && (r.Fence == 0 || observedCancellation || len(conclusions) == expected) {
 		result = "cancelled"
-	} else if len(conclusions) != len(plan.Jobs) {
+	} else if len(conclusions) != expected {
 		status, err := statusIntent(r, prefix, "interrupted")
 		if err != nil {
 			return err
 		}
 		_, err = w.Ledger.InterruptAct(ctx, l, status)
 		return err
+	} else if d.RefusedRestart {
+		for _, c := range conclusions {
+			if c != "startup_failure" {
+				return errors.New("invalid recovered act refusal")
+			}
+		}
+		result = "startup_failure"
 	} else {
 		for _, job := range plan.Jobs {
 			switch c := conclusions[job.ID]; c {

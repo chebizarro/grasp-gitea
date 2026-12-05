@@ -49,6 +49,13 @@ func SignActSkippedJob(common nostr.Tags, coordinator nostr.PubKey, runID, progr
 	return signActResult(common, coordinator, coordinator, runID, progressRelay, observed, now, sign)
 }
 
+func SignActRestartRefusal(common nostr.Tags, coordinator nostr.PubKey, runID, progressRelay, job string, now nostr.Timestamp, sign func(*nostr.Event) error) (nostr.Event, error) {
+	if coordinator == (nostr.PubKey{}) || job == "" || sign == nil {
+		return nostr.Event{}, errors.New("invalid act restart refusal")
+	}
+	return signActResult(common, coordinator, coordinator, runID, progressRelay, ActJobEvidence{Job: job, Conclusion: "startup_failure"}, now, sign)
+}
+
 func signActResult(common nostr.Tags, coordinator, signer nostr.PubKey, runID, progressRelay string, observed ActJobEvidence, now nostr.Timestamp, sign func(*nostr.Event) error) (nostr.Event, error) {
 	invalid := func() (nostr.Event, error) { return nostr.Event{}, errors.New("incomplete act execution binding") }
 	for _, tag := range common {
@@ -60,7 +67,12 @@ func signActResult(common nostr.Tags, coordinator, signer nostr.PubKey, runID, p
 	if observed.Conclusion == "skipped" && observed.SkipReason == "condition" {
 		tags = append(tags, nostr.Tag{"skip-reason", "condition"})
 	}
-	e := nostr.Event{Kind: wire.JobResult, CreatedAt: now, Tags: tags}
+	var content string
+	if observed.Conclusion == "startup_failure" {
+		tags = append(tags, nostr.Tag{"exec-termination", "not_started"})
+		content = "act restart refused: the adapter does not preserve frozen job evidence; no job was started"
+	}
+	e := nostr.Event{Kind: wire.JobResult, CreatedAt: now, Tags: tags, Content: content}
 	if err := sign(&e); err != nil {
 		return nostr.Event{}, err
 	}

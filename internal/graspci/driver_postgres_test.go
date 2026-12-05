@@ -3,6 +3,7 @@ package graspci
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"os"
 	"strings"
 	"sync/atomic"
@@ -23,12 +24,18 @@ func TestCITwoCoordinatorPostgres(t *testing.T) {
 		t.Skip("GRASP_TEST_POSTGRES_DSN not set")
 	}
 	ctx := t.Context()
-	first, err := store.OpenPostgres(dsn)
+	schema := fmt.Sprintf("ci_intake_%d_%d", os.Getpid(), time.Now().UnixNano())
+	first, err := store.OpenPostgresInSchema(dsn, schema)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer first.Close()
-	second, err := store.OpenPostgres(dsn)
+	t.Cleanup(func() {
+		defer first.Close()
+		if err := first.DropSchema(context.Background(), schema); err != nil {
+			t.Error(err)
+		}
+	})
+	second, err := store.OpenPostgresInSchema(dsn, schema)
 	if err != nil {
 		t.Fatal(err)
 	}

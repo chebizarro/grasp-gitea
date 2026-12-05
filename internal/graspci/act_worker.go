@@ -39,6 +39,16 @@ type ActWorker struct {
 	Authorize       func(context.Context, NixPlanBinding) (ActAuthorization, error)
 }
 
+func actHandoffAllowed(prBound, requiresSecrets bool, lane config.ActExecutorLane, frozen, current ActAuthorization) bool {
+	if !current.Allowed || (requiresSecrets && (prBound || !current.ConfirmedMaintainer)) || (prBound && !current.ConfirmedMaintainer && lane.Isolation != "hardware-vm") {
+		return false
+	}
+	if frozen.Request == nil || current.Request == nil {
+		return frozen.Request == nil && current.Request == nil
+	}
+	return frozen.Request.EventID == current.Request.EventID
+}
+
 func (w *ActWorker) terminalAct(ctx context.Context, b NixPlanBinding, lease store.ParityCILease, conclusion string, request *store.ParityCIControl, quotes nostr.Tags) (ExecutionResult, error) {
 	_, _, binding, ok, err := w.Ledger.RefreshLease(ctx, lease)
 	if err != nil || !ok {
@@ -65,7 +75,43 @@ func (w *ActWorker) PrepareQueued(_ context.Context, _ Trigger, intent WorkflowI
 	if intent.Backend != "act-local" || json.Unmarshal(intent.Binding, &b) != nil {
 		return nil, errors.New("invalid queued act binding")
 	}
+	var doc ActPlanDocument
+	if err := json.Unmarshal(intent.Plan, &doc); err != nil {
+		return nil, err
+	}
+	if doc.RefusedRestart {
+		return nil, nil
+	} // publish only terminal diagnostics, never queued execution
 	return w.Publisher.Progress(b, runID, "queued", "", nil, nil, 0)
+}
+
+func (w *ActWorker) refuseRestart(ctx context.Context, b NixPlanBinding, lease store.ParityCILease, p *workflow.ActPlan) (ExecutionResult, error) {
+	if b.Trigger.Manual == nil || b.Trigger.Manual.RestartResult == "" {
+		return ExecutionResult{}, errors.New("unbound act restart refusal")
+	}
+	var quotes nostr.Tags
+	for _, job := range p.Jobs {
+		if key := b.Trigger.Manual.RestartJob; key != "" && key != job.ID {
+			continue
+		}
+		ev, err := SignActRestartRefusal(b.Common, w.Publisher.Key, lease.RunID, b.ResultRelays[0], job.ID, nostr.Now(), w.Publisher.Sign)
+		if err != nil {
+			return ExecutionResult{}, err
+		}
+		pub, err := nixPublications(ev, b.ResultRelays)
+		if err != nil {
+			return ExecutionResult{}, err
+		}
+		stored, err := w.Ledger.RecordActJob(ctx, lease, store.ActJobReceipt{Job: job.ID, EventID: ev.ID.Hex(), Author: ev.PubKey.Hex(), State: "failed", Relay: b.ResultRelays[0], Raw: pub[0].Payload}, pub)
+		if err != nil || !stored {
+			return ExecutionResult{}, errors.New("act restart diagnostic could not be persisted")
+		}
+		quotes = append(quotes, nostr.Tag{"q", ev.ID.Hex(), b.ResultRelays[0], ev.PubKey.Hex(), job.ID, "startup_failure"})
+	}
+	if len(quotes) == 0 {
+		return ExecutionResult{}, errors.New("act restart diagnostic names no declared jobs")
+	}
+	return w.terminalAct(ctx, b, lease, "startup_failure", nil, quotes)
 }
 
 func (w *ActWorker) Execute(ctx context.Context, r store.ParityCIRunSnapshot, lease store.ParityCILease) (ExecutionResult, error) {
@@ -87,6 +133,9 @@ func (w *ActWorker) Execute(ctx context.Context, r store.ParityCIRunSnapshot, le
 	}
 	if !auth.Allowed {
 		return ExecutionResult{}, errors.New("act authorization changed before handoff")
+	}
+	if doc.RefusedRestart {
+		return w.refuseRestart(ctx, b, lease, plan)
 	}
 	if err := w.Ledger.FreezeActRequest(ctx, lease, auth.Request); err != nil {
 		return ExecutionResult{}, err
@@ -201,7 +250,7 @@ func (w *ActWorker) Execute(ctx context.Context, r store.ParityCIRunSnapshot, le
 		}
 		reserve := func(launch context.Context) error {
 			current, err := w.Authorize(launch, b)
-			if err != nil || !current.Allowed || (len(values) > 0 && !current.ConfirmedMaintainer) {
+			if err != nil || !actHandoffAllowed(b.PRBound, len(values) > 0, lane, auth, current) {
 				return errors.New("act authorization changed at launch boundary")
 			}
 			ok, err := w.Ledger.ReserveActCell(launch, lease, id)

@@ -19,16 +19,30 @@ type ActPlanner struct {
 }
 
 type ActPlanDocument struct {
-	SchemaVersion int    `json:"schema_version"`
-	Source        []byte `json:"workflow_bytes"`
-	Event         string `json:"act_event"`
+	SchemaVersion  int    `json:"schema_version"`
+	Source         []byte `json:"workflow_bytes"`
+	Event          string `json:"act_event"`
+	RefusedRestart bool   `json:"refused_restart,omitempty"`
 }
 
 func (p ActPlanner) Plan(ctx context.Context, t Trigger) ([]WorkflowIntent, error) {
+	return p.plan(ctx, t, false)
+}
+
+// PlanRestart is invoked only after intake validates the retained aggregate
+// and authorization. It records a diagnostic, never launches or reuses jobs.
+func (p ActPlanner) PlanRestart(ctx context.Context, t Trigger, _ nostr.Event) ([]WorkflowIntent, error) {
+	if t.Manual == nil || t.Manual.RestartResult == "" {
+		return nil, errors.New("restart refusal requires a validated source binding")
+	}
+	return p.plan(ctx, t, true)
+}
+
+func (p ActPlanner) plan(ctx context.Context, t Trigger, refuseRestart bool) ([]WorkflowIntent, error) {
 	if p.Resolve == nil {
 		return nil, errors.New("act planner has no admitted source resolver")
 	}
-	if t.Manual != nil && t.Manual.RestartResult != "" {
+	if !refuseRestart && t.Manual != nil && t.Manual.RestartResult != "" {
 		return nil, errors.New("act restart requires retained prerequisite evidence")
 	}
 	sources, err := p.Resolve(ctx, t)
@@ -88,7 +102,7 @@ func (p ActPlanner) Plan(ctx context.Context, t Trigger) ([]WorkflowIntent, erro
 			if err != nil {
 				return nil, err
 			}
-			document, err := json.Marshal(ActPlanDocument{SchemaVersion: 1, Source: file.Content, Event: event})
+			document, err := json.Marshal(ActPlanDocument{SchemaVersion: 1, Source: file.Content, Event: event, RefusedRestart: refuseRestart})
 			if err != nil {
 				return nil, err
 			}
@@ -101,13 +115,24 @@ func (p ActPlanner) Plan(ctx context.Context, t Trigger) ([]WorkflowIntent, erro
 				return nil, err
 			}
 			intent := WorkflowIntent{Commit: s.Commit, Path: file.Path, SHA256: file.SHA256, Family: "act", Backend: "act-local", Binding: binding, Plan: document, TriggerBinding: string(key)}
+			if refuseRestart {
+				intent.RestartSource = t.Manual.RestartResult
+			}
 			for _, j := range graph.Jobs {
+				if refuseRestart && t.Manual.RestartJob != "" && t.Manual.RestartJob != j.ID {
+					continue
+				}
 				intent.Jobs = append(intent.Jobs, j.ID)
+				if refuseRestart {
+					continue
+				}
 				for _, need := range j.Needs {
 					intent.Edges = append(intent.Edges, store.CIPlanEdge{Job: j.ID, Name: need, PrerequisiteJob: need})
 				}
 			}
-			plans = append(plans, intent)
+			if len(intent.Jobs) > 0 {
+				plans = append(plans, intent)
+			}
 		}
 	}
 	return plans, nil

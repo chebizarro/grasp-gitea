@@ -18,7 +18,34 @@ import (
 	"github.com/sharegap/grasp-gitea/internal/store"
 )
 
-var errActLoomStorage = errors.New("parity Loom has no recoverable dispatch and settlement store; local fallback withheld")
+var errActRemoteUnsupported = errors.New("parity act does not support LOOM_DISPATCH_MODE=remote or both: no attested Loom job evidence adapter; use local or disable parity act")
+
+// This is a boot-wide partition of new act triggers, not a health check.
+// A failed readiness probe or a repository outside CI_TRIGGER_REPOS must not
+// reopen legacy execution. Previously persisted legacy jobs are not routed here.
+func parityActOwnsTriggers(cfg config.Config) bool {
+	return cfg.GRASPCIEnabled && cfg.GRASPCIActExecutorFile != "" && cfg.GRASPCIActExecutor != nil && len(cfg.GRASPCIActSelectors) > 0
+}
+
+func validateActDispatchMode(cfg config.Config) error {
+	if parityActOwnsTriggers(cfg) && (cfg.LoomDispatchMode == "remote" || cfg.LoomDispatchMode == "both") {
+		return errActRemoteUnsupported
+	}
+	return nil
+}
+
+func runActTrigger(ctx context.Context, parityOwner bool, parity, legacy func(context.Context) error) error {
+	if parityOwner {
+		if parity != nil {
+			return parity(ctx)
+		}
+		return nil
+	}
+	if legacy != nil {
+		return legacy(ctx)
+	}
+	return nil
+}
 
 func isActWorkflow(path string) bool {
 	for _, root := range []string{workflow.ActPreferredRoot, workflow.ActLegacyRoot, ".gitea/workflows", ".github/workflows", ".hive/workflows"} {
@@ -30,11 +57,11 @@ func isActWorkflow(path string) bool {
 }
 
 func openCIAct(cfg config.Config, sqlite *store.SQLiteStore, admission *repoadmission.Service, intake *graspci.Coordinator, ledger *store.ParityCILedger, publisher *graspci.Publisher, inbox *graspci.SecretInbox, localRelay string, report func(error)) (func(context.Context) error, error) {
-	if !cfg.GRASPCIEnabled || cfg.GRASPCIActExecutorFile == "" || cfg.GRASPCIActExecutor == nil || len(cfg.GRASPCIActSelectors) == 0 {
+	if !parityActOwnsTriggers(cfg) {
 		return nil, nil
 	}
-	if !cfg.GRASP08Enabled && cfg.LoomDispatchMode != "" && cfg.LoomDispatchMode != "local" && report != nil {
-		report(errActLoomStorage)
+	if err := validateActDispatchMode(cfg); err != nil {
+		return nil, err
 	}
 	if sqlite == nil || admission == nil || intake == nil || ledger == nil {
 		return nil, errors.New("act requires the parity coordinator and ledger")
@@ -117,9 +144,7 @@ func openCIAct(cfg config.Config, sqlite *store.SQLiteStore, admission *repoadmi
 	}}
 	w := graspci.ActWorker{Ledger: ledger, Publisher: graspci.NixWorkflowPublisher{Key: publisher.PublicKey, Sign: publisher.Sign}, ActKey: key.Public(), SignAct: func(e *nostr.Event) error { return e.Sign(key) }, RequestRequired: cfg.GRASPCIExecutionPolicy == "request-required"}
 	w.Lane = func(selector string) (config.ActExecutorLane, bool) {
-		// Until a compatible remote adapter is selected no remote-only run may
-		// fall through to local execution. Private service never uses Loom.
-		if executor == nil || (!cfg.GRASP08Enabled && cfg.LoomDispatchMode != "" && cfg.LoomDispatchMode != "local") {
+		if executor == nil {
 			return config.ActExecutorLane{}, false
 		}
 		readyMu.Lock()
@@ -258,10 +283,7 @@ func openCIAct(cfg config.Config, sqlite *store.SQLiteStore, admission *repoadmi
 	}
 	intake.PlanRestart = func(ctx context.Context, t graspci.Trigger, event nostr.Event) ([]graspci.WorkflowIntent, error) {
 		if t.Manual != nil && isActWorkflow(t.Manual.Workflow) {
-			if report != nil {
-				report(errors.New("act restart refused: the adapter cannot yet preserve frozen prerequisites"))
-			}
-			return nil, nil
+			return planner.PlanRestart(ctx, t, event)
 		}
 		if previousRestart != nil {
 			return previousRestart(ctx, t, event)
@@ -284,7 +306,7 @@ func openCIAct(cfg config.Config, sqlite *store.SQLiteStore, admission *repoadmi
 		initial := make(chan struct{})
 		go func() {
 			defer close(done)
-			if executor == nil || (!cfg.GRASP08Enabled && cfg.LoomDispatchMode != "" && cfg.LoomDispatchMode != "local") {
+			if executor == nil {
 				close(initial)
 				return
 			}

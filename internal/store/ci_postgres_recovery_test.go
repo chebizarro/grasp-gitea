@@ -26,11 +26,17 @@ func TestCISharedClaimAndRecovery(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), 45*time.Second)
 	defer cancel()
-	db, err := OpenPostgres(dsn)
+	schema := fmt.Sprintf("ci_recovery_%d_%d", os.Getpid(), time.Now().UnixNano())
+	db, err := OpenPostgresInSchema(dsn, schema)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer db.Close()
+	t.Cleanup(func() {
+		defer db.Close()
+		if err := db.DropSchema(context.Background(), schema); err != nil {
+			t.Error(err)
+		}
+	})
 	key := nostr.Generate()
 	coordinator := key.Public().Hex()
 	l, err := db.ParityCILedger(coordinator)
@@ -102,7 +108,7 @@ func TestCISharedClaimAndRecovery(t *testing.T) {
 	start := func(phase string) worker {
 		t.Helper()
 		cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestCIRecoveryProcess$")
-		cmd.Env = append(os.Environ(), "GRASP_CI_RECOVERY_PHASE="+phase, "GRASP_CI_RECOVERY_RUN="+run.RunID, "GRASP_CI_RECOVERY_PAYLOAD="+string(raw), "GRASP_CI_RECOVERY_RELAY="+endpoint, "GRASP_CI_RECOVERY_JOB="+string(jobRaw))
+		cmd.Env = append(os.Environ(), "GRASP_CI_RECOVERY_PHASE="+phase, "GRASP_CI_RECOVERY_SCHEMA="+schema, "GRASP_CI_RECOVERY_RUN="+run.RunID, "GRASP_CI_RECOVERY_PAYLOAD="+string(raw), "GRASP_CI_RECOVERY_RELAY="+endpoint, "GRASP_CI_RECOVERY_JOB="+string(jobRaw))
 		stdout, err := cmd.StdoutPipe()
 		if err != nil {
 			t.Fatal(err)
@@ -220,7 +226,11 @@ func TestCIRecoveryProcess(t *testing.T) {
 		return
 	}
 	ctx := t.Context()
-	db, err := OpenPostgres(os.Getenv("GRASP_TEST_POSTGRES_DSN"))
+	schema := os.Getenv("GRASP_CI_RECOVERY_SCHEMA")
+	if schema == "" {
+		t.Fatal("recovery subprocess requires a fixture schema")
+	}
+	db, err := OpenPostgresInSchema(os.Getenv("GRASP_TEST_POSTGRES_DSN"), schema)
 	if err != nil {
 		t.Fatal(err)
 	}
