@@ -136,12 +136,14 @@ func TestProposedStateHookValidatesCoordinateAndFullID(t *testing.T) {
 	}
 	t.Setenv("GRASP_HOOK_ADMIN_TOKEN_FILE", tokenFile)
 	t.Setenv("GRASP_HOOK_HELD_PR_LOOKUP", "1")
+	t.Setenv("GRASP_GIT_HOOK_SOCKET", "")
 	for _, tc := range []struct {
 		name, coordinate, oid string
 		want                  bool
 	}{
 		{"authorized", "30617:" + owner.Public().Hex() + ":repo", strings.Repeat("a", 40), true},
-		{"wrong coordinate", "30617:" + owner.Public().Hex() + ":another", strings.Repeat("a", 40), false},
+		{"wrong identifier", "30617:" + owner.Public().Hex() + ":another", strings.Repeat("a", 40), false},
+		{"wrong owner with same identifier", "30617:" + signer.Public().Hex() + ":repo", strings.Repeat("a", 40), false},
 		{"owner-only legacy", "", strings.Repeat("a", 40), false},
 		{"inert", "30617:" + owner.Public().Hex() + ":repo", "abc123", false},
 	} {
