@@ -1,5 +1,98 @@
 # W13 release evidence — parity gate not met
 
+## Rebased release matrix (phase1-rro)
+
+Run on 2026-12-04 PST / 2026-12-05 UTC (Darwin arm64, Go 1.26.2, Docker
+29.8.2). Rebased onto `main` at `42827ae45b45f6f7c2700e23f6f098f75e8a79da`,
+which contains the W11 merge `28b4f0a`. Product base before the RRO patch:
+`6cf010490e410324cf5db1505936e40901486139`. Reference `ngit-grasp` and
+`grasp-audit` are pinned to `9807a7a89473548c860523c043dc4858d4699a70`;
+`ngit-ci` is `8b2b76914e343b316f608989e3e334065f6961b2`. Stock `ngit` is
+3.2.0, binaries and Gitea image as recorded below. `act` was not run by
+this matrix; the act workflow discovery test does not require an executor.
+The earlier W13 and W97 receipts below are historical, not current verdicts.
+
+| Criterion | Verdict on the rebased branch |
+|---|---|
+| (a) `grasp-audit` passes | **FAIL.** Parity-on still exits 1 on `close_subscription`. |
+| (b) Unmodified `ngit` works end to end | **PASS in the completed local run.** Native PRs and scripted CI by commit and PR root passed. An earlier attempt returned an intermittent native Gitea compare error; repeatability is not established. |
+| (c) Equivalent Nix outcomes on both coordinators | **NOT MET.** Scripted results and Rust wire compatibility are not a hardware-provider/real coordinator comparison. |
+| (d) Read both GRASP act workflow locations alongside legacy roots | **PASS.** `TestActDiscoveryPrecedence` passed on the W11-merged branch. This is discovery, not a real act execution result. |
+
+**Overall release verdict: FAIL. Criteria (a) and (c) are not met.**
+
+| Command | Exit | Evidence |
+|---|---:|---|
+| `go vet ./...` | 0 | Default |
+| `go vet -tags full ./...` | 0 | Embedded |
+| `go test -count=1 ./...` | 0 | Default |
+| `go test -tags full -count=1 ./...` | 0 | Embedded; includes golden common tags and relay discovery |
+| `scripts/grasp-audit-local.sh /Users/bizarro/Documents/Dev/ngit-grasp 02,06,lifecycle 24470` | 1 | 72 pass / 1 fail / 1 not applicable; `close_subscription` timed out |
+| `scripts/grasp-audit-local.sh /Users/bizarro/Documents/Dev/ngit-grasp off 24480` | 1 | 15 / 48 / 11 |
+| `sh internal/graspci/nixprovider/check-rust-wire.sh /Users/bizarro/Documents/Dev/ngit-ci` | 0 | Pinned provider parser and protocol fixtures, not real interop |
+| `sh internal/graspci/check-bunker-rust-wire.sh /Users/bizarro/Documents/Dev/ngit-ci` | 0 | Pinned sealing parser/cryptography, not a real remote signer |
+| `go test -v -count=1 ./internal/graspci/workflow -run '^TestActDiscoveryPrecedence$'` | 0 | Canonical/legacy GRASP and forge workflow roots; artifact/executor not needed |
+| `scripts/ngit-e2e-local.sh "$HOME/.local/bin" 24490` | 1 | Both CI targets concluded successfully. One native PR returned 500 from the Gitea compare path, so the native verification failed. |
+| `scripts/ngit-e2e-local.sh "$HOME/.local/bin" 24500` | 0 | Stock local flow, including both native PRs, both CI targets and corresponding native statuses. |
+
+### Wire comparison and delivery
+
+Stock 3.2.0 builds its target filter in `src/bin/ngit/ci_projection.rs:126–140`:
+`#c` is lowercased and `#E` is the PR root. The four run evidence kinds
+are 9841, 9842, 39842 and 39846; the stock filter also includes service and
+manual control kinds from `CONSUMED_CI_KINDS`. Workflow events are read
+from repository relays, not from the Gitea statuses API.
+
+| Fields | Reference and bridge behavior |
+|---|---|
+| `a` | Required owner coordinate; optional hints and maintainer coordinates. Bridge emits the owner coordinate and first result-relay hint. |
+| `c`, `w`, `o` | Lowercase checkout commit first (annotated tag object follows where applicable), workflow path and content digest, normalized trigger. |
+| Push `r` | `refs/heads/...` or `refs/tags/...`; separate 9842 `r` identifies the run, not a PR ref. |
+| PR `E/K/P`, `e/k/p` | Root event/kind/author and parent event/kind/author, no Git ref. Both act and Nix use the shared verified PR resolver. Fix: decimal `k=1618`/`1619`, not `nostr.Kind.String()`. |
+| 39842 and 9842 | Both follow `ngit-ci/src/nix_run_events.rs` and use the same common binding for act and Nix. Act 9841 omits a Nix allocation quote; allocated Nix provider evidence retains it. |
+
+`TestCILiveOnlyAndEarlyJobAttribution/stock_client_discovery` uses the
+production PR resolver and signed result constructors against embedded relay
+admission, and checks positive OK plus EVENT/EOSE for the client filters.
+`internal/conformance/testdata/ngit-ci-discovery.json` pins the expected
+push/PR common shapes. Red checks with Go overlays (`bad-k.json` and
+`no-alias.json`) each exited 1; the normal test exited 0. The test is relay
+compatibility evidence, not real act execution.
+
+The result destinations still use the repository announcement (and retain its
+public wire hints). Before correction, the public loopback alias fell through
+to the remote dialer and was rejected by SSRF policy. The exact configured
+public alias now delivers to the same owned listener as the internal endpoint;
+other endpoints and private peer membership are unchanged. In the stock
+run the outbox recorded positive ACKs for 39842/9842 on that destination.
+
+### Stock run on port base 24500
+
+| Step | Exit | Evidence |
+|---|---:|---|
+| Network preflight, stock `ngit --version`, `ngit --customize` | 0 each | Allowed only disposable local HTTP/WS and HTTPS sockets; non-loopback IPv4/IPv6 and unrelated loopback port refused. Isolated home, keys and Git config. |
+| `ngit init`, `git clone` over `nostr://` and canonical HTTPS npub path, two subsequent `git push origin main` | 0 each | Hosted ref updates accepted with signed state. |
+| Contributor `ngit send --force-pr ... HEAD~1`, `ngit pr list --json` and fresh `ngit pr checkout` | 0 each | Canonical Git-first submission and fetch. |
+| Contributor `ngit send --git-server http://127.0.0.1:24501 --force-pr ... HEAD~1`, fresh `ngit pr checkout` | 0 each | `/prs/` staging path; arrival order established by the W97 diagnostic (held event before Git). Checkout could fall back to the hosted mirror. |
+| `ngit ci status 8b480dc9e9d75cca3af5359f88fd2890367253fd --watch --json` and `ngit ci status <same commit> --json` | 0 each | `concluded`, `success`. |
+| `ngit ci status <PR #1 Nostr root 34e5c87c3f22167b6552f9a64e350ea9aa550fab3e5cdc3f2b22a45a82b9ad03> --watch --json` and `ngit ci status <same root> --json` | 0 each | `concluded`, `success` for PR commit `4d1ab56fb4265db37feccdc2581e32889bbc24b0`. The script passes the root as `nevent`. |
+| Authenticated Gitea PR and commit status checks | 0 | Native PRs #1 and #2 at the exact reflected heads; native `hive-ci/.grasp/nix/workflows/disposable.yaml` was `success` for the pushed commit and PR #1 commit. |
+
+No test events or fetches went to public relays. `ngit-fixture` signs only
+scripted results on the disposable relay and performs no Nix builds. This
+run did not exercise the act executor, a live NIP-46 signer, or real providers.
+
+The first complete CI-success attempt (24490) was not green: Gitea 1.24.6
+returned `500`/Git exit `129`, `Not a git repository` during native PR
+comparison. The image's `routers/api/v1/repo/pull.go:1204–1207` calls
+`GetCompareInfo`; `modules/git/repo_compare.go:119–125,140–154` executes the
+failing diff. That locates the failure but does not establish why Git could
+not see the repository during that call. No Git workaround or retry was
+added; the next run preserved independent native status verification and was
+recorded separately. This intermittent failure remains open as `phase1-4wf`.
+
+## Original W13 release matrix
+
 Run on 2026-12-04 PST (2026-12-05 UTC), Darwin arm64, Go 1.26.2 and Docker
 29.8.2. Scope: disposable local targets and fixtures, not a deployed stack.
 Issue `phase1-b33.14` remains open (in progress). The original W13 run is

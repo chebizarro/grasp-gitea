@@ -5,6 +5,7 @@ package main
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"iter"
 	"log/slog"
@@ -12,6 +13,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"strconv"
 	"strings"
 	"sync"
@@ -138,6 +140,120 @@ func TestCILiveOnlyAndEarlyJobAttribution(t *testing.T) {
 		t.Fatal(err)
 	}
 	add(owner, 30617, nostr.Tags{{"d", "repo"}, {"relays", endpoint}})
+	t.Run("stock_client_discovery", func(t *testing.T) {
+		root := add(actor, 1618, nostr.Tags{{"a", coord.String()}, {"c", commit}})
+		thread, got, _, err := ciNixPRThread(ctx, admission, coord.String(), root.ID.Hex(), root.ID.Hex())
+		if err != nil || got != commit {
+			t.Fatalf("resolve PR context: %v %s", err, got)
+		}
+		server := httptest.NewServer(relay)
+		defer server.Close()
+		cfg.GraspRelayURL = "wss://grasp.example.invalid/"
+		dialer, err := openCIOutboxDialer(cfg, "ws"+strings.TrimPrefix(server.URL, "http"), relaypkg.NewClient(nil))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := dialer.Probe(ctx, cfg.GraspRelayURL); err != nil {
+			t.Fatalf("public alias probe: %v", err)
+		}
+		privateCfg := cfg
+		privateCfg.GRASP08Enabled = true
+		privateDialer, err := openCIOutboxDialer(privateCfg, dialer.localEndpoint, relaypkg.NewClient(nil))
+		if err != nil {
+			t.Fatal(err)
+		}
+		viaMembership := errors.New("verified private transport test sentinel")
+		privateDialer.privateRemote = func(_ context.Context, endpoint string) (*relaypkg.Session, error) {
+			if endpoint != cfg.GraspRelayURL {
+				t.Fatalf("private route changed destination to %s", endpoint)
+			}
+			return nil, viaMembership
+		}
+		if s, err := privateDialer.Connect(ctx, cfg.GraspRelayURL); !errors.Is(err, viaMembership) {
+			if s != nil {
+				s.Close()
+			}
+			t.Fatalf("private alias bypassed membership: %v", err)
+		}
+		// The destination is the public name. Only the owned listener is
+		// reachable; a network attempt against the public name cannot pass.
+		session, err := dialer.Connect(ctx, cfg.GraspRelayURL)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer session.Close()
+		gold, err := os.ReadFile("../../internal/conformance/testdata/ngit-ci-discovery.json")
+		if err != nil {
+			t.Fatal(err)
+		}
+		for i, trigger := range []string{"push", "pull_request"} {
+			for j, family := range []string{"nix", "act"} {
+				path := ".grasp/" + family + "/workflows/ci.yaml"
+				digest := strings.Repeat("b", 64)
+				common := nostr.Tags{{"a", coord.String()}, {"c", commit}, {"w", path, digest}, {"o", trigger}}
+				filter := nostr.TagMap{"c": {commit}}
+				if trigger == "pull_request" {
+					common = append(common, thread...)
+					filter = nostr.TagMap{"E": {root.ID.Hex()}}
+				} else {
+					common = append(common, nostr.Tag{"r", "refs/heads/main"})
+				}
+				var expected map[string]nostr.Tags
+				text := strings.NewReplacer("@repo", coord.String(), "@commit", commit, "@workflow", path, "@digest", digest, "@root", root.ID.Hex(), "@author", actor.Public().Hex()).Replace(string(gold))
+				if err := json.Unmarshal([]byte(text), &expected); err != nil || !reflect.DeepEqual(expected[trigger], common) {
+					t.Fatalf("%s/%s common tags: %v %v", family, trigger, common, err)
+				}
+				runID := strings.Repeat(strconv.Itoa(i*2+j+1), 64)
+				publish := graspci.NixWorkflowPublisher{Key: coordinator.Public(), Sign: func(ev *nostr.Event) error { return ev.Sign(coordinator) }, Now: func() nostr.Timestamp { return nostr.Timestamp(now.Unix()) }}
+				b := graspci.NixPlanBinding{Version: 1, Common: common, ResultRelays: []string{cfg.GraspRelayURL}}
+				result, err := publish.Terminal(b, runID, "failure", nil, nil, 0)
+				if err != nil {
+					t.Fatal(err)
+				}
+				ids := map[nostr.ID]bool{}
+				for _, publication := range result.Signed {
+					var ev nostr.Event
+					if err := json.Unmarshal(publication.Payload, &ev); err != nil {
+						t.Fatal(err)
+					}
+					ok, err := session.PublishSignedJSON(ctx, publication.Payload)
+					if err != nil || !ok.OK {
+						t.Fatalf("%s/%s missing positive OK: %v %s", family, trigger, err, ok.Reason)
+					}
+					ids[ev.ID] = true
+				}
+				if family == "act" {
+					job, err := graspci.SignActJobResult(common, coordinator.Public(), actor.Public(), runID, cfg.GraspRelayURL, graspci.ActJobEvidence{Job: "smoke", Conclusion: "success", Cells: []graspci.ActInvocationEvidence{{Job: "smoke", Conclusion: "success"}}}, nostr.Timestamp(now.Unix()), func(ev *nostr.Event) error { return ev.Sign(actor) })
+					if err != nil {
+						t.Fatal(err)
+					}
+					ok, err := session.Publish(ctx, job)
+					if err != nil || !ok.OK {
+						t.Fatalf("missing act job OK: %v %s", err, ok.Reason)
+					}
+					ids[job.ID] = true
+				}
+				sub, err := session.Subscribe(ctx, nostr.Filter{Kinds: []nostr.Kind{9841, 9842, 39842, 39846}, Tags: filter})
+				if err != nil {
+					t.Fatal(err)
+				}
+				for {
+					frame, err := sub.Next(ctx)
+					if err != nil || frame.Type == "CLOSED" {
+						t.Fatalf("stock filter: %v %s", err, frame.Reason)
+					}
+					if frame.Type == "EOSE" {
+						break
+					}
+					delete(ids, frame.Event.ID)
+				}
+				sub.Close()
+				if len(ids) != 0 {
+					t.Fatalf("%s/%s filter missed %v", family, trigger, ids)
+				}
+			}
+		}
+	})
 	live := 0
 	admission.SetLiveSecretHandler(func(_ context.Context, ev nostr.Event, _ string) error {
 		if ev.Kind == wire.SecretUpdate {

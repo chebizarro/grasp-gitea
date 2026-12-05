@@ -112,8 +112,12 @@ func main() {
 				continue
 			}
 			switch tag[0] {
-			case "a", "c", "w", "o", "r", "job", "x", "e", "E":
+			case "a", "c", "w", "o", "r", "job", "x", "e", "E", "K", "P", "k":
 				tags = append(tags, tag)
+			case "p":
+				if len(tag) < 4 || tag[3] != "job-provider" {
+					tags = append(tags, tag) // PR parent, not the allocation recipient.
+				}
 			case "q":
 				if strings.HasPrefix(tag[1], "39842:") || (len(tag) > 4 && tag[4] == "trigger") {
 					tags = append(tags, tag)

@@ -8,7 +8,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fiatjaf.com/nostr"
-	"fmt"
 	"github.com/sharegap/grasp-gitea/internal/graspci"
 	"github.com/sharegap/grasp-gitea/internal/graspci/nixprovider"
 	"github.com/sharegap/grasp-gitea/internal/graspci/wire"
@@ -24,6 +23,7 @@ import (
 	"net/url"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -275,6 +275,7 @@ func openCISecretBunker(cfg config.Config, storageDigest [32]byte, storagePub no
 type ciRelayDialer struct {
 	remote, local *relay.Client
 	localEndpoint string
+	publicAlias   string
 	privateRemote func(context.Context, string) (*relay.Session, error)
 }
 
@@ -283,8 +284,8 @@ func (d ciRelayDialer) Connect(ctx context.Context, endpoint string) (*relay.Ses
 	if err != nil {
 		return nil, err
 	}
-	if d.local != nil && normalized == d.localEndpoint {
-		return d.local.Connect(ctx, normalized)
+	if d.local != nil && (normalized == d.localEndpoint || normalized == d.publicAlias) {
+		return d.local.Connect(ctx, d.localEndpoint)
 	}
 	if d.privateRemote != nil {
 		return d.privateRemote(ctx, normalized)
@@ -312,6 +313,13 @@ func openCIOutboxDialer(cfg config.Config, localURL string, remote *relay.Client
 	transport := &http.Transport{}
 	client, err := relay.NewClientForEndpoint(local, transport, sign)
 	dialer.local, dialer.localEndpoint = client, local
+	// Announcements and wire hints retain the canonical public endpoint. For
+	// this exact operator-configured alias, deliver to our own listener so
+	// admission and positive OK still apply without a network hairpin. Never
+	// trust arbitrary announcement URLs or bypass private peer routing.
+	if !cfg.GRASP08Enabled && cfg.GraspRelayURL != "" {
+		dialer.publicAlias, _ = relay.NormalizeEndpoint(cfg.GraspRelayURL)
+	}
 	return dialer, err
 }
 
@@ -1007,7 +1015,7 @@ func ciNixPRThread(ctx context.Context, a *repoadmission.Service, coordinate, ro
 	if commit == "" {
 		return nil, "", "", nil
 	}
-	return nostr.Tags{{"E", rootID}, {"K", "1618"}, {"P", root.PubKey.Hex()}, {"e", parentID}, {"k", fmt.Sprint(parent.Kind)}, {"p", parent.PubKey.Hex()}}, commit, branch, nil
+	return nostr.Tags{{"E", rootID}, {"K", "1618"}, {"P", root.PubKey.Hex()}, {"e", parentID}, {"k", strconv.Itoa(int(parent.Kind))}, {"p", parent.PubKey.Hex()}}, commit, branch, nil
 }
 
 func (d ciRelayDialer) Probe(ctx context.Context, endpoint string) (relay.Capabilities, error) {
@@ -1015,8 +1023,8 @@ func (d ciRelayDialer) Probe(ctx context.Context, endpoint string) (relay.Capabi
 	if err != nil {
 		return relay.Capabilities{}, err
 	}
-	if d.local != nil && normalized == d.localEndpoint {
-		return d.local.Probe(ctx, normalized)
+	if d.local != nil && (normalized == d.localEndpoint || normalized == d.publicAlias) {
+		return d.local.Probe(ctx, d.localEndpoint)
 	}
 	return d.remote.Probe(ctx, normalized)
 }

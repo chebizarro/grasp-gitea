@@ -209,7 +209,8 @@ if [[ $mode == ngit ]]; then
     native_root=$("$run/ngit-fixture" event-id "$nevent") || exit 1
     roots+=("$native_root")
    done <"$run/client/pr-root"
-   python3 - "$run/native-pulls.json" "$run/client/pr-tip" "${roots[@]}" <<'PY' || exit 1
+   checks=0
+   python3 - "$run/native-pulls.json" "$run/client/pr-tip" "${roots[@]}" <<'PY' || checks=1
 import json, pathlib, sys
 r = {p['head']['label']: (p['number'], p['head']['sha']) for p in json.load(open(sys.argv[1]))}
 print('native PR heads:', r)
@@ -218,7 +219,11 @@ if len(tips) != len(sys.argv[3:]) or not all(r.get('grasp-reflected/' + root, (N
     raise SystemExit('one or more PR roots have no matching native pull request at the expected commit')
 PY
    read -r commit <"$run/client/commit" || exit 1
-   curl -fsS -H "Authorization: token $token" "http://127.0.0.1:$base/api/v1/repos/$repo_api/commits/$commit/statuses" | python3 -c 'import json,sys; s=json.load(sys.stdin); print("native commit statuses:", [(x["context"], x["status"]) for x in s]); assert any(x["status"]=="success" for x in s)'
+   IFS= read -r pr_tip <"$run/client/pr-tip" || exit 1
+   for oid in "$commit" "$pr_tip"; do
+    curl -fsS -H "Authorization: token $token" "http://127.0.0.1:$base/api/v1/repos/$repo_api/commits/$oid/statuses" | python3 -c 'import json,sys; s=json.load(sys.stdin); print("native statuses for", sys.argv[1], [(x["context"], x["status"]) for x in s]); assert any(x["status"]=="success" and x["context"].endswith("/.grasp/nix/workflows/disposable.yaml") for x in s)' "$oid" || checks=1
+   done
+   exit "$checks"
   ) || native_rc=$?
   echo "native Gitea verification exit=$native_rc"
   if (( native_rc != 0 && rc == 0 )); then rc=$native_rc; fi

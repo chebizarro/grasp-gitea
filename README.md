@@ -97,11 +97,18 @@ identities at startup; do not replace those keys as an ordinary restart.
 of those providers. Configure `GRASP_CI_SECRET_INBOX_RELAYS` and
 `GRASP_CI_SECRET_STORAGE_KEY_FILE` together for secret intake; optional
 operator secrets use `GRASP_CI_OPERATOR_SECRETS_FILE`. Private bunker sealing
-uses explicitly approved `GRASP_PRIVATE_CI_BUNKER_RELAYS`. PR-bound runs do not
-receive secrets. `GRASP_CI_ACT_SELECTORS` entries (`act:<label>`) require a
-separate `GRASP_CI_ACT_SIGNER_FILE`; those settings alone do not install an
-executor. See [the parity deployment guide](docs/deploy/grasp-parity.md) for
-act executor setup and limitations. Legacy Loom mode is separate; NIP-C1
+uses explicitly approved `GRASP_PRIVATE_CI_BUNKER_RELAYS` (`wss://` GRASP-08
+relays, with an established client connection; private mode does not pair a
+fresh bunker). Bind the scope before provisioning secrets: sealing the live
+frontier cannot erase old databases, WAL, snapshots, or backups. PR-bound
+runs do not receive secrets.
+
+Parity act uses `GRASP_CI_ACT_EXECUTOR_FILE` (an absolute, owner-only executor
+manifest), `GRASP_CI_ACT_SELECTORS` (`act:<label>`) and a separate
+`GRASP_CI_ACT_SIGNER_FILE`. It reads `.grasp/act/workflows/` or falls back to
+`.ngit/act/workflows/`, alongside supported forge workflow roots. See the
+[parity deployment guide](docs/deploy/grasp-parity.md) for executor isolation,
+mode selection and limitations. Legacy Loom mode is separate; NIP-C1
 remote act through Loom is not implemented.
 
 ## Environment

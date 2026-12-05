@@ -4,6 +4,24 @@ Breaking and behaviour-changing updates, newest first.
 
 ---
 
+## NIP-C1 act and secret sealing
+
+For parity act, configure `GRASP_CI_ACT_EXECUTOR_FILE` with an absolute path
+to an owner-only, regular executor manifest. The legacy `HIVE_CI_*` settings
+do not configure this executor. Drain legacy jobs first; enabling parity act
+is a bridge-wide choice with no fallback to legacy act or remote Loom.
+See the [executor deployment guide](deploy/grasp-parity.md#parity-act-executor-manifest).
+
+Bind `WORKFLOW_SECRETS_DECRYPTION_BUNKER` before provisioning secret values.
+Private CI only accepts established connections on the explicit
+`GRASP_PRIVATE_CI_BUNKER_RELAYS` allowlist (protected `wss://` GRASP-08 relays);
+new pairing in private mode is refused. Binding existing values reseals the
+live frontier, not historical storage. Rotate secrets accepted before binding;
+old DB copies, WAL, snapshots, PostgreSQL old tuples, replicas and backups are
+not erased by the upgrade. PR-bound runs still cannot receive secrets.
+
+---
+
 ## GRASP parity upgrade
 
 ### Changes even with parity switches off
