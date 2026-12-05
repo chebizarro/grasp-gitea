@@ -142,6 +142,7 @@ func TestCheckRejectsInconsistentLengths(t *testing.T) {
 		"unknown mode":          msg(varint(1), varint(0), varint(3)),
 		"missing mode":          msg(varint(1), varint(0)),
 		"bytes after infinity":  msg(varint(0), varint(0), varint(0), []byte{0}),
+		"finite after infinity": msg(varint(0), varint(0), varint(0), varint(5), varint(0), varint(0)),
 		"infinity with prefix":  msg(varint(0), varint(1), []byte{1}, varint(0)),
 		"descending bound":      msg(varint(5), varint(1), []byte{9}, varint(0), varint(1), varint(1), []byte{1}, varint(0)),
 		"timestamp overflow":    msg(varint(1<<62+1), varint(0), varint(0), varint(1<<62+1), varint(0), varint(0)),
@@ -154,5 +155,10 @@ func TestCheckRejectsInconsistentLengths(t *testing.T) {
 	}
 	if Check("62") != UnsupportedVersion || Check(msg(varint(0), varint(0), varint(0))) != Valid {
 		t.Fatal("version negotiation or a bare skip-to-infinity was misclassified")
+	}
+	// What the pinned library sends at its frame-size limit: an infinity
+	// IdList range followed by an empty infinity fingerprint range.
+	if Check(msg(varint(0), varint(0), varint(2), varint(1), id, varint(0), varint(0), varint(1), bytes.Repeat([]byte{3}, 16))) != Valid {
+		t.Fatal("a trailing empty infinity range must be accepted")
 	}
 }

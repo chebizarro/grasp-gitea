@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -18,30 +19,37 @@ import (
 
 // Limits bound the server-side cost of NIP-77.
 type Limits struct {
-	MaxFrameBytes      int           // largest accepted NEG-* frame, in JSON bytes
-	MaxSessionsPerConn int           // concurrently open sessions on one connection
-	MaxSessions        int           // concurrently open sessions on the relay
-	MaxSetSize         int           // most events one NEG-OPEN may snapshot
-	MaxQueued          int           // NEG-* frames waiting for the connection's worker
-	IdleTimeout        time.Duration // session closed after this long without a NEG-MSG
-	MaxLifetime        time.Duration // session closed this long after NEG-OPEN regardless
-	FrameSizeLimit     int           // reconciliation payload limit for replies, in bytes
-	SnapshotTimeout    time.Duration // longest a NEG-OPEN may spend reading its set
+	MaxFrameBytes          int           // largest accepted NEG-* frame, in JSON bytes
+	MaxSessionsPerConn     int           // open sessions on one connection
+	MaxSessionsPerClient   int           // open sessions of one client address or member, over all its connections
+	MaxSessions            int           // open sessions on the relay
+	MaxConcurrentSnapshots int           // NEG-OPEN set reads in progress on the relay
+	MaxOpensPerSecond      int           // NEG-OPEN frames per connection per second
+	MaxSetSize             int           // most events one NEG-OPEN may snapshot
+	MaxQueued              int           // NEG-* frames waiting for the connection's worker
+	IdleTimeout            time.Duration // session closed after this long without a NEG-MSG
+	MaxLifetime            time.Duration // session closed this long after NEG-OPEN regardless
+	SnapshotTimeout        time.Duration // longest a NEG-OPEN may spend reading its set
+	FrameSizeLimit         int           // reconciliation payload limit for replies, in bytes
 }
 
 // DefaultLimits keeps the frame cap at khatru's MaxMessageSize, so a NEG-*
-// frame is never allowed to be larger than any other relay message.
+// frame is never allowed to be larger than any other relay message. One
+// client needs 16 addresses or members to hold every relay-wide session.
 func DefaultLimits() Limits {
 	return Limits{
-		MaxFrameBytes:      512000,
-		MaxSessionsPerConn: 4,
-		MaxSessions:        128,
-		MaxSetSize:         10000,
-		MaxQueued:          4,
-		IdleTimeout:        2 * time.Minute,
-		MaxLifetime:        10 * time.Minute,
-		FrameSizeLimit:     128 << 10,
-		SnapshotTimeout:    30 * time.Second,
+		MaxFrameBytes:          512000,
+		MaxSessionsPerConn:     4,
+		MaxSessionsPerClient:   8,
+		MaxSessions:            128,
+		MaxConcurrentSnapshots: 8,
+		MaxOpensPerSecond:      4,
+		MaxSetSize:             10000,
+		MaxQueued:              4,
+		IdleTimeout:            2 * time.Minute,
+		MaxLifetime:            10 * time.Minute,
+		SnapshotTimeout:        30 * time.Second,
+		FrameSizeLimit:         128 << 10,
 	}
 }
 
@@ -62,20 +70,30 @@ var (
 type Server struct {
 	limits   Limits
 	snapshot Snapshot
-	slots    chan struct{}
+	log      *slog.Logger
+	slots    chan struct{} // relay-wide sessions, held from NEG-OPEN to retirement
+	reads    chan struct{} // set reads in progress
+	mu       sync.Mutex
+	clients  map[string]int // sessions held per client key
 	now      func() time.Time
 	after    func(time.Duration, func()) func() bool
 }
 
-func New(limits Limits, snapshot Snapshot) *Server {
+func New(limits Limits, snapshot Snapshot, log *slog.Logger) *Server {
 	if limits.FrameSizeLimit < 4096 {
 		// negentropy.New panics below 4096.
 		limits.FrameSizeLimit = 4096
 	}
+	if log == nil {
+		log = slog.Default()
+	}
 	return &Server{
 		limits:   limits,
 		snapshot: snapshot,
+		log:      log,
 		slots:    make(chan struct{}, max(limits.MaxSessions, 1)),
+		reads:    make(chan struct{}, max(limits.MaxConcurrentSnapshots, 1)),
+		clients:  map[string]int{},
 		now:      time.Now,
 		after: func(d time.Duration, f func()) func() bool {
 			return time.AfterFunc(d, f).Stop
@@ -85,6 +103,51 @@ func New(limits Limits, snapshot Snapshot) *Server {
 
 // Limits returns the configured limits.
 func (s *Server) Limits() Limits { return s.limits }
+
+// Sessions reports the relay-wide sessions currently held, including one
+// being opened.
+func (s *Server) Sessions() int { return len(s.slots) }
+
+// acquire takes a session lease for client, or returns the refusal.
+func (s *Server) acquire(client string) string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.clients[client] >= s.limits.MaxSessionsPerClient {
+		return fmt.Sprintf("blocked: at most %d negentropy sessions per client", s.limits.MaxSessionsPerClient)
+	}
+	select {
+	case s.slots <- struct{}{}:
+	default:
+		return "blocked: relay negentropy capacity reached, try again later"
+	}
+	s.clients[client]++
+	return ""
+}
+
+func (s *Server) release(client string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if n := s.clients[client]; n > 1 {
+		s.clients[client] = n - 1
+	} else {
+		delete(s.clients, client)
+	}
+	<-s.slots
+}
+
+// Peer is the transport side of one client connection.
+type Peer struct {
+	// Client keys the per-client session cap: the trusted client address in
+	// public mode, the authenticated member in private mode.
+	Client string
+	// Send writes one complete text frame; it must be safe to call
+	// concurrently with the connection's other writes.
+	Send func([]byte) error
+	// Close ends the connection. It is called when the worker fails.
+	Close func()
+	// Authorize, if set, applies relay request policy to NEG-OPEN.
+	Authorize Authorize
+}
 
 type item struct {
 	payload  []byte
@@ -102,24 +165,29 @@ type session struct {
 // Conn is the NIP-77 state of one client connection. A single worker
 // goroutine owns every session, so Reconcile is never called concurrently.
 type Conn struct {
-	s         *Server
-	ctx       context.Context
-	send      func([]byte) error
-	authorize Authorize
-	inbox     chan item
-	wake      chan struct{}
-	start     sync.Once
-	failed    atomic.Bool
-	done      chan struct{}
-	sessions  map[string]*session
+	s        *Server
+	ctx      context.Context
+	peer     Peer
+	inbox    chan item
+	wake     chan struct{}
+	start    sync.Once
+	failed   atomic.Bool
+	done     chan struct{}
+	sessions map[string]*session
+	pending  bool // a lease is held for a NEG-OPEN not yet a session
+
+	window time.Time // NEG-OPEN rate window
+	opens  int
 }
 
 // Open binds NIP-77 state to a connection. ctx must end when the connection
-// ends; every lease is released then. send writes one complete text frame
-// and must be safe to call concurrently with the connection's other writes.
-func (s *Server) Open(ctx context.Context, send func([]byte) error, authorize Authorize) *Conn {
+// ends; every lease is released then.
+func (s *Server) Open(ctx context.Context, peer Peer) *Conn {
+	if peer.Close == nil {
+		peer.Close = func() {}
+	}
 	return &Conn{
-		s: s, ctx: ctx, send: send, authorize: authorize,
+		s: s, ctx: ctx, peer: peer,
 		inbox:    make(chan item, max(s.limits.MaxQueued, 1)+1),
 		wake:     make(chan struct{}, 1),
 		done:     make(chan struct{}),
@@ -163,6 +231,19 @@ func (c *Conn) run() {
 		for id := range c.sessions {
 			c.retire(id)
 		}
+		if c.pending {
+			c.pending = false
+			c.s.release(c.peer.Client)
+		}
+	}()
+	// A defect in the pinned decoder or a store callback ends this
+	// connection only; the leases above are still released.
+	defer func() {
+		if r := recover(); r != nil {
+			c.s.log.Error("negentropy worker panic; closing the connection", "panic", r)
+			c.failed.Store(true)
+			c.peer.Close()
+		}
 	}()
 	for {
 		select {
@@ -183,7 +264,7 @@ func (c *Conn) run() {
 func (c *Conn) write(frame ...any) bool {
 	raw, err := json.Marshal(frame)
 	if err == nil {
-		err = c.send(raw)
+		err = c.peer.Send(raw)
 	}
 	if err != nil {
 		c.failed.Store(true)
@@ -206,7 +287,7 @@ func (c *Conn) retire(id string) {
 	if sess.stop != nil {
 		sess.stop()
 	}
-	<-c.s.slots
+	c.s.release(c.peer.Client)
 }
 
 func (c *Conn) deadline(sess *session) time.Time {
@@ -259,11 +340,20 @@ func head(payload []byte) (label, id string, ok bool) {
 	return label, id, ok
 }
 
+// validID is NIP-01's subscription id rule. An id that breaks it is never
+// echoed back.
+func validID(id string) bool { return id != "" && len(id) <= 64 }
+
+const badID = "invalid: subscription id must be 1 to 64 characters"
+
 func (c *Conn) handle(it item) bool {
 	if it.overload || !it.complete {
 		_, id, ok := head(it.payload)
 		if !ok {
 			return c.write("NOTICE", "invalid: unreadable negentropy frame")
+		}
+		if !validID(id) {
+			return c.write("NOTICE", badID)
 		}
 		if it.overload {
 			return c.refuse(id, "blocked: too many pending negentropy messages")
@@ -276,8 +366,8 @@ func (c *Conn) handle(it item) bool {
 		json.Unmarshal(parts[0], &label) != nil || json.Unmarshal(parts[1], &id) != nil {
 		return c.write("NOTICE", "invalid: malformed negentropy frame")
 	}
-	if id == "" || len(id) > 64 {
-		return c.write("NEG-ERR", id, "invalid: subscription id must be 1 to 64 characters")
+	if !validID(id) {
+		return c.write("NOTICE", badID)
 	}
 	switch label {
 	case "NEG-CLOSE":
@@ -291,9 +381,22 @@ func (c *Conn) handle(it item) bool {
 	return c.write("NOTICE", "invalid: unknown negentropy frame")
 }
 
+// rateLimited counts a NEG-OPEN in a one-second window, like the private
+// gate's CLOSE budget.
+func (c *Conn) rateLimited() bool {
+	if now := c.s.now(); !now.Before(c.window) {
+		c.window, c.opens = now.Add(time.Second), 0
+	}
+	c.opens++
+	return c.opens > c.s.limits.MaxOpensPerSecond
+}
+
 func (c *Conn) open(id string, parts []json.RawMessage) bool {
 	// NIP-77: a NEG-OPEN for an open id first closes the existing session.
 	c.retire(id)
+	if c.rateLimited() {
+		return c.write("NEG-ERR", id, fmt.Sprintf("rate-limited: at most %d NEG-OPEN per second per connection", c.s.limits.MaxOpensPerSecond))
+	}
 	var f nostr.Filter
 	var msg string
 	if len(parts) != 4 || json.Unmarshal(parts[2], &f) != nil || json.Unmarshal(parts[3], &msg) != nil {
@@ -311,31 +414,61 @@ func (c *Conn) open(id string, parts []json.RawMessage) bool {
 	case Invalid:
 		return c.write("NEG-ERR", id, "invalid: malformed negentropy message")
 	}
-	if c.authorize != nil {
-		if reason, ok := c.authorize(c.ctx, f); !ok {
+	if c.peer.Authorize != nil {
+		if reason, ok := c.peer.Authorize(c.ctx, f); !ok {
 			return c.write("NEG-ERR", id, reason)
 		}
 	}
 	if len(c.sessions) >= c.s.limits.MaxSessionsPerConn {
 		return c.write("NEG-ERR", id, fmt.Sprintf("blocked: at most %d negentropy sessions per connection", c.s.limits.MaxSessionsPerConn))
 	}
-	select {
-	case c.s.slots <- struct{}{}:
-	default:
-		return c.write("NEG-ERR", id, "blocked: relay negentropy capacity reached, try again later")
+	if reason := c.s.acquire(c.peer.Client); reason != "" {
+		return c.write("NEG-ERR", id, reason)
 	}
-	// The whole matching scope is reconciled; a REQ limit does not apply.
+	c.pending = true
+	vec, reason := c.read(f)
+	if reason != "" {
+		c.pending = false
+		c.s.release(c.peer.Client)
+		return c.write("NEG-ERR", id, reason)
+	}
+	neg := negentropy.New(vec, c.s.limits.FrameSizeLimit, false, false)
+	out, err := neg.Reconcile(msg)
+	if err != nil {
+		c.pending = false
+		c.s.release(c.peer.Client)
+		return c.write("NEG-ERR", id, "invalid: malformed negentropy message")
+	}
+	now := c.s.now()
+	sess := &session{neg: neg, opened: now, lastActive: now}
+	c.sessions[id] = sess
+	c.pending = false
+	c.schedule(sess)
+	return c.write("NEG-MSG", id, out)
+}
+
+// read snapshots the visible set for f under the relay-wide read semaphore
+// and the snapshot deadline. The whole matching scope is reconciled: a
+// positive filter limit does not apply.
+func (c *Conn) read(f nostr.Filter) (*vector.Vector, string) {
+	select {
+	case c.s.reads <- struct{}{}:
+	default:
+		return nil, "rate-limited: relay is busy reading negentropy sets, try again later"
+	}
+	defer func() { <-c.s.reads }()
+	// The worker cannot expire other sessions while it reads, so the read
+	// has its own deadline; its leases are held until the read returns.
+	ctx, cancel := c.ctx, context.CancelFunc(func() {})
+	if c.s.limits.SnapshotTimeout > 0 {
+		ctx, cancel = context.WithTimeout(c.ctx, c.s.limits.SnapshotTimeout)
+	}
+	defer cancel()
 	f.Limit = 0
 	vec := vector.New()
 	seen := make(map[nostr.ID]struct{})
 	over := false
-	// The worker cannot expire other sessions while it reads, so the read
-	// has its own deadline; its lease is held until the read returns.
-	readCtx, cancel := c.ctx, context.CancelFunc(func() {})
-	if c.s.limits.SnapshotTimeout > 0 {
-		readCtx, cancel = context.WithTimeout(c.ctx, c.s.limits.SnapshotTimeout)
-	}
-	err := c.s.snapshot(readCtx, f, c.s.limits.MaxSetSize+1, func(ev nostr.Event) bool {
+	err := c.s.snapshot(ctx, f, c.s.limits.MaxSetSize+1, func(ev nostr.Event) bool {
 		if _, dup := seen[ev.ID]; dup {
 			return true
 		}
@@ -347,26 +480,14 @@ func (c *Conn) open(id string, parts []json.RawMessage) bool {
 		vec.Insert(ev.CreatedAt, ev.ID)
 		return true
 	})
-	cancel()
-	if err != nil || over {
-		<-c.s.slots
-		if err != nil {
-			return c.write("NEG-ERR", id, "error: could not read stored events")
-		}
-		return c.write("NEG-ERR", id, fmt.Sprintf("blocked: this query is too big (more than %d events)", c.s.limits.MaxSetSize))
+	switch {
+	case err != nil:
+		return nil, "error: could not read stored events"
+	case over:
+		return nil, fmt.Sprintf("blocked: this query is too big (more than %d events)", c.s.limits.MaxSetSize)
 	}
 	vec.Seal()
-	neg := negentropy.New(vec, c.s.limits.FrameSizeLimit, false, false)
-	out, err := neg.Reconcile(msg)
-	if err != nil {
-		<-c.s.slots
-		return c.write("NEG-ERR", id, "invalid: malformed negentropy message")
-	}
-	now := c.s.now()
-	sess := &session{neg: neg, opened: now, lastActive: now}
-	c.sessions[id] = sess
-	c.schedule(sess)
-	return c.write("NEG-MSG", id, out)
+	return vec, ""
 }
 
 func (c *Conn) message(id string, parts []json.RawMessage) bool {

@@ -31,6 +31,9 @@ type Gate struct {
 	// Negentropy, when set, answers NIP-77 frames of authenticated sessions.
 	// They are never forwarded to Relay.
 	Negentropy *negserver.Server
+	// NegentropyPolicy is the relay's request policy, applied to NEG-OPEN as
+	// it is to REQ (negserver.RequestPolicy).
+	NegentropyPolicy negserver.Authorize
 }
 
 type authenticatedKey struct{}
@@ -216,8 +219,18 @@ func (g Gate) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return ws.Write(writeCtx, msg.typ, msg.data)
 		})
 	}()
-	defer func() { cancel(); upstream.CloseNow(); <-readDone; <-writeDone }()
 	var neg *negserver.Conn
+	// Runs before the deferred client close: leases are released by the time
+	// a revoked or disconnected client sees its socket end.
+	defer func() {
+		cancel()
+		upstream.CloseNow()
+		<-readDone
+		<-writeDone
+		if neg != nil {
+			<-neg.Done()
+		}
+	}()
 	negReply := func(frame []byte) error {
 		if !output.add(message{typ: websocket.MessageText, data: frame}) {
 			cancel()
@@ -253,7 +266,7 @@ func (g Gate) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		if g.Negentropy != nil && (label == "NEG-OPEN" || label == "NEG-MSG" || label == "NEG-CLOSE") {
 			if neg == nil {
-				neg = g.Negentropy.Open(ctx, negReply, nil)
+				neg = g.Negentropy.Open(ctx, negserver.Peer{Client: "member:" + key.Hex(), Send: negReply, Close: cancel, Authorize: g.NegentropyPolicy})
 			}
 			if neg.Submit(message, true) != nil {
 				return

@@ -97,10 +97,16 @@ func startServedNegentropy(t *testing.T) *servedNegentropy {
 	s.admission.SetBroadcast(func(ev nostr.Event) { s.relay.BroadcastEvent(ev) })
 	registry := &profileRegistry{}
 	read := embeddedNegentropySnapshot(ctx, drain, s.admission)
-	serveEmbeddedNegentropy(registry, s.relay, nil, func(ctx context.Context, f nostr.Filter, limit int, visit func(nostr.Event) bool) error {
+	// Validation, not the NEG-OPEN rate, is under test here; production
+	// limits are exercised through startEmbeddedRelay.
+	limits := negserver.DefaultLimits()
+	limits.MaxOpensPerSecond = 1 << 20
+	if err := serveEmbeddedNegentropy(registry, s.relay, nil, limits, func(ctx context.Context, f nostr.Filter, limit int, visit func(nostr.Event) bool) error {
 		s.snapshots.Add(1)
 		return read(ctx, f, limit, visit)
-	})
+	}, func(r *http.Request) string { return r.RemoteAddr }, nil); err != nil {
+		t.Fatal(err)
+	}
 	cfg := config.Config{ParityConfig: config.ParityConfig{GRASP02Enabled: true}}
 	s.server = httptest.NewServer(drain.wrap(graspNIP11Handler(s.relay, cfg, nil, registry)))
 	t.Cleanup(s.server.Close)

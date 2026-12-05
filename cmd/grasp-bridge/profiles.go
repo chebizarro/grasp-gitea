@@ -1,7 +1,6 @@
 package main
 
 import (
-	"net/http"
 	"slices"
 	"sync/atomic"
 
@@ -20,14 +19,23 @@ type profileRegistry struct {
 	private     *graspprivate.Gate // assigned before any private listener is served
 	submissions *grasp06.Service
 	contributor atomic.Bool
-	// negentropy is set before serving only when NIP-77 is actually served:
-	// by publicRelay in public mode, by the private gate in private mode.
+	// negentropy is set before serving when NIP-77 is wired: through
+	// publicRelay in public mode, through the private gate in private mode.
 	negentropy  *negserver.Server
-	publicRelay http.Handler
+	publicRelay *negserver.Ingress
 }
 
+// negentropyServed reports whether new connections get NIP-77 answered, so
+// NIP-11 never advertises a responder that is no longer on the path.
 func negentropyServed(registry []*profileRegistry) bool {
-	return len(registry) > 0 && registry[0] != nil && registry[0].negentropy != nil
+	if len(registry) == 0 || registry[0] == nil || registry[0].negentropy == nil {
+		return false
+	}
+	r := registry[0]
+	if r.private != nil {
+		return r.private.Negentropy == r.negentropy
+	}
+	return r.publicRelay.Serving()
 }
 
 func (p *profileRegistry) relayReady(live, retained bool) {

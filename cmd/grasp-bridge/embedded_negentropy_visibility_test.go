@@ -20,6 +20,7 @@ import (
 	"github.com/coder/websocket"
 	"github.com/coder/websocket/wsjson"
 	"github.com/sharegap/grasp-gitea/internal/config"
+	"github.com/sharegap/grasp-gitea/internal/negserver"
 	"github.com/sharegap/grasp-gitea/internal/repoadmission"
 	"github.com/sharegap/grasp-gitea/internal/repolifecycle"
 )
@@ -76,7 +77,9 @@ func testKhatruNegentropyVisibilitySnapshot(t *testing.T, lifecycle, served bool
 	var handler http.Handler = r
 	if served {
 		registry := &profileRegistry{}
-		serveEmbeddedNegentropy(registry, r, nil, embeddedNegentropySnapshot(context.Background(), drain, admission))
+		if err := serveEmbeddedNegentropy(registry, r, nil, negserver.DefaultLimits(), embeddedNegentropySnapshot(context.Background(), drain, admission), func(r *http.Request) string { return r.RemoteAddr }, nil); err != nil {
+			t.Fatal(err)
+		}
 		handler = drain.wrap(graspNIP11Handler(r, config.Config{ParityConfig: config.ParityConfig{GRASP02Enabled: true}}, nil, registry))
 	}
 	server := httptest.NewServer(handler)

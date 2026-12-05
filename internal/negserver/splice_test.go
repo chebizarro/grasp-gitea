@@ -2,13 +2,24 @@ package negserver
 
 import (
 	"bytes"
+	"context"
 	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"io"
+	"net/http"
+	"net/http/httptest"
+	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"testing/iotest"
+	"time"
+
+	"fiatjaf.com/nostr"
+	"fiatjaf.com/nostr/khatru"
+	"github.com/coder/websocket"
+	"github.com/coder/websocket/wsjson"
 )
 
 // clientFrame builds a masked client-to-server websocket frame.
@@ -39,7 +50,7 @@ func clientFrame(fin bool, opcode byte, payload []byte) []byte {
 func text(s string) []byte { return clientFrame(true, 1, []byte(s)) }
 
 func newSplice(t *testing.T, limit int, attached bool, stream []byte, chunked bool) (*spliceConn, *client) {
-	limits := DefaultLimits()
+	limits := testLimits()
 	limits.MaxFrameBytes = limit
 	h := newHarness(t, limits, 3)
 	c := h.connect()
@@ -229,5 +240,109 @@ func TestSpliceHoldIsBounded(t *testing.T) {
 	case f := <-c.out:
 		t.Fatalf("server answered %v", f)
 	default:
+	}
+}
+
+// Finding 3: an oversized NEG-* message is refused with NEG-ERR if it ends,
+// but one that keeps going (or declares more) than discardFactor times the
+// limit closes the connection, as khatru closes for any oversized message.
+func TestSpliceEndlessNegentropyMessageCloses(t *testing.T) {
+	const limit = 300
+	stream := clientFrame(false, 1, []byte(`["NEG-MSG","endless","61`+strings.Repeat("00", 100)))
+	for range 10 {
+		stream = append(stream, clientFrame(false, 0, bytes.Repeat([]byte("0"), 400))...)
+	}
+	sc, c := newSplice(t, limit, true, stream, false)
+	_, err := readAll(sc)
+	if !errors.Is(err, errTooBig) {
+		t.Fatalf("got %v, want the connection closed", err)
+	}
+	c.expect("NEG-ERR", "endless", "blocked:")
+
+	declared := clientFrame(true, 1, []byte(`["NEG-MSG","declared","61`+strings.Repeat("00", 1000)+`"]`))
+	sc, _ = newSplice(t, limit, true, declared[:40], false)
+	if _, err := readAll(sc); !errors.Is(err, errTooBig) {
+		t.Fatalf("a header declaring %d bytes: %v", len(declared), err)
+	}
+}
+
+func dialIngress(t *testing.T, srv *httptest.Server) *wsTestConn {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	t.Cleanup(cancel)
+	ws, _, err := websocket.Dial(ctx, "ws"+strings.TrimPrefix(srv.URL, "http"), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ws.CloseNow() })
+	return &wsTestConn{t: t, ctx: ctx, ws: ws}
+}
+
+type wsTestConn struct {
+	t   *testing.T
+	ctx context.Context
+	ws  *websocket.Conn
+}
+
+func (w *wsTestConn) exchange(frame ...any) []any {
+	w.t.Helper()
+	if err := wsjson.Write(w.ctx, w.ws, frame); err != nil {
+		w.t.Fatal(err)
+	}
+	var got []any
+	if err := wsjson.Read(w.ctx, w.ws, &got); err != nil {
+		w.t.Fatal(err)
+	}
+	return got
+}
+
+// Findings 1, 4 and 5 through a real khatru connection: clients are counted
+// by the key the bridge supplies, relay policy set after construction still
+// applies, and the ingress refuses or stops advertising when khatru's own
+// handler or the OnConnect hook changes.
+func TestKhatruIngressPolicyClientKeyAndGuards(t *testing.T) {
+	limits := testLimits()
+	limits.MaxSessionsPerConn, limits.MaxSessionsPerClient = 1, 2
+	s := New(limits, func(context.Context, nostr.Filter, int, func(nostr.Event) bool) error { return nil }, nil)
+	rl := khatru.NewRelay()
+	rl.Negentropy = true
+	if _, err := s.Khatru(rl, rl, nil); !errors.Is(err, ErrKhatruNegentropy) {
+		t.Fatalf("khatru NIP-77 on: %v", err)
+	}
+	rl.Negentropy = false
+	var keyed atomic.Int32
+	in, err := s.Khatru(rl, rl, func(r *http.Request) string { keyed.Add(1); return "203.0.113.5" })
+	if err != nil {
+		t.Fatal(err)
+	}
+	rl.OnRequest = func(ctx context.Context, f nostr.Filter) (bool, string) {
+		if !khatru.IsNegentropySession(ctx) || khatru.GetConnection(ctx) == nil {
+			t.Error("policy called without the negentropy connection context")
+		}
+		return slices.Contains(f.Kinds, 9), "kind 9 is not served"
+	}
+	srv := httptest.NewServer(in)
+	defer srv.Close()
+	a, b, c := dialIngress(t, srv), dialIngress(t, srv), dialIngress(t, srv)
+	if got := a.exchange("NEG-OPEN", "p", map[string]any{"kinds": []int{9}}, emptyStart()); got[0] != "NEG-ERR" || got[2] != "blocked: kind 9 is not served" {
+		t.Fatalf("policy: %v", got)
+	}
+	for _, conn := range []*wsTestConn{a, b} {
+		if got := conn.exchange("NEG-OPEN", "s", map[string]any{"kinds": []int{1}}, emptyStart()); got[0] != "NEG-MSG" {
+			t.Fatalf("open: %v", got)
+		}
+	}
+	if got := c.exchange("NEG-OPEN", "s", map[string]any{"kinds": []int{1}}, emptyStart()); got[0] != "NEG-ERR" || !strings.Contains(got[2].(string), "per client") {
+		t.Fatalf("third connection of one client: %v", got)
+	}
+	if keyed.Load() != 3 {
+		t.Fatalf("client key derived %d times", keyed.Load())
+	}
+	if !in.Serving() {
+		t.Fatal("not serving after construction")
+	}
+	rl.OnConnect = func(context.Context) {}
+	if in.Serving() {
+		t.Fatal("still reported as served after OnConnect was replaced")
 	}
 }

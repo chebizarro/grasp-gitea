@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -97,9 +98,17 @@ func newHarness(t *testing.T, limits Limits, n int) *harness {
 			}
 		}
 		return nil
-	})
+	}, nil)
 	h.s.now, h.s.after = h.clock.Now, h.clock.After
 	return h
+}
+
+// testLimits are the defaults without the NEG-OPEN rate limit, which has
+// its own test; the fake clock does not advance between frames.
+func testLimits() Limits {
+	l := DefaultLimits()
+	l.MaxOpensPerSecond = 1 << 20
+	return l
 }
 
 func testEvent(i int) nostr.Event {
@@ -109,24 +118,32 @@ func testEvent(i int) nostr.Event {
 }
 
 type client struct {
-	h    *harness
-	conn *Conn
-	out  chan []any
-	stop context.CancelFunc
+	h      *harness
+	conn   *Conn
+	out    chan []any
+	stop   context.CancelFunc
+	closed chan struct{} // Peer.Close was called
 }
 
-func (h *harness) connect() *client {
+var clientSeq atomic.Int64
+
+// connect opens a connection for a distinct client unless one is named.
+func (h *harness) connect(keys ...string) *client {
 	ctx, cancel := context.WithCancel(context.Background())
 	h.t.Cleanup(cancel)
-	c := &client{h: h, out: make(chan []any, 64), stop: cancel}
-	c.conn = h.s.Open(ctx, func(raw []byte) error {
+	c := &client{h: h, out: make(chan []any, 64), stop: cancel, closed: make(chan struct{})}
+	key := fmt.Sprint("client-", clientSeq.Add(1))
+	if len(keys) > 0 {
+		key = keys[0]
+	}
+	c.conn = h.s.Open(ctx, Peer{Client: key, Send: func(raw []byte) error {
 		var frame []any
 		if err := json.Unmarshal(raw, &frame); err != nil {
 			return err
 		}
 		c.out <- frame
 		return nil
-	}, nil)
+	}, Close: func() { close(c.closed) }})
 	return c
 }
 
@@ -171,7 +188,7 @@ func emptyStart() string {
 }
 
 func TestServerReconcilesWholeVisibleSetIgnoringREQLimit(t *testing.T) {
-	h := newHarness(t, DefaultLimits(), 200)
+	h := newHarness(t, testLimits(), 200)
 	c := h.connect()
 	local := vector.New()
 	var want []nostr.ID
@@ -225,7 +242,7 @@ func TestServerReconcilesWholeVisibleSetIgnoringREQLimit(t *testing.T) {
 }
 
 func TestServerRefusesMalformedFrames(t *testing.T) {
-	h := newHarness(t, DefaultLimits(), 3)
+	h := newHarness(t, testLimits(), 3)
 	c := h.connect()
 	start := emptyStart()
 	c.conn.Submit([]byte(`["NEG-OPEN","a",{}`), true)
@@ -244,8 +261,19 @@ func TestServerRefusesMalformedFrames(t *testing.T) {
 	c.expect("NEG-ERR", "a", "invalid:")
 	c.send("NEG-OPEN", "a", map[string]any{"search": "x"}, start)
 	c.expect("NEG-ERR", "a", "blocked:")
-	c.send("NEG-OPEN", strings.Repeat("x", 65), map[string]any{}, start)
-	c.expect("NEG-ERR", "", "invalid:")
+	long := strings.Repeat("x", 65)
+	c.send("NEG-OPEN", long, map[string]any{}, start)
+	if f := c.expect("NOTICE", "", ""); strings.Contains(fmt.Sprint(f), long) {
+		t.Fatalf("over-long subscription id was echoed: %v", f)
+	}
+	c.send("NEG-MSG", "", start)
+	c.expect("NOTICE", "", "")
+	if err := c.conn.Submit([]byte(`["NEG-MSG","`+long+`","61`), false); err != nil {
+		t.Fatal(err)
+	}
+	if f := c.expect("NOTICE", "", ""); strings.Contains(fmt.Sprint(f), long) {
+		t.Fatalf("over-long id from a truncated frame was echoed: %v", f)
+	}
 	c.send("NEG-MSG", "nope", start)
 	c.expect("NEG-ERR", "nope", "closed:")
 	// A future protocol version is answered with ours, without a session.
@@ -266,7 +294,7 @@ func TestServerRefusesMalformedFrames(t *testing.T) {
 }
 
 func TestServerOversizedFrame(t *testing.T) {
-	limits := DefaultLimits()
+	limits := testLimits()
 	limits.MaxFrameBytes = 300
 	h := newHarness(t, limits, 3)
 	c := h.connect()
@@ -283,7 +311,7 @@ func TestServerOversizedFrame(t *testing.T) {
 }
 
 func TestServerSessionLimits(t *testing.T) {
-	limits := DefaultLimits()
+	limits := testLimits()
 	limits.MaxSessionsPerConn, limits.MaxSessions, limits.MaxSetSize = 2, 3, 5
 	h := newHarness(t, limits, 5)
 	a, b := h.connect(), h.connect()
@@ -324,7 +352,7 @@ func TestServerSessionLimits(t *testing.T) {
 }
 
 func TestServerSnapshotErrorReleasesLease(t *testing.T) {
-	limits := DefaultLimits()
+	limits := testLimits()
 	limits.MaxSessions = 1
 	h := newHarness(t, limits, 3)
 	c := h.connect()
@@ -337,7 +365,7 @@ func TestServerSnapshotErrorReleasesLease(t *testing.T) {
 }
 
 func TestServerSessionDeadlines(t *testing.T) {
-	limits := DefaultLimits()
+	limits := testLimits()
 	limits.MaxSessions = 1
 	h := newHarness(t, limits, 40)
 	c := h.connect()
@@ -369,13 +397,13 @@ func TestServerSessionDeadlines(t *testing.T) {
 }
 
 func TestServerBacklogIsRefusedThenFatal(t *testing.T) {
-	limits := DefaultLimits()
+	limits := testLimits()
 	limits.MaxQueued = 1
 	h := newHarness(t, limits, 3)
 	entered, release := make(chan struct{}, 8), make(chan struct{})
 	var mu sync.Mutex
 	var replies [][]any
-	conn := h.s.Open(t.Context(), func(raw []byte) error {
+	conn := h.s.Open(t.Context(), Peer{Client: "c", Send: func(raw []byte) error {
 		entered <- struct{}{}
 		<-release
 		var f []any
@@ -384,7 +412,7 @@ func TestServerBacklogIsRefusedThenFatal(t *testing.T) {
 		replies = append(replies, f)
 		mu.Unlock()
 		return nil
-	}, nil)
+	}})
 	frame := func(id string) []byte {
 		raw, _ := json.Marshal([]any{"NEG-OPEN", id, map[string]any{}, emptyStart()})
 		return raw
@@ -414,8 +442,8 @@ func TestServerBacklogIsRefusedThenFatal(t *testing.T) {
 }
 
 func TestServerStopsWhenWriterFails(t *testing.T) {
-	h := newHarness(t, DefaultLimits(), 3)
-	conn := h.s.Open(t.Context(), func([]byte) error { return errors.New("gone") }, nil)
+	h := newHarness(t, testLimits(), 3)
+	conn := h.s.Open(t.Context(), Peer{Client: "c", Send: func([]byte) error { return errors.New("gone") }})
 	raw, _ := json.Marshal([]any{"NEG-OPEN", "a", map[string]any{}, emptyStart()})
 	if err := conn.Submit(raw, true); err != nil {
 		t.Fatal(err)
@@ -430,7 +458,7 @@ func TestServerStopsWhenWriterFails(t *testing.T) {
 }
 
 func TestServerSnapshotDeadline(t *testing.T) {
-	limits := DefaultLimits()
+	limits := testLimits()
 	limits.MaxSessions, limits.SnapshotTimeout = 1, time.Millisecond
 	blocked := true
 	s := New(limits, func(ctx context.Context, _ nostr.Filter, _ int, _ func(nostr.Event) bool) error {
@@ -439,7 +467,7 @@ func TestServerSnapshotDeadline(t *testing.T) {
 			return ctx.Err()
 		}
 		return nil
-	})
+	}, nil)
 	h := &harness{t: t, s: s, clock: &fakeClock{now: time.Unix(1, 0)}}
 	c := h.connect()
 	c.send("NEG-OPEN", "slow", map[string]any{}, emptyStart())
@@ -447,4 +475,105 @@ func TestServerSnapshotDeadline(t *testing.T) {
 	blocked = false
 	c.send("NEG-OPEN", "next", map[string]any{}, emptyStart())
 	c.expect("NEG-MSG", "next", "")
+}
+
+// Finding 1: one client cannot take every relay-wide session by opening
+// more connections.
+func TestServerPerClientSessionCap(t *testing.T) {
+	limits := testLimits()
+	limits.MaxSessionsPerConn, limits.MaxSessionsPerClient = 2, 3
+	h := newHarness(t, limits, 3)
+	a, b, other := h.connect("ip:198.51.100.7"), h.connect("ip:198.51.100.7"), h.connect("ip:203.0.113.9")
+	start := emptyStart()
+	a.send("NEG-OPEN", "1", map[string]any{}, start)
+	a.expect("NEG-MSG", "1", "")
+	a.send("NEG-OPEN", "2", map[string]any{}, start)
+	a.expect("NEG-MSG", "2", "")
+	b.send("NEG-OPEN", "1", map[string]any{}, start)
+	b.expect("NEG-MSG", "1", "")
+	b.send("NEG-OPEN", "2", map[string]any{}, start)
+	b.expect("NEG-ERR", "2", "blocked: at most 3 negentropy sessions per client")
+	other.send("NEG-OPEN", "1", map[string]any{}, start)
+	other.expect("NEG-MSG", "1", "")
+	a.send("NEG-CLOSE", "1")
+	a.send("NEG-MSG", "1", start)
+	a.expect("NEG-ERR", "1", "closed:")
+	b.send("NEG-OPEN", "2", map[string]any{}, start)
+	b.expect("NEG-MSG", "2", "")
+}
+
+// Finding 2: every NEG-OPEN counts against the per-connection rate,
+// including ones refused before reading anything.
+func TestServerOpenRateLimit(t *testing.T) {
+	limits := DefaultLimits()
+	h := newHarness(t, limits, 3)
+	c := h.connect()
+	for range limits.MaxOpensPerSecond {
+		c.send("NEG-OPEN", "bad", map[string]any{}, "zz")
+		c.expect("NEG-ERR", "bad", "invalid:")
+	}
+	c.send("NEG-OPEN", "ok", map[string]any{}, emptyStart())
+	c.expect("NEG-ERR", "ok", "rate-limited:")
+	h.clock.Advance(time.Second)
+	c.send("NEG-OPEN", "ok", map[string]any{}, emptyStart())
+	c.expect("NEG-MSG", "ok", "")
+	if h.opens != 1 {
+		t.Fatalf("store read %d times", h.opens)
+	}
+}
+
+// Finding 2: concurrent set reads are bounded relay-wide.
+func TestServerSnapshotReadSemaphore(t *testing.T) {
+	limits := testLimits()
+	limits.MaxConcurrentSnapshots = 1
+	entered, release := make(chan struct{}), make(chan struct{})
+	s := New(limits, func(_ context.Context, f nostr.Filter, _ int, _ func(nostr.Event) bool) error {
+		if slices.Contains(f.Kinds, 7) {
+			entered <- struct{}{}
+			<-release
+		}
+		return nil
+	}, nil)
+	h := &harness{t: t, s: s, clock: &fakeClock{now: time.Unix(1, 0)}}
+	a, b := h.connect(), h.connect()
+	a.send("NEG-OPEN", "slow", map[string]any{"kinds": []int{7}}, emptyStart())
+	<-entered
+	b.send("NEG-OPEN", "x", map[string]any{"kinds": []int{1}}, emptyStart())
+	b.expect("NEG-ERR", "x", "rate-limited: relay is busy")
+	close(release)
+	a.expect("NEG-MSG", "slow", "")
+	b.send("NEG-OPEN", "x", map[string]any{"kinds": []int{1}}, emptyStart())
+	b.expect("NEG-MSG", "x", "")
+	if s.Sessions() != 2 {
+		t.Fatalf("sessions %d", s.Sessions())
+	}
+}
+
+// Finding 7: a panic in the worker ends only that connection, and its leases
+// (including the one held for the open in progress) are released.
+func TestServerWorkerPanicEndsOnlyThatConnection(t *testing.T) {
+	limits := testLimits()
+	s := New(limits, func(_ context.Context, f nostr.Filter, _ int, _ func(nostr.Event) bool) error {
+		if slices.Contains(f.Kinds, 666) {
+			panic("defect")
+		}
+		return nil
+	}, nil)
+	h := &harness{t: t, s: s, clock: &fakeClock{now: time.Unix(1, 0)}}
+	a, b := h.connect(), h.connect()
+	a.send("NEG-OPEN", "ok", map[string]any{"kinds": []int{1}}, emptyStart())
+	a.expect("NEG-MSG", "ok", "")
+	b.send("NEG-OPEN", "ok", map[string]any{"kinds": []int{1}}, emptyStart())
+	b.expect("NEG-MSG", "ok", "")
+	a.send("NEG-OPEN", "boom", map[string]any{"kinds": []int{666}}, emptyStart())
+	<-a.closed
+	<-a.conn.Done()
+	if err := a.conn.Submit([]byte(`["NEG-CLOSE","ok"]`), true); !errors.Is(err, ErrClosed) {
+		t.Fatalf("connection still accepts frames: %v", err)
+	}
+	if s.Sessions() != 1 {
+		t.Fatalf("leases after panic: %d, want b's 1", s.Sessions())
+	}
+	b.send("NEG-MSG", "ok", emptyStart())
+	b.expect("NEG-MSG", "ok", "")
 }

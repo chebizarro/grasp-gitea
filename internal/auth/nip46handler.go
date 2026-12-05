@@ -11,13 +11,13 @@ import (
 	"encoding/json"
 	"fmt"
 	"log/slog"
-	"net"
 	"net/http"
 	"net/url"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/sharegap/grasp-gitea/internal/clientip"
 	"github.com/sharegap/grasp-gitea/internal/metrics"
 	"github.com/sharegap/grasp-gitea/internal/signer"
 	"github.com/sharegap/grasp-gitea/internal/store"
@@ -51,11 +51,11 @@ type NIP46Handler struct {
 	GrantCreator GrantCreator
 	Backfiller   ActorEventBackfiller
 
-	limitMu        sync.Mutex
-	ipWindows      map[string]initRateWindow
-	globalWindow   initRateWindow
-	flowSlots      chan struct{}
-	trustedProxies []*net.IPNet
+	limitMu      sync.Mutex
+	ipWindows    map[string]initRateWindow
+	globalWindow initRateWindow
+	flowSlots    chan struct{}
+	clients      clientip.Resolver
 }
 
 type initRateWindow struct {
@@ -99,13 +99,7 @@ func NewNIP46Handler(
 // headers may be used for per-IP admission control. Untrusted peers can never
 // influence the selected client IP.
 func (h *NIP46Handler) SetTrustedProxyCIDRs(cidrs []string) {
-	trusted := make([]*net.IPNet, 0, len(cidrs))
-	for _, cidr := range cidrs {
-		if _, network, err := net.ParseCIDR(strings.TrimSpace(cidr)); err == nil {
-			trusted = append(trusted, network)
-		}
-	}
-	h.trustedProxies = trusted
+	h.clients = clientip.New(cidrs)
 }
 
 // SetActorEventBackfiller wires the optional pre-link actor event backfill hook.
@@ -296,44 +290,7 @@ func (h *NIP46Handler) releaseFlow() {
 	}
 }
 
-func (h *NIP46Handler) clientIP(r *http.Request) string {
-	peer := parseRemoteIP(r.RemoteAddr)
-	if peer == nil || !h.trustedProxy(peer) {
-		if peer == nil {
-			return "unknown"
-		}
-		return peer.String()
-	}
-
-	// Walk the proxy chain from nearest to farthest and select the first
-	// untrusted address. This prevents a client-supplied leftmost value from
-	// overriding the address appended by a trusted reverse proxy.
-	forwarded := strings.Split(r.Header.Get("X-Forwarded-For"), ",")
-	for i := len(forwarded) - 1; i >= 0; i-- {
-		candidate := net.ParseIP(strings.TrimSpace(forwarded[i]))
-		if candidate != nil && !h.trustedProxy(candidate) {
-			return candidate.String()
-		}
-	}
-	return peer.String()
-}
-
-func (h *NIP46Handler) trustedProxy(ip net.IP) bool {
-	for _, network := range h.trustedProxies {
-		if network.Contains(ip) {
-			return true
-		}
-	}
-	return false
-}
-
-func parseRemoteIP(remoteAddr string) net.IP {
-	host, _, err := net.SplitHostPort(strings.TrimSpace(remoteAddr))
-	if err == nil {
-		return net.ParseIP(host)
-	}
-	return net.ParseIP(strings.TrimSpace(remoteAddr))
-}
+func (h *NIP46Handler) clientIP(r *http.Request) string { return h.clients.IP(r) }
 
 // handleStatus returns the current state of a NIP-46 login session.
 // GET /auth/nip46/status?session=<token>

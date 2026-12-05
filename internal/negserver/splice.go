@@ -9,6 +9,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"reflect"
 	"strings"
 	"sync/atomic"
 
@@ -16,9 +17,44 @@ import (
 	"fiatjaf.com/nostr/khatru"
 )
 
-// Khatru returns a handler that serves rl through next and answers NIP-77
-// frames itself. rl.Negentropy must stay false: khatru then never parses a
-// NEG-* frame, and its own decoder path is unreachable.
+// ErrKhatruNegentropy refuses to serve a relay whose own NIP-77 handler is
+// on: khatru would then hand NEG-* frames this splice releases to its
+// unchecked decoder.
+var ErrKhatruNegentropy = errors.New("negentropy: khatru.Relay.Negentropy must be false; NIP-77 is answered by negserver")
+
+// RequestPolicy applies rl.OnRequest, read at each call, to a NEG-OPEN filter
+// with the context marked as negentropy, as khatru does for its own handler.
+// The same policy is used in both modes. In private mode ctx carries no
+// khatru connection, so a policy that needs one refuses, which fails closed.
+func RequestPolicy(rl *khatru.Relay) Authorize {
+	return func(ctx context.Context, f nostr.Filter) (string, bool) {
+		onRequest := rl.OnRequest
+		if onRequest == nil {
+			return "", true
+		}
+		reject, msg := onRequest(khatru.SetNegentropy(ctx), f)
+		if !reject {
+			return "", true
+		}
+		reason := normalizeReason(msg)
+		if strings.HasPrefix(reason, "auth-required:") && khatru.GetConnection(ctx) != nil {
+			khatru.RequestAuth(ctx)
+		}
+		return reason, false
+	}
+}
+
+// Ingress serves a khatru relay and answers NIP-77 frames itself.
+type Ingress struct {
+	s    *Server
+	rl   *khatru.Relay
+	next http.Handler
+	hook uintptr // code address of the installed OnConnect
+}
+
+// Khatru returns the public-mode ingress: it serves rl through next and
+// answers NIP-77 frames itself. It fails if rl.Negentropy is set: khatru then
+// never parses a NEG-* frame, and its own decoder path is unreachable.
 //
 // The adapter only sees the client's bytes. On a websocket upgrade it wraps
 // the hijacked connection; a data message that begins with the label
@@ -27,11 +63,16 @@ import (
 // is still unread, at most holdMax bytes of its data frames are held back;
 // control frames are never held, so they may reach khatru ahead of those
 // data fragments, which RFC 6455 permits and khatru cannot distinguish.
-// Replies are written with khatru's own serialized writer. Call Khatru once,
-// before serving; it chains rl.OnConnect.
-func (s *Server) Khatru(rl *khatru.Relay, next http.Handler) http.Handler {
+// Replies are written with khatru's own serialized writer. clientKey names
+// the client for the per-client session cap. Call Khatru once, before
+// serving; it chains rl.OnConnect.
+func (s *Server) Khatru(rl *khatru.Relay, next http.Handler, clientKey func(*http.Request) string) (*Ingress, error) {
+	if rl.Negentropy {
+		return nil, ErrKhatruNegentropy
+	}
 	prev := rl.OnConnect
-	rl.OnConnect = func(ctx context.Context) {
+	policy := RequestPolicy(rl)
+	hook := func(ctx context.Context) {
 		if prev != nil {
 			prev(ctx)
 		}
@@ -43,32 +84,39 @@ func (s *Server) Khatru(rl *khatru.Relay, next http.Handler) http.Handler {
 		if sp == nil {
 			return
 		}
-		var authorize Authorize
-		if onRequest := rl.OnRequest; onRequest != nil {
-			authorize = func(_ context.Context, f nostr.Filter) (string, bool) {
-				reject, msg := onRequest(khatru.SetNegentropy(ctx), f)
-				if !reject {
-					return "", true
-				}
-				reason := normalizeReason(msg)
-				if strings.HasPrefix(reason, "auth-required:") {
-					khatru.RequestAuth(ctx)
-				}
-				return reason, false
-			}
-		}
 		sp.ws = ws
-		sp.conn.Store(s.Open(ws.Context, func(b []byte) error { return ws.WriteJSON(json.RawMessage(b)) }, authorize))
-	}
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		// khatru dispatches upgrades on exactly this header value.
-		if r.Header.Get("Upgrade") != "websocket" {
-			next.ServeHTTP(w, r)
+		if rl.Negentropy {
+			s.log.Error("khatru NIP-77 was enabled after startup; refusing the connection")
+			sp.fail()
 			return
 		}
-		sp := &splice{limit: s.limits.MaxFrameBytes}
-		next.ServeHTTP(&hijacker{ResponseWriter: w, sp: sp}, r.WithContext(context.WithValue(r.Context(), spliceKey{}, sp)))
-	})
+		sp.conn.Store(s.Open(ws.Context, Peer{
+			Client:    "ip:" + clientKey(ws.Request),
+			Send:      func(b []byte) error { return ws.WriteJSON(json.RawMessage(b)) },
+			Close:     sp.fail,
+			Authorize: func(_ context.Context, f nostr.Filter) (string, bool) { return policy(ctx, f) },
+		}))
+	}
+	rl.OnConnect = hook
+	return &Ingress{s: s, rl: rl, next: next, hook: reflect.ValueOf(hook).Pointer()}, nil
+}
+
+// Serving reports whether NIP-77 is answered on new connections: the hook
+// installed by Khatru is still rl.OnConnect (a later reassignment would
+// silently stop the service) and khatru's own handler is still off. NIP-11
+// advertises 77 only while this holds.
+func (in *Ingress) Serving() bool {
+	return in != nil && !in.rl.Negentropy && in.rl.OnConnect != nil && reflect.ValueOf(in.rl.OnConnect).Pointer() == in.hook
+}
+
+func (in *Ingress) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	// khatru dispatches upgrades on exactly this header value.
+	if r.Header.Get("Upgrade") != "websocket" {
+		in.next.ServeHTTP(w, r)
+		return
+	}
+	sp := &splice{limit: in.s.limits.MaxFrameBytes}
+	in.next.ServeHTTP(&hijacker{ResponseWriter: w, sp: sp}, r.WithContext(context.WithValue(r.Context(), spliceKey{}, sp)))
 }
 
 type spliceKey struct{}
@@ -76,7 +124,18 @@ type spliceKey struct{}
 type splice struct {
 	limit int
 	ws    *khatru.WebSocket    // set by OnConnect, before khatru's first read
+	sc    *spliceConn          // set at hijack
 	conn  atomic.Pointer[Conn] // nil until attached; frames pass through until then
+}
+
+// fail ends the connection with 1011 (internal error).
+func (sp *splice) fail() {
+	if sp.ws != nil {
+		_ = sp.ws.WriteMessage(8, binary.BigEndian.AppendUint16(nil, 1011))
+	}
+	if sp.sc != nil {
+		_ = sp.sc.Conn.Close()
+	}
 }
 
 type hijacker struct {
@@ -96,6 +155,7 @@ func (h *hijacker) Hijack() (net.Conn, *bufio.ReadWriter, error) {
 		src = io.MultiReader(io.LimitReader(brw.Reader, int64(n)), conn)
 	}
 	sc := &spliceConn{Conn: conn, src: src, sp: h.sp}
+	h.sp.sc = sc
 	return sc, bufio.NewReadWriter(bufio.NewReader(sc), brw.Writer), nil
 }
 
@@ -119,6 +179,7 @@ const (
 
 var (
 	errProtocol = errors.New("negentropy: websocket protocol violation inside a NEG-* message")
+	errTooBig   = errors.New("negentropy: NEG-* message far exceeds the frame limit")
 )
 
 // spliceConn filters client-to-server websocket frames. It is read only by
@@ -150,6 +211,7 @@ type spliceConn struct {
 	negMsg      bool   // inside a removed message, awaiting continuations
 	payload     []byte // unmasked payload of the removed message
 	truncated   bool
+	msgSize     uint64 // payload bytes of the removed message, received or declared
 }
 
 func (c *spliceConn) Read(p []byte) (int, error) {
@@ -231,6 +293,7 @@ func (c *spliceConn) process() {
 				c.off++
 			}
 			c.in, c.left = c.in[n:], c.left-n
+			c.msgSize += n
 			if !c.truncated && len(c.payload) > c.sp.limit {
 				c.truncated = true
 				c.submit(c.payload[:c.sp.limit], false)
@@ -299,6 +362,9 @@ func (c *spliceConn) header() bool {
 			return false
 		}
 		c.mode = modeSwallow
+		if c.tooBig(c.left) {
+			return false
+		}
 	case c.classifying && continuation:
 		c.mode = modeClassify
 	case c.classifying:
@@ -345,7 +411,9 @@ func (c *spliceConn) classify() {
 		c.mode = modeSwallow
 		c.negMsg = true
 		c.truncated = false
+		c.msgSize = uint64(len(c.head))
 		c.payload = append(make([]byte, 0, len(c.head)+int(min(c.left, 4096))), c.head...)
+		c.tooBig(c.left)
 	default:
 		c.release()
 		c.mode = modePass
@@ -365,7 +433,7 @@ func (c *spliceConn) endFrame() {
 		if !c.truncated {
 			c.submit(c.payload, true)
 		}
-		c.negMsg, c.payload, c.truncated = false, nil, false
+		c.negMsg, c.payload, c.truncated, c.msgSize = false, nil, false, 0
 	}
 }
 
@@ -377,6 +445,24 @@ func (c *spliceConn) submit(payload []byte, complete bool) {
 		c.closeWith(1008, "negentropy backlog exceeded")
 		c.fatal = err
 	}
+}
+
+// discardFactor sets how far past MaxFrameBytes a removed NEG-* message is
+// still read and discarded so that it can be refused with NEG-ERR and the
+// connection kept. Beyond it, or when a frame header declares more, the
+// connection is closed with 1009 as khatru would close for any oversized
+// message, so a message that never ends is not read forever.
+const discardFactor = 4
+
+// tooBig closes the connection when the removed message, counting more
+// bytes still declared by the current frame, passes the discard ceiling.
+func (c *spliceConn) tooBig(more uint64) bool {
+	if c.msgSize+more <= uint64(c.sp.limit)*discardFactor {
+		return false
+	}
+	c.closeWith(1009, "")
+	c.fatal = errTooBig
+	return true
 }
 
 func (c *spliceConn) protocolError() {

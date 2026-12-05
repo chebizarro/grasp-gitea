@@ -22,6 +22,7 @@ import (
 	"fiatjaf.com/nostr/khatru"
 	"fiatjaf.com/nostr/nip19"
 
+	"github.com/sharegap/grasp-gitea/internal/clientip"
 	"github.com/sharegap/grasp-gitea/internal/config"
 	"github.com/sharegap/grasp-gitea/internal/graspci"
 	"github.com/sharegap/grasp-gitea/internal/graspprivate"
@@ -417,7 +418,12 @@ func startEmbeddedRelay(ctx context.Context, cfg config.Config, policies *policy
 		// short frame. NIP-77 is answered by negserver, which validates every
 		// message, bounds sessions and reconciles over the visible set.
 		if len(profiles) > 0 && profiles[0] != nil {
-			serveEmbeddedNegentropy(profiles[0], r, private, embeddedNegentropySnapshot(ctx, drain, admission))
+			clients := clientip.New(cfg.NIP46TrustedProxyCIDRs)
+			if err := serveEmbeddedNegentropy(profiles[0], r, private, negserver.DefaultLimits(), embeddedNegentropySnapshot(ctx, drain, admission), clients.IP, logger); err != nil {
+				db.Close()
+				repoStore.Close()
+				return "", nil, nil, nil, fmt.Errorf("serve NIP-77: %w", err)
+			}
 		}
 	}
 	workerCtx, stop := context.WithCancel(ctx)
@@ -490,17 +496,27 @@ func startEmbeddedRelay(ctx context.Context, cfg config.Config, policies *policy
 }
 
 // serveEmbeddedNegentropy answers NIP-77 for the embedded relay, through the
-// khatru ingress adapter in public mode and through the gate in private mode,
-// and records that it is served so NIP-11 can advertise it.
-func serveEmbeddedNegentropy(registry *profileRegistry, r *khatru.Relay, private *graspprivate.Gate, snapshot negserver.Snapshot) *negserver.Server {
-	neg := negserver.New(negserver.DefaultLimits(), snapshot)
+// khatru ingress in public mode and through the gate in private mode, with
+// the relay's request policy in both. Public clients are counted by the
+// trusted client address (clientKey), private ones by member. It fails if
+// khatru's own NIP-77 handler is on.
+func serveEmbeddedNegentropy(registry *profileRegistry, r *khatru.Relay, private *graspprivate.Gate, limits negserver.Limits, snapshot negserver.Snapshot, clientKey func(*http.Request) string, logger *slog.Logger) error {
+	neg := negserver.New(limits, snapshot, logger)
 	if private != nil {
+		if r.Negentropy {
+			return negserver.ErrKhatruNegentropy
+		}
 		private.Negentropy = neg
+		private.NegentropyPolicy = negserver.RequestPolicy(r)
 	} else {
-		registry.publicRelay = neg.Khatru(r, r)
+		ingress, err := neg.Khatru(r, r, clientKey)
+		if err != nil {
+			return err
+		}
+		registry.publicRelay = ingress
 	}
 	registry.negentropy = neg
-	return neg
+	return nil
 }
 
 // embeddedNegentropySnapshot reads a NEG-OPEN set under the same drain and
