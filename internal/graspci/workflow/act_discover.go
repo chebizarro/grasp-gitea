@@ -23,7 +23,7 @@ type ActFile struct {
 	Content      []byte
 }
 
-// DiscoverAct reads the D1 union at an exact commit without materializing a
+// DiscoverAct reads the union of workflow roots at an exact commit without materializing a
 // checkout. Results retain the exact source path and hash of the raw blob.
 func DiscoverAct(ctx context.Context, gitDir, commit string, discard func(path, reason string)) ([]ActFile, error) {
 	if !objectID.MatchString(commit) {

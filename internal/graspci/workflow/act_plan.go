@@ -395,7 +395,7 @@ func (c ActCell) SecretNames() []string {
 }
 
 // Manifest gives act one job and at most one matrix cell, preserving the job
-// identifier and matrix context while omitting outer policy handled by W11.
+// identifier and matrix context while omitting outer policy handled by the Act worker.
 func (c ActCell) Manifest(id, event string) ([]byte, error) { return c.manifest(id, event, c.steps) }
 
 var actEnvName = regexp.MustCompile(`^[a-zA-Z_][a-zA-Z0-9_]*$`)

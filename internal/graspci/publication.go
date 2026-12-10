@@ -29,7 +29,7 @@ type RelayOutbox interface {
 	RescheduleRelayDelivery(context.Context, store.RelayDelivery, time.Duration) (bool, error)
 }
 
-// RunRelayOutbox delivers exact stored bytes through the W2 session. The
+// RunRelayOutbox delivers exact stored bytes through the relay session. The
 // bounded database rescan also finds writes made by a different bridge that
 // died before signalling. It performs no periodic relay history requests.
 func RunRelayOutbox(ctx context.Context, ledger RelayOutbox, client RelayDialer, wake <-chan struct{}) error {

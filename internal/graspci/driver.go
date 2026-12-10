@@ -11,8 +11,8 @@ import (
 	"github.com/sharegap/grasp-gitea/internal/store"
 )
 
-// ExecutionBackend is an admission/observation boundary, not an executor
-// provided by W10. Only the durable launch owner may call it.
+// ExecutionBackend is an admission/observation boundary, not an executor.
+// Only the durable launch owner may call it.
 type ExecutionBackend interface {
 	Execute(context.Context, store.ParityCIRunSnapshot, store.ParityCILease) (ExecutionResult, error)
 }

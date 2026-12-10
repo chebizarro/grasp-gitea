@@ -182,7 +182,7 @@ func TestPinnedProviderEvidence(t *testing.T) {
 }
 
 func TestNixProviderWireInterop(t *testing.T) {
-	// Signed, scripted NIP-C1 provider over real W2 WebSocket sessions. An
+	// Signed, scripted NIP-C1 provider over real WebSocket sessions. An
 	// independent test above also reads the repository's pinned golden events.
 	ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
 	defer cancel()

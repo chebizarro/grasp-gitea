@@ -10,7 +10,7 @@ import (
 	"github.com/sharegap/grasp-gitea/internal/relay"
 )
 
-// WatchRepositoryControls opens live before replay, on the same W2 session.
+// WatchRepositoryControls opens live before replay, on the same relay session.
 // Mark readiness only after retained controls crossed the caller's durable
 // admission boundary. Readiness is revoked on disconnect.
 func WatchRepositoryControls(ctx context.Context, client RelayDialer, endpoint, coordinate string, key nostr.PubKey, accept func(context.Context, nostr.Event, string) error, ready func(bool)) error {
@@ -143,7 +143,7 @@ func replayWithLive(ctx context.Context, session *relay.Session, live *relay.Sub
 		if replayErr != nil {
 			return nil, replayErr
 		}
-		// This is the sole live-reader. Apply all frames already queued by W2
+		// This is the sole live-reader. Apply all frames already queued by the relay session
 		// before announcing the retained-to-live handoff boundary.
 		for {
 			frame, ok, err := live.NextAvailable(ctx)

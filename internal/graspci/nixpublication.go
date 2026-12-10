@@ -13,7 +13,7 @@ import (
 	"github.com/sharegap/grasp-gitea/internal/store"
 )
 
-// NixWorkflowPublisher prepares signed bytes for W10's durable transitions.
+// NixWorkflowPublisher prepares signed bytes for durable state transitions.
 // The caller must commit these bytes with the corresponding state transition;
 // this type never publishes directly or provides a timestamp override.
 type NixWorkflowPublisher struct {
