@@ -38,6 +38,15 @@ func PRUpdate(headTipSHA string) string {
 	return strings.ToLower(normalize(headTipSHA))
 }
 
+// Label returns the fingerprint for a reflected label change.
+func Label(label string, remove bool) string {
+	action := "apply"
+	if remove {
+		action = "remove"
+	}
+	return action + "\x00" + strings.TrimSpace(label)
+}
+
 func normalize(s string) string {
 	s = strings.ReplaceAll(s, "\r\n", "\n")
 	s = strings.ReplaceAll(s, "\r", "\n")

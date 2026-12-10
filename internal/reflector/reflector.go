@@ -465,7 +465,7 @@ func (r *Reflector) reflectLabel(ctx context.Context, mapping store.Mapping, ev 
 		GiteaRepoID:     mapping.GiteaRepoID,
 		GiteaIndex:      index,
 		Kind:            int(relay.KindNIP32Label),
-		EchoFingerprint: labelEchoFingerprint(label, remove),
+		EchoFingerprint: echofp.Label(label, remove),
 	}); err != nil {
 		return false, fmt.Errorf("record reflected label: %w", err)
 	}
@@ -520,14 +520,6 @@ func isLabelRemoval(tags nostr.Tags) bool {
 	default:
 		return false
 	}
-}
-
-func labelEchoFingerprint(label string, remove bool) string {
-	action := "apply"
-	if remove {
-		action = "remove"
-	}
-	return action + "\x00" + strings.TrimSpace(label)
 }
 
 func (r *Reflector) reflectPatch(ctx context.Context, mapping store.Mapping, ev *nostr.Event) (bool, error) {

@@ -486,7 +486,7 @@ func (h *Handler) handleIssue(ctx context.Context, body []byte) error {
 	if p.Action == "labeled" || p.Action == "unlabeled" {
 		issueRef := fmt.Sprintf("%s/%s/issue/%d", mapping.Npub, mapping.RepoID, p.Number)
 		remove := p.Action == "unlabeled"
-		if h.wasReflected(ctx, mapping.GiteaRepoID, p.Number, KindNIP32Label, webhookLabelFingerprint(p.Label.Name, remove), "issue label") {
+		if h.wasReflected(ctx, mapping.GiteaRepoID, p.Number, KindNIP32Label, echofp.Label(p.Label.Name, remove), "issue label") {
 			return nil
 		}
 		return h.publishNIP32LabelForActor(ctx, p.Sender, mapping, int(KindIssue), issueRef, p.Label.Name, "gitea/label", remove)
@@ -1066,14 +1066,6 @@ func (h *Handler) buildNIP32LabelEvent(mapping store.Mapping, targetKind int, ta
 			{"p", mapping.Pubkey},
 		},
 	}
-}
-
-func webhookLabelFingerprint(label string, remove bool) string {
-	action := "apply"
-	if remove {
-		action = "remove"
-	}
-	return action + "\x00" + strings.TrimSpace(label)
 }
 
 // NOTE: kind:30617 repository announcements are NOT minted by the bridge.
