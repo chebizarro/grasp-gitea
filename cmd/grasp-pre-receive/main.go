@@ -328,7 +328,7 @@ func newRelayNostrRefChecker(parent context.Context, relayURL string, private ..
 			return fmt.Errorf("push rejected: refs/nostr/%s conflicts with the relay event's declared tip", eventID)
 		}
 		if err != nil {
-			return fmt.Errorf("push rejected: cannot verify refs/nostr/%s against relay: %v", eventID, err)
+			return fmt.Errorf("push rejected: cannot verify refs/nostr/%s against relay: %w", eventID, err)
 		}
 		return nil
 	}

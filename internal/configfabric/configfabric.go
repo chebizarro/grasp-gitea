@@ -91,7 +91,7 @@ func (m *Manager) HandleEvent(ctx context.Context, ev *nostr.Event, _ string) er
 	if err != nil {
 		reason := safeReason(err)
 		if publishErr := m.publishStatus(ctx, rejectionCandidate(ev, candidate, m.store.Current().ConfigScope), "rejected", reason); publishErr != nil {
-			return fmt.Errorf("reject config: %v; publish rejection status: %w", err, publishErr)
+			return fmt.Errorf("reject config: %w; publish rejection status: %w", err, publishErr)
 		}
 		return err
 	}
