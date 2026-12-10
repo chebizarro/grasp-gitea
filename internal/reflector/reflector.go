@@ -393,7 +393,7 @@ func (r *Reflector) issueStatusAuthorized(ctx context.Context, mapping store.Map
 		return false, fmt.Errorf("%w: cached owner announcement missing", nostrauthz.ErrAuthorityUnavailable)
 	}
 	if err := json.Unmarshal([]byte(mapping.AnnouncementEventJSON), &ownerAnnouncement); err != nil {
-		return false, fmt.Errorf("%w: decode cached owner announcement: %v", nostrauthz.ErrAuthorityUnavailable, err)
+		return false, fmt.Errorf("%w: decode cached owner announcement: %w", nostrauthz.ErrAuthorityUnavailable, err)
 	}
 	coord := fmt.Sprintf("%d:%s:%s", relay.KindRepositoryAnnouncement, mapping.Pubkey, mapping.RepoID)
 	pool := []nostr.Event{ownerAnnouncement}
@@ -409,7 +409,7 @@ func (r *Reflector) issueStatusAuthorized(ctx context.Context, mapping store.Map
 	defer cancel()
 	source, err := nostr.RelayConnect(fetchCtx, relayURL, nostr.RelayOptions{})
 	if err != nil {
-		return false, fmt.Errorf("%w: query maintainer announcements: %v", nostrauthz.ErrAuthorityUnavailable, err)
+		return false, fmt.Errorf("%w: query maintainer announcements: %w", nostrauthz.ErrAuthorityUnavailable, err)
 	}
 	defer source.Close()
 	sub, err := source.Subscribe(fetchCtx, nostr.Filter{
@@ -418,7 +418,7 @@ func (r *Reflector) issueStatusAuthorized(ctx context.Context, mapping store.Map
 		Limit: 200,
 	}, nostr.SubscriptionOptions{})
 	if err != nil {
-		return false, fmt.Errorf("%w: subscribe maintainer announcements: %v", nostrauthz.ErrAuthorityUnavailable, err)
+		return false, fmt.Errorf("%w: subscribe maintainer announcements: %w", nostrauthz.ErrAuthorityUnavailable, err)
 	}
 	for {
 		select {

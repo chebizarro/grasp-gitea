@@ -982,6 +982,20 @@ func TestReflectorRejectsUnverifiedEvent(t *testing.T) {
 	}
 }
 
+func TestIssueStatusInvalidAuthorityIsNotUnauthorized(t *testing.T) {
+	st, mapping, _ := newReflectorTestStore(t)
+	mapping.AnnouncementEventJSON = "{"
+	r := &Reflector{store: st}
+	ok, err := r.issueStatusAuthorized(t.Context(), mapping, &nostr.Event{}, "missing-root", "")
+	if ok || !errors.Is(err, nostrauthz.ErrAuthorityUnavailable) || errors.Is(err, nostrauthz.ErrUnauthorized) {
+		t.Fatalf("authorization = %v, %v; want unavailable, not unauthorized", ok, err)
+	}
+	var syntaxErr *json.SyntaxError
+	if !errors.As(err, &syntaxErr) {
+		t.Fatalf("authorization error = %v; want wrapped JSON syntax error", err)
+	}
+}
+
 func newReflectorTestStore(t *testing.T) (*store.SQLiteStore, store.Mapping, string) {
 	t.Helper()
 	ctx := context.Background()

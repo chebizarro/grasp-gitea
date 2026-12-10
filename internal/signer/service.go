@@ -205,6 +205,7 @@ func (s *Service) CreateGrant(ctx context.Context, bunkerURI string) (GrantInfo,
 	clientSecretKey := clientSK.Hex()
 	clientPubkey := clientSK.Public().Hex()
 
+	// Keep CreateGrant's offline causes opaque so they cannot override its HTTP 502 classification.
 	bunker, err := s.connectBunker(ctx, clientSecretKey, bunkerURI)
 	if err != nil {
 		return GrantInfo{}, fmt.Errorf("%w: connect bunker: %v", ErrSignerOffline, err)
@@ -299,7 +300,7 @@ func (s *Service) SignWithGrant(ctx context.Context, pubkey string, evt *nostr.E
 	}
 	if err := signer.SignEvent(ctx, evt); err != nil {
 		s.evictSigner(pubkey)
-		return fmt.Errorf("%w: sign event for %s: %v", ErrSignerOffline, pubkey, err)
+		return fmt.Errorf("%w: sign event for %s: %w", ErrSignerOffline, pubkey, err)
 	}
 	_ = s.store.RecordSignerGrantOK(ctx, pubkey, time.Now().UTC())
 	return nil
@@ -399,7 +400,7 @@ func (s *Service) signerForGrant(ctx context.Context, pubkey string) (BunkerSign
 
 	bunker, err := s.connectBunker(ctx, clientSecretKey, bunkerURI)
 	if err != nil {
-		return nil, fmt.Errorf("%w: reconnect signer %s: %v", ErrSignerOffline, pubkey, err)
+		return nil, fmt.Errorf("%w: reconnect signer %s: %w", ErrSignerOffline, pubkey, err)
 	}
 	retained := false
 	defer func() {
@@ -409,14 +410,14 @@ func (s *Service) signerForGrant(ctx context.Context, pubkey string) (BunkerSign
 	}()
 	signerPK, err := bunker.GetPublicKey(ctx)
 	if err != nil {
-		return nil, fmt.Errorf("%w: verify signer %s: %v", ErrSignerOffline, pubkey, err)
+		return nil, fmt.Errorf("%w: verify signer %s: %w", ErrSignerOffline, pubkey, err)
 	}
 	signerPubkey := signerPK.Hex()
 	if signerPubkey != pubkey {
 		return nil, fmt.Errorf("signer grant pubkey mismatch: requested %s but signer reported %s", pubkey, signerPubkey)
 	}
 	if err := bunker.Ping(ctx); err != nil {
-		return nil, fmt.Errorf("%w: ping signer %s: %v", ErrSignerOffline, pubkey, err)
+		return nil, fmt.Errorf("%w: ping signer %s: %w", ErrSignerOffline, pubkey, err)
 	}
 
 	s.cacheSigner(pubkey, bunker, grant)

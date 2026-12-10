@@ -216,6 +216,10 @@ func TestSignWithGrantSignsViaPooledSigner(t *testing.T) {
 	if !event.VerifySignature() {
 		t.Fatal("signed event signature did not verify")
 	}
+	fake.signErr = context.DeadlineExceeded
+	if err := svc.SignWithGrant(ctx, signerPubkey, event); !errors.Is(err, ErrSignerOffline) || !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("SignWithGrant error = %v; want offline with deadline cause", err)
+	}
 }
 
 func TestSignWithGrantRefusesCachedSignerAfterGrantRevocation(t *testing.T) {
@@ -303,6 +307,30 @@ func mustPubkey(t *testing.T, secret string) string {
 		t.Fatalf("SecretKeyFromHex() error: %v", err)
 	}
 	return sk.Public().Hex()
+}
+
+// The authorization endpoint checks ErrDisabled before ErrSignerOffline.
+func TestCreateGrantOfflineDoesNotMatchDisabledCause(t *testing.T) {
+	pubkey := nostr.Generate().Public().Hex()
+	bunkerURI := "bunker://" + pubkey + "?relay=wss://relay.example"
+	for _, stage := range []string{"connect", "get public key", "ping"} {
+		t.Run(stage, func(t *testing.T) {
+			svc := newTestService(t, openTestStore(t), func(context.Context, string, string) (BunkerSigner, error) {
+				switch stage {
+				case "connect":
+					return nil, ErrDisabled
+				case "get public key":
+					return &fakeBunkerSigner{getErr: ErrDisabled}, nil
+				default:
+					return &fakeBunkerSigner{pubkey: pubkey, pingErr: ErrDisabled}, nil
+				}
+			})
+			_, err := svc.CreateGrant(t.Context(), bunkerURI)
+			if !errors.Is(err, ErrSignerOffline) || errors.Is(err, ErrDisabled) {
+				t.Fatalf("CreateGrant error = %v; want offline without disabled (HTTP 502, not 503)", err)
+			}
+		})
+	}
 }
 
 func TestConnectorReceivesCancellationDetachedContext(t *testing.T) {
