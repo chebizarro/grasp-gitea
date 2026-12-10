@@ -627,53 +627,20 @@ func (s *Store) UpdateGroup(name string, raw []byte) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	doc := s.Document()
-	decode := func(dst any) error {
+	if name == "config_fabric" {
+		var settings ConfigFabricSettings
 		dec := json.NewDecoder(bytes.NewReader(raw))
 		dec.DisallowUnknownFields()
-		if err := dec.Decode(dst); err != nil {
-			return err
+		if err := dec.Decode(&settings); err != nil {
+			return fmt.Errorf("decode %s policy: %w", name, err)
 		}
-		if dec.Decode(&struct{}{}) == nil {
-			return errors.New("multiple JSON values")
+		if err := dec.Decode(&struct{}{}); !errors.Is(err, io.EOF) {
+			return fmt.Errorf("decode %s policy: unexpected trailing data", name)
 		}
-		return nil
-	}
-	var err error
-	switch name {
-	case "access":
-		err = decode(&doc.Access)
-	case "ci":
-		var ci CIPolicy
-		err = decode(&ci)
-		if err == nil && ci.retiredEnabled != nil {
-			err = errors.New("ci.enabled is retired; use HIVE_CI_ENABLED and LOOM_ENABLED/LOOM_DISPATCH_MODE")
-		} else if err == nil {
-			doc.CI = ci
-		}
-	case "provision":
-		err = decode(&doc.Provision)
-	case "relays":
-		err = decode(&doc.Relays)
-	case "profile_sync":
-		err = decode(&doc.ProfileSync)
-	case "full_proxy":
-		err = decode(&doc.FullProxy)
-	case "embedded_relay":
-		err = decode(&doc.EmbeddedRelay)
-	case "hive_ci":
-		err = decode(&doc.HiveCI)
-	case "config_fabric":
-		var settings ConfigFabricSettings
-		err = decode(&settings)
-		if err == nil {
-			doc.ConfigFabric.TrustedAuthors = settings.TrustedAuthors
-			doc.ConfigFabric.Scope = settings.Scope
-		}
-	default:
-		return fmt.Errorf("unknown policy group %q", name)
-	}
-	if err != nil {
-		return fmt.Errorf("decode %s policy: %w", name, err)
+		doc.ConfigFabric.TrustedAuthors = settings.TrustedAuthors
+		doc.ConfigFabric.Scope = settings.Scope
+	} else if err := decodeDesiredGroup(&doc, name, raw); err != nil {
+		return err
 	}
 	if err := s.validate(doc); err != nil {
 		return err
