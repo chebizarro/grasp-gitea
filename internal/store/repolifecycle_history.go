@@ -7,9 +7,9 @@ import (
 	"time"
 )
 
-// WriteAdmissionWithHistory adds predecessor capture to the existing W1
-// intent transaction. The successor does not own the old coordinate: preserve
-// each predecessor's admission coordinate even across wire replacements.
+// WriteAdmissionWithHistory adds predecessor capture to the intent transaction.
+// Preserve each predecessor's admission coordinate even across wire replacements:
+// the successor does not own the old coordinate.
 func (s *SQLiteStore) WriteAdmissionWithHistory(ctx context.Context, a AdmissionRecord, suppress []string, retainUntil time.Time) error {
 	if retainUntil.UnixMilli() <= a.Received {
 		return errors.New("replacement history deadline must follow receipt")
@@ -154,7 +154,7 @@ func activateLifecycleRelist(ctx context.Context, tx *sql.Tx, requestID string, 
 	return err
 }
 
-// QueueLifecycleRollback reuses W3's Git demand queue for an authorized
+// QueueLifecycleRollback reuses the Git demand queue for an authorized
 // predecessor whose objects are incomplete. It stays invisible while held.
 func (s *SQLiteStore) QueueLifecycleRollback(ctx context.Context, candidate AdmissionRecord, hold PurgatoryEvent, when time.Time) (err error) {
 	defer func() { err = retryableAdmissionStorage(err) }()

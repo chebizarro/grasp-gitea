@@ -250,7 +250,7 @@ func (s *SQLiteStore) AnnouncementTombstoned(ctx context.Context, a AdmissionRec
 	return denied, err
 }
 
-// SeedHydrationHolds rebuilds scheduling for holds that predate W3 without
+// SeedHydrationHolds rebuilds scheduling for holds that predate the hydration queue without
 // resetting an existing durable retry deadline on restart.
 func (s *SQLiteStore) SeedHydrationHolds(ctx context.Context) error {
 	_, err := s.db.ExecContext(ctx, `INSERT INTO git_hydration(coordinate,generation,next_attempt_at,demand_revision)

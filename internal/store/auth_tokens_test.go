@@ -57,17 +57,15 @@ func TestSchemaMigrationIdempotent(t *testing.T) {
 	_ = st2.Close()
 }
 
-// TestUpgradeFromPR1ASchemaAddsTokenIDColumn simulates upgrading a database
-// whose gitea_pat_credentials table predates gitea_token_id. CREATE TABLE IF
-// NOT EXISTS cannot add the column, so an explicit migration must.
-func TestUpgradeFromPR1ASchemaAddsTokenIDColumn(t *testing.T) {
+// TestUpgradeAddsTokenIDColumn verifies the explicit migration: CREATE TABLE
+// IF NOT EXISTS cannot add gitea_token_id to an existing table.
+func TestUpgradeAddsTokenIDColumn(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "upgrade.db")
 
 	legacy, err := sql.Open("sqlite3", path)
 	if err != nil {
 		t.Fatalf("open legacy db: %v", err)
 	}
-	// Exact PR 1A definition: no gitea_token_id.
 	if _, err := legacy.Exec(`CREATE TABLE gitea_pat_credentials (
 		gitea_user_id INTEGER NOT NULL,
 		generation INTEGER NOT NULL,

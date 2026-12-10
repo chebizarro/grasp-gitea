@@ -601,7 +601,7 @@ func Open(path string) (*SQLiteStore, error) {
 		return nil, fmt.Errorf("migrate Nostr identity links: %w", err)
 	}
 
-	// Item E migration: persist Nostr created_at beside replaceable events. This
+	// Migration: persist Nostr created_at beside replaceable events. This
 	// is intentionally separate from the identity-uniqueness migration above.
 	if err := ensureSQLiteColumn(db, "mappings", "announcement_created_at", "INTEGER NOT NULL DEFAULT 0"); err != nil {
 		_ = db.Close()
