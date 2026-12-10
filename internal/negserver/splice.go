@@ -15,6 +15,7 @@ import (
 
 	"fiatjaf.com/nostr"
 	"fiatjaf.com/nostr/khatru"
+	"github.com/fasthttp/websocket"
 )
 
 // ErrKhatruNegentropy refuses to serve a relay whose own NIP-77 handler is
@@ -131,7 +132,7 @@ type splice struct {
 // fail ends the connection with 1011 (internal error).
 func (sp *splice) fail() {
 	if sp.ws != nil {
-		_ = sp.ws.WriteMessage(8, binary.BigEndian.AppendUint16(nil, 1011))
+		_ = sp.ws.WriteMessage(websocket.CloseMessage, websocket.FormatCloseMessage(websocket.CloseInternalServerErr, ""))
 	}
 	if sp.sc != nil {
 		_ = sp.sc.Conn.Close()
@@ -442,7 +443,7 @@ func (c *spliceConn) submit(payload []byte, complete bool) {
 	frame := append([]byte(nil), payload...)
 	if err := conn.Submit(frame, complete); err != nil {
 		// The connection cannot keep up with its own NEG-* traffic.
-		c.closeWith(1008, "negentropy backlog exceeded")
+		c.closeWith(websocket.ClosePolicyViolation, "negentropy backlog exceeded")
 		c.fatal = err
 	}
 }
@@ -460,23 +461,22 @@ func (c *spliceConn) tooBig(more uint64) bool {
 	if c.msgSize+more <= uint64(c.sp.limit)*discardFactor {
 		return false
 	}
-	c.closeWith(1009, "")
+	c.closeWith(websocket.CloseMessageTooBig, "")
 	c.fatal = errTooBig
 	return true
 }
 
 func (c *spliceConn) protocolError() {
 	// Matches what the websocket library does on a protocol error.
-	c.closeWith(1002, "")
+	c.closeWith(websocket.CloseProtocolError, "")
 	c.fatal = errProtocol
 }
 
-func (c *spliceConn) closeWith(code uint16, text string) {
+func (c *spliceConn) closeWith(code int, text string) {
 	if c.sp.ws == nil {
 		return
 	}
-	msg := binary.BigEndian.AppendUint16(nil, code)
-	_ = c.sp.ws.WriteMessage(8, append(msg, text...))
+	_ = c.sp.ws.WriteMessage(websocket.CloseMessage, websocket.FormatCloseMessage(code, text))
 }
 
 func isSpace(b byte) bool { return b == ' ' || b == '\t' || b == '\n' || b == '\r' }
