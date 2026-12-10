@@ -948,7 +948,7 @@ func (execGitRunner) SetSymbolicHEAD(ctx context.Context, repoPath string, ref s
 
 func (execGitRunner) Fetch(ctx context.Context, repoPath string, remoteURL string, refspecs []string) error {
 	// Validate immediately before invoking Git so every production clone fetch
-	// uses Item C's shared SSRF policy. Injected test runners remain network-free.
+	// uses the shared SSRF policy. Injected test runners remain network-free.
 	if err := safefetch.ValidateGitCloneURL(ctx, remoteURL); err != nil {
 		return fmt.Errorf("unsafe git clone URL: %w", err)
 	}

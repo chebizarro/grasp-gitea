@@ -18,8 +18,8 @@ func expired(ev nostr.Event, now time.Time) bool {
 }
 
 // Visible is evaluated at each content read or broadcast, and at NEG-OPEN
-// for the ID-only negentropy snapshot. W7/W8 may need to disconnect clients
-// for immediate ID suppression; pinned khatru.GetConnection exposes no public
+// for the ID-only negentropy snapshot. Immediate ID suppression may require
+// disconnecting clients; pinned khatru.GetConnection exposes no public
 // per-connection Close (the socket and cancellation are private).
 func (s *Service) Visible(ctx context.Context, ev nostr.Event) (string, bool, error) {
 	if expired(ev, s.now()) {
