@@ -65,8 +65,7 @@ func TestResolverCacheHit(t *testing.T) {
 func TestResolverCacheExpiry(t *testing.T) {
 	r := NewResolver(1 * time.Millisecond)
 
-	r.cacheResult("pubkey1", "cached-org", "cached-org@example.com")
-	time.Sleep(5 * time.Millisecond)
+	r.cache["pubkey1"] = cacheEntry{orgName: "cached-org", nip05: "cached-org@example.com", expiresAt: time.Now().Add(-time.Minute)}
 
 	// Cache should be expired. With no relays, falls back to hex.
 	got := r.ResolveOrgName(context.Background(), "pubkey1", nil)
