@@ -177,7 +177,7 @@ The reference responsibilities are distinct. `ngit-grasp` defines repository beh
 ### 3.5 Prior art in grasp-gitea
 
 - No `docs/plans/` existed before this file.
-- `docs/reviews/grasp-compliance-audit.md` (GRASP-01 requirement audit; GRASP-02 section stale), `docs/designs/loom-integration.md` (Loom design, Blossom log handling at `:110-112, 188-211`, open ngit worker questions at `:542-554`), `docs/wave3-git-ci-runbook.md:79-81`, `docs/phase3-e2e-checklist.md:35-38` and `docs/phase3-e2e-report.md:59-60, 275` (ngit init E2E), `docs/kind10317-user-grasp-list-design.md`.
+- `docs/reviews/grasp-compliance-audit.md` (GRASP-01 requirement audit; GRASP-02 section stale), `docs/designs/loom-integration.md` (Loom design, Blossom log handling at `:110-112, 188-211`, open ngit worker questions at `:542-554`), `docs/phase3-e2e-checklist.md:35-38` and `docs/phase3-e2e-report.md:59-60, 275` (ngit init E2E), `docs/kind10317-user-grasp-list-design.md`.
 - Nothing found for GRASP-03, GRASP-06, GRASP-08, NIP-09, NIP-62, negentropy or nix CI.
 - Tracked issues that overlap: `phase1-t7j` (in progress: validate GRASP-02 before advertising), `phase1-boi` (open: final gate, grasp-audit plus real ngit E2E), `phase1-x6o` (open bug: active-active local Hive-CI needs one shared execution claim), `phase1-fx8` (in progress: Loom dispatcher default command), `phase1-bm6` (open: replace relay kind literals with upstream constants).
 - Repository guidance (`AGENTS.md`): subscribe with REQ and react to EVENT/EOSE rather than polling on a timer; check every publish result; dedupe by event id; probe NIP-11; run the Nostr protocol review before merging Nostr-touching changes.
@@ -433,7 +433,7 @@ These survive because current evidence does not settle them. Each states the def
 - ngit-grasp: `README.md`, `docs/explanation/*.md`, `docs/reference/configuration.md`, `grasp-audit/README.md`, `docs/how-to/test-compliance.md`
 - ngit-ci: `NIP.md`, `NIP-guidance.md`, `docs/architecture.md`, `docs/nix-workflows.md`, `docs/nix-provider.md`, `docs/service-selection.md`, `docs/secret-authorization.md`, `docs/configuration.md`, `docs/migrate-v0.1.1.md`, `CHANGELOG.md`, and `git show v0.2.2:docs/act-workflows.md`
 - Protocol roots: `hive-ci-protocol/`, `loom-protocol/`, `nips/`
-- grasp-gitea: `docs/reviews/grasp-compliance-audit.md`, `docs/designs/loom-integration.md`, `docs/wave3-git-ci-runbook.md`, `AGENTS.md`
+- grasp-gitea: `docs/reviews/grasp-compliance-audit.md`, `docs/designs/loom-integration.md`, `README.md#nostr-web-login`, `AGENTS.md`
 - NIP-C1 (Grasp CI) published copy: linked from `ngit-ci/NIP.md:7`
 - Design critique of this plan: `docs/reviews/ngit-grasp-ci-parity-plan-critique-2026-12-03.md` (all eleven findings applied)
 - Planning baseline for this document: `context_builder` export of 2026-12-03 (deleted after the fidelity check)
