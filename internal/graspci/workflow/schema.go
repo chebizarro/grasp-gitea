@@ -8,8 +8,7 @@ import (
 
 type schema func(*yaml.Node) error
 
-func checkTypes(n *yaml.Node, s schema) error { return s(n) }
-func expect(n *yaml.Node, what string) error  { return fmt.Errorf("line %d: expected %s", n.Line, what) }
+func expect(n *yaml.Node, what string) error { return fmt.Errorf("line %d: expected %s", n.Line, what) }
 func scalar(tag string) schema {
 	return func(n *yaml.Node) error {
 		if n.Kind != yaml.ScalarNode || n.Tag != tag || (tag == "!!str" && n.Value == "") {

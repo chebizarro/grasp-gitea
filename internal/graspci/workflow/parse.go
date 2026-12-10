@@ -222,7 +222,7 @@ func Parse(raw []byte) (*Workflow, error) {
 	}
 	// The YAML library coerces scalar values into string fields by default. Check
 	// scalar types against the schema before decoding.
-	if err := checkTypes(node.Content[0], workflowSchema); err != nil {
+	if err := workflowSchema(node.Content[0]); err != nil {
 		return nil, err
 	}
 	var w Workflow
