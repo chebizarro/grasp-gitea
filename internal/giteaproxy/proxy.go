@@ -422,37 +422,30 @@ func (p *Proxy) serveNostrProof(w http.ResponseWriter, r *http.Request, class Cl
 	// The payload tag binds exact bytes, so only bounded, fully-buffered
 	// bodies are verifiable. Anything streaming-shaped fails closed.
 	var body []byte
-	switch r.Method {
-	case http.MethodGet, http.MethodHead, http.MethodOptions:
-		// No payload binding needed; any body on these methods is rejected
-		// below by the same bounds.
-		fallthrough
-	default:
-		if len(r.TransferEncoding) > 0 {
-			p.rejectUnauthorized(w, r, class, "NIP-98 requires a known Content-Length, not chunked encoding")
+	if len(r.TransferEncoding) > 0 {
+		p.rejectUnauthorized(w, r, class, "NIP-98 requires a known Content-Length, not chunked encoding")
+		return false
+	}
+	if r.Header.Get("Expect") != "" {
+		p.rejectUnauthorized(w, r, class, "NIP-98 does not support Expect: 100-continue")
+		return false
+	}
+	if r.ContentLength < 0 {
+		p.rejectUnauthorized(w, r, class, "NIP-98 requires a known Content-Length")
+		return false
+	}
+	if r.ContentLength > maxNIP98ProxyBody {
+		p.rejectUnauthorized(w, r, class,
+			fmt.Sprintf("NIP-98 request bodies are limited to %d bytes; use a bridge token", maxNIP98ProxyBody))
+		return false
+	}
+	if r.ContentLength > 0 {
+		data, err := io.ReadAll(io.LimitReader(r.Body, maxNIP98ProxyBody+1))
+		if err != nil || int64(len(data)) != r.ContentLength {
+			p.rejectUnauthorized(w, r, class, "request body did not match its Content-Length")
 			return false
 		}
-		if r.Header.Get("Expect") != "" {
-			p.rejectUnauthorized(w, r, class, "NIP-98 does not support Expect: 100-continue")
-			return false
-		}
-		if r.ContentLength < 0 {
-			p.rejectUnauthorized(w, r, class, "NIP-98 requires a known Content-Length")
-			return false
-		}
-		if r.ContentLength > maxNIP98ProxyBody {
-			p.rejectUnauthorized(w, r, class,
-				fmt.Sprintf("NIP-98 request bodies are limited to %d bytes; use a bridge token", maxNIP98ProxyBody))
-			return false
-		}
-		if r.ContentLength > 0 {
-			data, err := io.ReadAll(io.LimitReader(r.Body, maxNIP98ProxyBody+1))
-			if err != nil || int64(len(data)) != r.ContentLength {
-				p.rejectUnauthorized(w, r, class, "request body did not match its Content-Length")
-				return false
-			}
-			body = data
-		}
+		body = data
 	}
 
 	principal, err := p.nostr.VerifyProxyNIP98(r.Context(), r, body)
