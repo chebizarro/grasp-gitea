@@ -228,7 +228,7 @@ func (c *Catalog) Observe(ctx context.Context, ev nostr.Event, source string, no
 	return true, nil
 }
 
-func (c *Catalog) loadManifest(ctx context.Context, endpoint, digest string) (any, error) {
+func (c *Catalog) loadManifest(ctx context.Context, endpoint, digest string) (map[string]any, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
 		return nil, err
@@ -253,10 +253,11 @@ func (c *Catalog) loadManifest(ctx context.Context, endpoint, digest string) (an
 	if err != nil {
 		return nil, fmt.Errorf("invalid offering manifest: %w", err)
 	}
-	if _, ok := manifest.(map[string]any); !ok {
+	object, ok := manifest.(map[string]any)
+	if !ok {
 		return nil, fmt.Errorf("offering manifest must be an object")
 	}
-	return manifest, nil
+	return object, nil
 }
 
 func (c *Catalog) Candidates(now nostr.Timestamp, want Selection, reservations ReservationCount) []Candidate {

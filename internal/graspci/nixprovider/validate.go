@@ -302,11 +302,10 @@ func (v Validator) expandManifest(ctx context.Context, t nostr.Tag, got map[Arti
 		return fmt.Errorf("invalid artifact manifest locator")
 	}
 	c := Catalog{http: v.http}
-	data, err := c.loadManifest(ctx, t[1], hash)
+	object, err := c.loadManifest(ctx, t[1], hash)
 	if err != nil {
 		return err
 	}
-	object := data.(map[string]any)
 	entries, ok := object["files"].([]any)
 	if !ok || object["version"] != json.Number("1") || len(object) != 2 || len(entries) == 0 || len(entries) > 4096 {
 		return fmt.Errorf("invalid artifact manifest")
