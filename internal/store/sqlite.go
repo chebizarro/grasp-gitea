@@ -561,56 +561,35 @@ func Open(path string) (*SQLiteStore, error) {
 		}
 	}
 
-	// Migration: add announced_clone_url column if it doesn't exist.
-	// SQLite has no IF NOT EXISTS for ALTER TABLE, so we ignore the
-	// "duplicate column" error.
-	_, _ = db.Exec(`ALTER TABLE mappings ADD COLUMN announced_clone_url TEXT NOT NULL DEFAULT ''`)
-
-	if err := ensureSQLiteColumn(db, "mappings", "tenant_host", "TEXT NOT NULL DEFAULT ''"); err != nil {
-		_ = db.Close()
-		return nil, fmt.Errorf("migrate tenant placement metadata: %w", err)
-	}
-	if err := ensureSQLiteColumn(db, "managed_tenants", "placement_enabled", "INTEGER NOT NULL DEFAULT 0"); err != nil {
-		_ = db.Close()
-		return nil, fmt.Errorf("migrate tenant placement policy: %w", err)
-	}
-	if err := ensureSQLiteColumn(db, "managed_tenants", "placement_pending", "INTEGER NOT NULL DEFAULT 0"); err != nil {
-		_ = db.Close()
-		return nil, fmt.Errorf("migrate staged tenant placement policy: %w", err)
-	}
-	for _, column := range []struct{ name, definition string }{
-		{"pending", "INTEGER NOT NULL DEFAULT 0"},
-		{"reservation_id", "TEXT NOT NULL DEFAULT ''"},
-		{"reservation_expires_at", "TEXT NOT NULL DEFAULT ''"},
+	// Legacy mapping rows were already provisioned; legacy reflected events predate one-shot echo consumption.
+	for _, col := range []struct{ table, name, definition, migration string }{
+		{"mappings", "announced_clone_url", "TEXT NOT NULL DEFAULT ''", "mappings.announced_clone_url"},
+		{"mappings", "tenant_host", "TEXT NOT NULL DEFAULT ''", "tenant placement metadata"},
+		{"managed_tenants", "placement_enabled", "INTEGER NOT NULL DEFAULT 0", "tenant placement policy"},
+		{"managed_tenants", "placement_pending", "INTEGER NOT NULL DEFAULT 0", "staged tenant placement policy"},
+		{"tenant_package_allocations", "pending", "INTEGER NOT NULL DEFAULT 0", "tenant package reservations"},
+		{"tenant_package_allocations", "reservation_id", "TEXT NOT NULL DEFAULT ''", "tenant package reservations"},
+		{"tenant_package_allocations", "reservation_expires_at", "TEXT NOT NULL DEFAULT ''", "tenant package reservations"},
+		{"mappings", "hook_installed", "INTEGER NOT NULL DEFAULT 1", "mappings.hook_installed"},
+		{"mappings", "migrating", "INTEGER NOT NULL DEFAULT 0", "mappings.migrating"},
+		{"mappings", "announcement_event_json", "TEXT NOT NULL DEFAULT ''", "mappings.announcement_event_json"},
+		{"mappings", "announcement_event_id", "TEXT NOT NULL DEFAULT ''", "mappings.announcement_event_id"},
+		{"mappings", "last_republished_announcement_id", "TEXT NOT NULL DEFAULT ''", "mappings.last_republished_announcement_id"},
+		{"mappings", "last_republished_announcement_at", "TEXT NOT NULL DEFAULT ''", "mappings.last_republished_announcement_at"},
+		{"mappings", "last_state_digest", "TEXT NOT NULL DEFAULT ''", "mappings.last_state_digest"},
+		{"mappings", "last_state_event_id", "TEXT NOT NULL DEFAULT ''", "mappings.last_state_event_id"},
+		{"mappings", "last_state_published_at", "TEXT NOT NULL DEFAULT ''", "mappings.last_state_published_at"},
+		{"reflected_events", "gitea_head_branch", "TEXT NOT NULL DEFAULT ''", "reflected_events.gitea_head_branch"},
+		{"reflected_events", "echo_pending", "INTEGER NOT NULL DEFAULT 1", "reflected_events.echo_pending"},
+		{"reflected_events", "echo_consumed_at", "TEXT NOT NULL DEFAULT ''", "reflected_events.echo_consumed_at"},
+		{"reflected_events", "echo_armed_at", "TEXT NOT NULL DEFAULT ''", "reflected_events.echo_armed_at"},
+		{"reflected_events", "echo_fingerprint", "TEXT NOT NULL DEFAULT ''", "reflected_events.echo_fingerprint"},
 	} {
-		if err := ensureSQLiteColumn(db, "tenant_package_allocations", column.name, column.definition); err != nil {
+		if err := ensureSQLiteColumn(db, col.table, col.name, col.definition); err != nil {
 			_ = db.Close()
-			return nil, fmt.Errorf("migrate tenant package reservations: %w", err)
+			return nil, fmt.Errorf("migrate %s: %w", col.migration, err)
 		}
 	}
-
-	// Migration: add hook_installed column to track provisioning completion.
-	// Existing rows default to 1 (true) since they were fully provisioned.
-	_, _ = db.Exec(`ALTER TABLE mappings ADD COLUMN hook_installed INTEGER NOT NULL DEFAULT 1`)
-	_, _ = db.Exec(`ALTER TABLE mappings ADD COLUMN migrating INTEGER NOT NULL DEFAULT 0`)
-
-	// Migration: add mirror republish tracking columns.
-	_, _ = db.Exec(`ALTER TABLE mappings ADD COLUMN announcement_event_json TEXT NOT NULL DEFAULT ''`)
-	_, _ = db.Exec(`ALTER TABLE mappings ADD COLUMN announcement_event_id TEXT NOT NULL DEFAULT ''`)
-	_, _ = db.Exec(`ALTER TABLE mappings ADD COLUMN last_republished_announcement_id TEXT NOT NULL DEFAULT ''`)
-	_, _ = db.Exec(`ALTER TABLE mappings ADD COLUMN last_republished_announcement_at TEXT NOT NULL DEFAULT ''`)
-	_, _ = db.Exec(`ALTER TABLE mappings ADD COLUMN last_state_digest TEXT NOT NULL DEFAULT ''`)
-	_, _ = db.Exec(`ALTER TABLE mappings ADD COLUMN last_state_event_id TEXT NOT NULL DEFAULT ''`)
-	_, _ = db.Exec(`ALTER TABLE mappings ADD COLUMN last_state_published_at TEXT NOT NULL DEFAULT ''`)
-
-	// Migration: add reflected-event head branch and echo guard columns. Existing
-	// rows keep an empty head branch and are treated as pending bridge-origin
-	// echoes because they predate one-shot consumption.
-	_, _ = db.Exec(`ALTER TABLE reflected_events ADD COLUMN gitea_head_branch TEXT NOT NULL DEFAULT ''`)
-	_, _ = db.Exec(`ALTER TABLE reflected_events ADD COLUMN echo_pending INTEGER NOT NULL DEFAULT 1`)
-	_, _ = db.Exec(`ALTER TABLE reflected_events ADD COLUMN echo_consumed_at TEXT NOT NULL DEFAULT ''`)
-	_, _ = db.Exec(`ALTER TABLE reflected_events ADD COLUMN echo_armed_at TEXT NOT NULL DEFAULT ''`)
-	_, _ = db.Exec(`ALTER TABLE reflected_events ADD COLUMN echo_fingerprint TEXT NOT NULL DEFAULT ''`)
 
 	// Migration: the original identity-link table used a required
 	// gitea_username column. Merely adding gitea_user leaves that legacy NOT
@@ -667,22 +646,37 @@ func Open(path string) (*SQLiteStore, error) {
 
 	// Migration: early NIP-46 sessions used status/auth_code/error_msg. Retain
 	// their state while moving to the canonical state/result_pubkey/error names.
-	_, _ = db.Exec(`ALTER TABLE nip46_sessions ADD COLUMN state TEXT NOT NULL DEFAULT 'pending'`)
-	_, _ = db.Exec(`ALTER TABLE nip46_sessions ADD COLUMN result_pubkey TEXT NOT NULL DEFAULT ''`)
-	_, _ = db.Exec(`ALTER TABLE nip46_sessions ADD COLUMN error TEXT NOT NULL DEFAULT ''`)
+	for _, col := range []struct{ name, definition string }{
+		{"state", "TEXT NOT NULL DEFAULT 'pending'"},
+		{"result_pubkey", "TEXT NOT NULL DEFAULT ''"},
+		{"error", "TEXT NOT NULL DEFAULT ''"},
+	} {
+		if err := ensureSQLiteColumn(db, "nip46_sessions", col.name, col.definition); err != nil {
+			_ = db.Close()
+			return nil, fmt.Errorf("migrate nip46_sessions.%s: %w", col.name, err)
+		}
+	}
+	// These updates reference legacy columns that do not exist on fresh databases.
 	_, _ = db.Exec(`UPDATE nip46_sessions SET state = status WHERE status != ''`)
 	_, _ = db.Exec(`UPDATE nip46_sessions SET result_pubkey = auth_code WHERE auth_code != ''`)
 	_, _ = db.Exec(`UPDATE nip46_sessions SET error = error_msg WHERE error_msg != ''`)
 
 	// Index for looking up mappings by Gitea repo ID (used by mirror sync callback).
-	_, _ = db.Exec(`CREATE INDEX IF NOT EXISTS idx_mappings_gitea_repo_id ON mappings(gitea_repo_id)`)
-	_, _ = db.Exec(`CREATE INDEX IF NOT EXISTS idx_mappings_pubkey ON mappings(pubkey)`)
-	_, _ = db.Exec(`CREATE INDEX IF NOT EXISTS idx_pending_nostr_refs_first_seen_at ON pending_nostr_refs(first_seen_at)`)
-	_, _ = db.Exec(`CREATE INDEX IF NOT EXISTS idx_reflected_events_gitea_object ON reflected_events(gitea_repo_id, gitea_index, kind)`)
-	_, _ = db.Exec(`CREATE INDEX IF NOT EXISTS idx_reflected_events_echo_guard ON reflected_events(echo_pending, echo_armed_at)`)
-	_, _ = db.Exec(`CREATE INDEX IF NOT EXISTS idx_outbound_events_due ON outbound_events(state, next_attempt_at, id)`)
-	_, _ = db.Exec(`CREATE INDEX IF NOT EXISTS idx_outbound_events_created_at ON outbound_events(created_at)`)
-	_, _ = db.Exec(`CREATE INDEX IF NOT EXISTS idx_pending_actor_events_user_created ON pending_actor_events(gitea_user_id, created_at, id)`)
+	for _, stmt := range []string{
+		`CREATE INDEX IF NOT EXISTS idx_mappings_gitea_repo_id ON mappings(gitea_repo_id)`,
+		`CREATE INDEX IF NOT EXISTS idx_mappings_pubkey ON mappings(pubkey)`,
+		`CREATE INDEX IF NOT EXISTS idx_pending_nostr_refs_first_seen_at ON pending_nostr_refs(first_seen_at)`,
+		`CREATE INDEX IF NOT EXISTS idx_reflected_events_gitea_object ON reflected_events(gitea_repo_id, gitea_index, kind)`,
+		`CREATE INDEX IF NOT EXISTS idx_reflected_events_echo_guard ON reflected_events(echo_pending, echo_armed_at)`,
+		`CREATE INDEX IF NOT EXISTS idx_outbound_events_due ON outbound_events(state, next_attempt_at, id)`,
+		`CREATE INDEX IF NOT EXISTS idx_outbound_events_created_at ON outbound_events(created_at)`,
+		`CREATE INDEX IF NOT EXISTS idx_pending_actor_events_user_created ON pending_actor_events(gitea_user_id, created_at, id)`,
+	} {
+		if _, err := db.Exec(stmt); err != nil {
+			_ = db.Close()
+			return nil, fmt.Errorf("init sqlite index: %w", err)
+		}
+	}
 
 	return &SQLiteStore{db: db}, nil
 }
