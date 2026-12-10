@@ -65,9 +65,8 @@ func GitCredential(op string, stdin io.Reader, stdout io.Writer, store *Store) e
 			// credential is not the one being asked for.
 			return nil
 		}
-		fmt.Fprintf(stdout, "username=%s\n", cred.Npub)
-		fmt.Fprintf(stdout, "password=%s\n", cred.Token)
-		return nil
+		_, err = fmt.Fprintf(stdout, "username=%s\npassword=%s\n", cred.Npub, cred.Token)
+		return err
 
 	case "store":
 		return nil
