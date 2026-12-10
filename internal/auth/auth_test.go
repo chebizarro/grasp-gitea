@@ -91,16 +91,13 @@ func TestValidateChallengeSuccess(t *testing.T) {
 }
 
 func TestValidateChallengeExpired(t *testing.T) {
-	svc := newTestService(t, 1*time.Millisecond)
+	svc := newTestService(t, -time.Second)
 	ctx := context.Background()
 
 	resp, err := svc.IssueChallenge(ctx, ChallengeRequest{})
 	if err != nil {
 		t.Fatalf("IssueChallenge: %v", err)
 	}
-
-	// Wait for expiry.
-	time.Sleep(5 * time.Millisecond)
 
 	_, err = svc.ValidateChallenge(ctx, resp.Nonce)
 	if err == nil {
@@ -157,21 +154,15 @@ func TestValidateChallengeNotFound(t *testing.T) {
 }
 
 func TestCleanupExpired(t *testing.T) {
-	// Use a TTL that's short enough to expire but long enough for RFC3339
-	// second-precision timestamps to register as past.
-	svc := newTestService(t, 1*time.Second)
+	svc := newTestService(t, -time.Second)
 	ctx := context.Background()
 
-	// Issue 3 challenges that will expire after 1 second.
+	// Issue 3 already-expired challenges.
 	for i := 0; i < 3; i++ {
 		if _, err := svc.IssueChallenge(ctx, ChallengeRequest{}); err != nil {
 			t.Fatalf("IssueChallenge %d: %v", i, err)
 		}
 	}
-
-	// Sleep long enough to ensure RFC3339 second-precision timestamps
-	// show expires_at strictly before the current second.
-	time.Sleep(2100 * time.Millisecond)
 
 	n, err := svc.CleanupExpired(ctx)
 	if err != nil {
