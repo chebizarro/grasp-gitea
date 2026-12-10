@@ -3,7 +3,7 @@ set -euo pipefail
 
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 tmp="$(mktemp -d "${TMPDIR:-/tmp}/grasp-phase6-e2e.XXXXXX")"
-project="grasp-phase6-e2e-${$}"
+project="grasp-phase6-e2e-${$}-$(printf %s "${tmp##*.}" | LC_ALL=C tr '[:upper:]' '[:lower:]')"
 
 export COMPOSE_PROJECT_NAME="$project"
 export E2E_NGINX_CONFIG="$tmp/nginx.conf"
@@ -11,36 +11,18 @@ export E2E_UPSTREAM_CONFIG="$tmp/upstream.conf"
 export E2E_POSTGRES_PORT="${E2E_POSTGRES_PORT:-55439}"
 export E2E_NGINX_PORT="${E2E_NGINX_PORT:-58096}"
 export E2E_GOPROXY="${E2E_GOPROXY:-$(go env GOPROXY)}"
-export GRASP_BRIDGE_IMAGE="${GRASP_BRIDGE_IMAGE:-grasp-bridge:phase6-active-active-e2e}"
 export COMPOSE_FILE="$repo_root/deploy/docker-compose.phase6-active-active-e2e.yml"
 
-cleanup() {
-  status=$?
-  if (( status != 0 )); then
-    docker compose ps >&2 || true
-    docker compose logs --no-color --tail=200 >&2 || true
-  fi
-  docker compose down --volumes --remove-orphans >/dev/null 2>&1 || true
-  rm -rf "$tmp"
-  exit "$status"
-}
-trap cleanup EXIT INT TERM
+# shellcheck source=scripts/e2e-stack.sh
+source "$repo_root/scripts/e2e-stack.sh"
+init_e2e_stack false grasp-bridge:phase6-active-active-e2e
 
 for command in docker go curl awk sort grep; do
   command -v "$command" >/dev/null || { echo "missing required command: $command" >&2; exit 1; }
 done
 docker info >/dev/null
 
-cat >"$E2E_UPSTREAM_CONFIG" <<'NGINX'
-server {
-    listen 80;
-    location = /api/healthz { return 200 "healthy\n"; }
-    location / {
-        if ($http_authorization != "Basic cGhhc2U2OnN0YWJsZQ==") { return 401; }
-        return 200 "phase6 upstream\n";
-    }
-}
-NGINX
+write_e2e_upstream
 
 cat >"$E2E_NGINX_CONFIG" <<'NGINX'
 upstream grasp_bridges {
@@ -72,14 +54,7 @@ server {
 NGINX
 
 echo "[setup] building and starting Postgres + two bridge replicas + nginx"
-if [[ "${E2E_USE_EXISTING_BRIDGE_IMAGE:-false}" == "true" ]]; then
-  docker compose up -d
-else
-  # Both replicas share one image; build it once to avoid concurrent BuildKit
-  # writers racing on the same image tag.
-  docker compose build bridge-a
-  docker compose up -d --no-build
-fi
+start_e2e_stack bridge-a
 
 for _ in $(seq 1 120); do
   if curl -fsS "http://127.0.0.1:${E2E_NGINX_PORT}/ready" >/dev/null 2>&1; then

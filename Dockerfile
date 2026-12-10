@@ -13,7 +13,7 @@
 # For unauthenticated public builds (no private modules needed) pass
 # --build-arg PRIVATE_MODULE_AUTH=optional; go mod download will fail
 # closed with a clear message if the private modules are actually required.
-FROM golang:1.25-alpine AS build
+FROM golang:1.25-alpine@sha256:1ae0735f00daffa3aaf1363a5184c0d2dc55c78e3db4ec70241cdac97bf84b59 AS build
 ARG BUILD_TAGS=""
 ARG GOPROXY=""
 # PRIVATE_MODULE_AUTH: required (default) fails closed when the git-credentials
@@ -43,7 +43,7 @@ COPY . .
 RUN CGO_ENABLED=1 GOOS=linux GOARCH=amd64 go build -tags "${BUILD_TAGS}" -o /out/grasp-bridge ./cmd/grasp-bridge
 RUN CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -o /out/grasp-pre-receive ./cmd/grasp-pre-receive
 
-FROM alpine:3.20
+FROM alpine:3.20@sha256:d9e853e87e55526f6b2917df91a2115c36dd7c696a35be12163d44e6e2a4b6bc
 # Hive-CI remains experimental: this runtime intentionally does not bundle
 # act or a privileged container runtime. See README.md before enabling it.
 RUN apk add --no-cache ca-certificates git sqlite-libs su-exec
