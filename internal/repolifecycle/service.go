@@ -156,7 +156,7 @@ func (r Request) SelectTargets(request nostr.Event, known []nostr.Event) ([]nost
 		if !r.Local || ev.PubKey != request.PubKey || ev.ID == request.ID || seen[ev.ID] {
 			continue
 		}
-		// W8 follows ngit-grasp's archival.rs apply_nip62_vanish:
+		// This follows ngit-grasp's archival.rs apply_nip62_vanish:
 		// targeted vanish removes the current author view, not a coordinate
 		// version range. Its author gate also covers subsequent writes.
 		matched := request.Kind == KindVanish

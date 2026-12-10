@@ -20,7 +20,7 @@ func (s *Service) ConfigureArchiveBudget(ctx context.Context) error {
 		return err
 	}
 	s.archiveBudget = budget
-	// Seed existing archives on upgrade from the original W5 implementation.
+	// Seed existing archives on upgrade from the original archive implementation.
 	mappings, err := s.store.ListMappings(ctx)
 	if err != nil {
 		return err
