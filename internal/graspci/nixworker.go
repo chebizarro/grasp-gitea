@@ -303,6 +303,30 @@ func (w *NixWorker) acceptLate(ctx context.Context, owner store.CINixLateOwner, 
 	return nil
 }
 
+func (w *NixWorker) countNixExecutions(ctx context.Context, history []store.CINixAllocation, before, invalidProof string) (int, error) {
+	count := 0
+	for _, row := range history {
+		if before != "" && row.ID == before {
+			break
+		}
+		if row.AcceptedResult != "" {
+			proof, err := w.Ledger.NixProof(ctx, row.AcceptedResult)
+			if err != nil {
+				return 0, err
+			}
+			var event nostr.Event
+			if json.Unmarshal(proof.Raw, &event) != nil {
+				return 0, errors.New(invalidProof)
+			}
+			if tagValue(event, "conclusion") == "startup_failure" && tagValue(event, "started_at") == "" {
+				continue
+			}
+		}
+		count++
+	}
+	return count, nil
+}
+
 func (w *NixWorker) driveRun(ctx context.Context, id string) error {
 	run, found, err := w.Ledger.Run(ctx, id)
 	if err != nil || !found {
@@ -432,26 +456,9 @@ func (w *NixWorker) driveRun(ctx context.Context, id string) error {
 							break
 						}
 					}
-					attempts := 0
-					for _, prior := range byJob[row.JobID] {
-						if prior.ID == row.ID {
-							break
-						}
-						if prior.AcceptedResult == "" {
-							attempts++
-							continue
-						}
-						proof, e := w.Ledger.NixProof(ctx, prior.AcceptedResult)
-						if e != nil {
-							return false, e
-						}
-						var event nostr.Event
-						if json.Unmarshal(proof.Raw, &event) != nil {
-							return false, errors.New("invalid retained Nix retry proof")
-						}
-						if tagValue(event, "conclusion") != "startup_failure" || tagValue(event, "started_at") != "" {
-							attempts++
-						}
+					attempts, err := w.countNixExecutions(ctx, byJob[row.JobID], row.ID, "invalid retained Nix retry proof")
+					if err != nil {
+						return false, err
 					}
 					if !o.NotStarted {
 						attempts++
@@ -569,23 +576,9 @@ func (w *NixWorker) driveRun(ctx context.Context, id string) error {
 					until = row.CleanupDeadline
 				}
 				if !time.Now().Before(until) {
-					executionAttempts := 0
-					for _, attempt := range history {
-						if attempt.AcceptedResult == "" {
-							executionAttempts++
-							continue
-						}
-						proof, err := w.Ledger.NixProof(ctx, attempt.AcceptedResult)
-						if err != nil {
-							return err
-						}
-						var event nostr.Event
-						if json.Unmarshal(proof.Raw, &event) != nil {
-							return errors.New("invalid previous attempt evidence")
-						}
-						if tagValue(event, "conclusion") != "startup_failure" || tagValue(event, "started_at") != "" {
-							executionAttempts++
-						}
+					executionAttempts, err := w.countNixExecutions(ctx, history, "", "invalid previous attempt evidence")
+					if err != nil {
+						return err
 					}
 					retry := NixMayRetry(job, nil, executionAttempts, j.WaitUntil, time.Now(), state == "cancelling")
 					ok, err := w.Ledger.MarkNixTimeout(ctx, lease, j.ID, row.ID, retry)
