@@ -310,19 +310,6 @@ func (w *archiveLimitWriter) Write(p []byte) (int, error) {
 	return n, err
 }
 
-func syncArchiveDirs(root *os.Root, dir string) error {
-	for _, path := range []string{dir, filepath.Dir(dir), "."} {
-		f, err := root.Open(path)
-		if err != nil {
-			return err
-		}
-		if err := errors.Join(f.Sync(), f.Close()); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
 type archiveReader struct {
 	ctx context.Context
 	r   io.Reader
