@@ -22,10 +22,10 @@ var (
 )
 
 type PackagePolicyPatch struct {
-	ExpectedVersion int64
-	Enabled         *bool
-	AllowedFamilies *[]string
-	AllocationMode  *string
+	ExpectedVersion int64     `json:"expected_version"`
+	Enabled         *bool     `json:"enabled"`
+	AllowedFamilies *[]string `json:"allowed_families"`
+	AllocationMode  *string   `json:"allocation_mode"`
 }
 type PackageAllocationRequest struct {
 	Family     string `json:"family"`

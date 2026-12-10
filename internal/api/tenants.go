@@ -105,17 +105,12 @@ func (s *Server) tenantAction(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
 			return
 		}
-		var body struct {
-			ExpectedVersion int64     `json:"expected_version"`
-			Enabled         *bool     `json:"enabled"`
-			AllowedFamilies *[]string `json:"allowed_families"`
-			AllocationMode  *string   `json:"allocation_mode"`
-		}
+		var body tenant.PackagePolicyPatch
 		if r.Body == nil || json.NewDecoder(r.Body).Decode(&body) != nil {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON"})
 			return
 		}
-		policy, e := packages.UpdatePackagePolicy(r.Context(), host, tenant.PackagePolicyPatch{ExpectedVersion: body.ExpectedVersion, Enabled: body.Enabled, AllowedFamilies: body.AllowedFamilies, AllocationMode: body.AllocationMode})
+		policy, e := packages.UpdatePackagePolicy(r.Context(), host, body)
 		if e != nil {
 			err = e
 			break
