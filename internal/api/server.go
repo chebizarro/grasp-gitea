@@ -320,7 +320,7 @@ func (s *Server) health(w http.ResponseWriter, _ *http.Request) {
 }
 
 func (s *Server) metrics(w http.ResponseWriter, _ *http.Request) {
-	writeJSON(w, http.StatusOK, map[string]any{"metrics": metrics.Snapshot()})
+	writeJSON(w, http.StatusOK, map[string]map[string]int64{"metrics": metrics.Snapshot()})
 }
 
 func (s *Server) domainCatalog(w http.ResponseWriter, r *http.Request) {
@@ -443,7 +443,7 @@ func (s *Server) mappings(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	writeJSON(w, http.StatusOK, map[string]any{"mappings": mappings})
+	writeJSON(w, http.StatusOK, map[string][]store.Mapping{"mappings": mappings})
 }
 
 func (s *Server) manualProvision(w http.ResponseWriter, r *http.Request) {
