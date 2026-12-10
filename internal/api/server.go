@@ -357,10 +357,6 @@ func (s *Server) domainCatalog(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to list domain affiliations"})
 		return
 	}
-	if len(affiliations) == 0 {
-		writeJSON(w, http.StatusOK, map[string]any{"host": host, "repositories": []any{}})
-		return
-	}
 	pubkeys := make([]string, 0, len(affiliations))
 	for _, affiliation := range affiliations {
 		pubkeys = append(pubkeys, affiliation.Pubkey)
@@ -391,7 +387,10 @@ func (s *Server) domainCatalog(w http.ResponseWriter, r *http.Request) {
 			URL: "/" + url.PathEscape(mapping.Npub) + "/" + url.PathEscape(mapping.RepoID) + ".git",
 		})
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"host": host, "repositories": repositories})
+	writeJSON(w, http.StatusOK, struct {
+		Host         string              `json:"host"`
+		Repositories []catalogRepository `json:"repositories"`
+	}{host, repositories})
 }
 
 type publicDomainAffiliation struct {
