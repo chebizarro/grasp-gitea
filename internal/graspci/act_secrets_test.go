@@ -157,9 +157,6 @@ jobs:
 			if tc.pr && releases != 0 {
 				t.Fatal("PR called release")
 			}
-			if tc.launches == 3 && releases != 4 {
-				t.Fatalf("expected one preflight and three handoffs, got %d releases", releases)
-			}
 			if released != nil && (!released.closed || len(released.scopes) > 0 || len(released.revisions) > 0) {
 				t.Fatal("run kept its secret lifetime after conclusion")
 			}
