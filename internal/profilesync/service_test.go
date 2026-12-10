@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/sharegap/grasp-gitea/internal/gitea"
+	"github.com/sharegap/grasp-gitea/internal/nostrprofile"
 	"github.com/sharegap/grasp-gitea/internal/store"
 )
 
@@ -227,13 +228,13 @@ func link(pubkey string, id int64) store.NostrIdentityLink {
 
 // stubProfile installs a fetch stub returning a fixed snapshot.
 func stubFetch(s *Service, createdAt int64, picture string, err error) {
-	s.fetch = func(_ context.Context, _ string) (snapshot, error) {
+	s.fetch = func(_ context.Context, _ string) (nostrprofile.Snapshot, error) {
 		if err != nil {
-			return snapshot{}, err
+			return nostrprofile.Snapshot{}, err
 		}
-		return snapshot{
-			displayName: "Alice", about: "bio", website: "https://a.example",
-			picture: picture, eventID: "evid", createdAt: createdAt,
+		return nostrprofile.Snapshot{
+			Profile: nostrprofile.Profile{DisplayName: "Alice", About: "bio", Website: "https://a.example", Picture: picture},
+			EventID: "evid", CreatedAt: createdAt,
 		}, nil
 	}
 }
@@ -279,8 +280,8 @@ func TestSyncAvatarEphemeralPATLifecycle(t *testing.T) {
 	st.links["deadbeef02"] = link("deadbeef02", 7)
 	gc := newFakeGitea(7)
 	svc := testService(st, gc)
-	svc.fetch = func(_ context.Context, _ string) (snapshot, error) {
-		return snapshot{displayName: "Bob", picture: "https://img.example/a.png", eventID: "e", createdAt: 100}, nil
+	svc.fetch = func(_ context.Context, _ string) (nostrprofile.Snapshot, error) {
+		return nostrprofile.Snapshot{Profile: nostrprofile.Profile{DisplayName: "Bob", Picture: "https://img.example/a.png"}, EventID: "e", CreatedAt: 100}, nil
 	}
 	svc.prepareImage = func(_ context.Context, _ string) ([]byte, error) { return []byte("PNGDATA"), nil }
 
@@ -307,8 +308,8 @@ func TestSyncRejectsPATSubjectMismatch(t *testing.T) {
 	gc := newFakeGitea(9)
 	gc.patSubjectID = 999 // minted PAT authenticates as the wrong user
 	svc := testService(st, gc)
-	svc.fetch = func(_ context.Context, _ string) (snapshot, error) {
-		return snapshot{displayName: "C", picture: "https://img.example/a.png", createdAt: 1}, nil
+	svc.fetch = func(_ context.Context, _ string) (nostrprofile.Snapshot, error) {
+		return nostrprofile.Snapshot{Profile: nostrprofile.Profile{DisplayName: "C", Picture: "https://img.example/a.png"}, CreatedAt: 1}, nil
 	}
 	svc.prepareImage = func(_ context.Context, _ string) ([]byte, error) { return []byte("x"), nil }
 
@@ -333,8 +334,8 @@ func TestSyncInvalidImageSyncsTextAndAdvances(t *testing.T) {
 	st.links["deadbeef04"] = link("deadbeef04", 11)
 	gc := newFakeGitea(11)
 	svc := testService(st, gc)
-	svc.fetch = func(_ context.Context, _ string) (snapshot, error) {
-		return snapshot{displayName: "D", picture: "https://img.example/bad", createdAt: 5}, nil
+	svc.fetch = func(_ context.Context, _ string) (nostrprofile.Snapshot, error) {
+		return nostrprofile.Snapshot{Profile: nostrprofile.Profile{DisplayName: "D", Picture: "https://img.example/bad"}, CreatedAt: 5}, nil
 	}
 	svc.prepareImage = func(_ context.Context, _ string) ([]byte, error) {
 		return nil, gitea.ErrImageInvalid
@@ -359,8 +360,8 @@ func TestSyncTransientImageDoesNotAdvance(t *testing.T) {
 	st.links["deadbeef05"] = link("deadbeef05", 13)
 	gc := newFakeGitea(13)
 	svc := testService(st, gc)
-	svc.fetch = func(_ context.Context, _ string) (snapshot, error) {
-		return snapshot{displayName: "E", picture: "https://img.example/x", createdAt: 5}, nil
+	svc.fetch = func(_ context.Context, _ string) (nostrprofile.Snapshot, error) {
+		return nostrprofile.Snapshot{Profile: nostrprofile.Profile{DisplayName: "E", Picture: "https://img.example/x"}, CreatedAt: 5}, nil
 	}
 	svc.prepareImage = func(_ context.Context, _ string) ([]byte, error) {
 		return nil, gitea.ErrImageTransient

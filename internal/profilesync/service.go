@@ -103,25 +103,8 @@ type Service struct {
 
 	// fetch and prepareImage are seams for testing; New wires the real
 	// relay fetch and safefetch image download.
-	fetch        func(ctx context.Context, pubkey string) (snapshot, error)
+	fetch        func(ctx context.Context, pubkey string) (nostrprofile.Snapshot, error)
 	prepareImage func(ctx context.Context, pictureURL string) ([]byte, error)
-}
-
-// snapshot is the service's internal view of a kind:0, decoupled from the
-// nostrprofile package so tests can inject one.
-type snapshot struct {
-	displayName string
-	about       string
-	website     string
-	picture     string
-	eventID     string
-	createdAt   int64
-}
-
-func (s snapshot) profile() nostrprofile.Profile {
-	return nostrprofile.Profile{
-		DisplayName: s.displayName, About: s.about, Website: s.website, Picture: s.picture,
-	}
 }
 
 // New builds a Service. relayURLs must be non-empty when enabled.
@@ -147,20 +130,12 @@ func New(cfg Config, st Store, gc Gitea, relayURLs []string, logger *slog.Logger
 		queue:         make(chan string, 1024),
 		pending:       make(map[string]struct{}),
 	}
-	svc.fetch = func(ctx context.Context, pubkey string) (snapshot, error) {
+	svc.fetch = func(ctx context.Context, pubkey string) (nostrprofile.Snapshot, error) {
 		relayURLs := svc.relayURLs
 		if snapshot := svc.policy.Current(); snapshot != nil {
 			relayURLs = snapshot.RelayURLs
 		}
-		snap, err := nostrprofile.FetchLatest(ctx, pubkey, relayURLs)
-		if err != nil {
-			return snapshot{}, err
-		}
-		return snapshot{
-			displayName: snap.Profile.DisplayName, about: snap.Profile.About,
-			website: snap.Profile.Website, picture: snap.Profile.Picture,
-			eventID: snap.EventID, createdAt: snap.CreatedAt,
-		}, nil
+		return nostrprofile.FetchLatest(ctx, pubkey, relayURLs)
 	}
 	svc.prepareImage = gitea.PrepareUserAvatarImage
 	return svc
@@ -400,11 +375,11 @@ func (s *Service) SyncPubkey(ctx context.Context, pubkey string) error {
 		metrics.IncProfileSyncRelayFailure()
 		return nil
 	}
-	if snap.createdAt <= cursor.EventCreatedAt {
+	if snap.CreatedAt <= cursor.EventCreatedAt {
 		return nil // already applied this or a newer event
 	}
-	if snap.createdAt > s.now().Add(clockSkewLimit).Unix() {
-		s.logger.Warn("ignoring future-dated kind:0", "pubkey", pubkey, "created_at", snap.createdAt)
+	if snap.CreatedAt > s.now().Add(clockSkewLimit).Unix() {
+		s.logger.Warn("ignoring future-dated kind:0", "pubkey", pubkey, "created_at", snap.CreatedAt)
 		return nil // do not advance the cursor
 	}
 
@@ -422,8 +397,8 @@ func (s *Service) SyncPubkey(ctx context.Context, pubkey string) error {
 	// minted while a slow image download is in flight.
 	var avatarImage []byte
 	avatarAction := avatarNone
-	if snap.picture != "" {
-		img, imgErr := s.prepareImage(ctx, snap.picture)
+	if snap.Profile.Picture != "" {
+		img, imgErr := s.prepareImage(ctx, snap.Profile.Picture)
 		switch {
 		case imgErr == nil:
 			avatarImage, avatarAction = img, avatarSet
@@ -439,7 +414,7 @@ func (s *Service) SyncPubkey(ctx context.Context, pubkey string) error {
 	}
 
 	// Text metadata via admin edit.
-	fields := gitea.NormalizeUserProfile(snap.profile())
+	fields := gitea.NormalizeUserProfile(snap.Profile)
 	if err := s.gitea.UpdateUserProfileFields(ctx, link.GiteaUser, fields); err != nil {
 		return fmt.Errorf("update user profile fields: %w", err)
 	}
@@ -450,7 +425,7 @@ func (s *Service) SyncPubkey(ctx context.Context, pubkey string) error {
 		}
 	}
 
-	if _, err := s.store.MarkNostrProfileSynced(ctx, pubkey, link.GiteaUserID, snap.eventID, snap.createdAt, s.now().UTC()); err != nil {
+	if _, err := s.store.MarkNostrProfileSynced(ctx, pubkey, link.GiteaUserID, snap.EventID, snap.CreatedAt, s.now().UTC()); err != nil {
 		return fmt.Errorf("advance profile cursor: %w", err)
 	}
 	metrics.IncProfileSynced()
