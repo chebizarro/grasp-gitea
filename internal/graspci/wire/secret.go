@@ -55,7 +55,7 @@ func ParseSecretEnvelope(ev, ad *nostr.Event, observedRelay string, now nostr.Ti
 	s, e4 := f.one("sender", 2)
 	r, e5 := f.one("recipient", 2)
 	enc, e6 := f.one("encryption", 2)
-	if e1 != nil || e2 != nil || e3 != nil || e4 != nil || e5 != nil || e6 != nil || !repo(field(a, 1)) || !strings.HasPrefix(a[1], "30617:"+ev.PubKey.Hex()+":") ||
+	if e1 != nil || e2 != nil || e3 != nil || e4 != nil || e5 != nil || e6 != nil || !repo(Field(a, 1)) || !strings.HasPrefix(a[1], "30617:"+ev.PubKey.Hex()+":") ||
 		p[1] != ad.PubKey.Hex() || e[1] != ad.ID.Hex() || e[3] != "secrets-key" || !pubkey(s[1]) || !pubkey(r[1]) || r[1] != advertisement.Recipient || enc[1] != "nip44-v2" {
 		return out, fmt.Errorf("invalid secret update binding")
 	}
@@ -86,7 +86,7 @@ func ParseSecretPlaintext(data []byte, author nostr.PubKey, timestamp nostr.Time
 	if json.Unmarshal(fields["author"], &key) != nil || key != author.Hex() {
 		return out, fmt.Errorf("secret plaintext author mismatch")
 	}
-	ts, ok := uintField(string(fields["created_at"]))
+	ts, ok := UintField(string(fields["created_at"]))
 	if !ok || timestamp < 0 || ts != uint64(timestamp) {
 		return out, fmt.Errorf("secret plaintext timestamp mismatch")
 	}

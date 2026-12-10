@@ -93,11 +93,11 @@ func providerTags(t *testing.T, a SignedAllocation, inbox string) nostr.Tags {
 	}
 	var tags nostr.Tags
 	for _, tag := range allocation.Tags {
-		switch at(tag, 0) {
+		switch wire.Field(tag, 0) {
 		case "a", "c", "w", "o", "r", "job", "x":
 			tags = append(tags, tag)
 		case "q":
-			if strings.HasPrefix(at(tag, 1), "39842:") {
+			if strings.HasPrefix(wire.Field(tag, 1), "39842:") {
 				tags = append(tags, tag)
 			}
 		}
@@ -378,7 +378,7 @@ func TestNixProviderRestartAndCancellation(t *testing.T) {
 	}
 	var sender nostr.PubKey
 	for _, tag := range allocation.Tags {
-		if at(tag, 0) == "sender" {
+		if wire.Field(tag, 0) == "sender" {
 			sender, _ = nostr.PubKeyFromHex(tag[1])
 		}
 	}

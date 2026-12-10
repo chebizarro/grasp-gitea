@@ -75,7 +75,7 @@ func (f fields) forbid(names ...string) error {
 	return nil
 }
 
-func field(t nostr.Tag, i int) string {
+func Field(t nostr.Tag, i int) string {
 	if i >= len(t) {
 		return ""
 	}
@@ -110,7 +110,7 @@ func relayURL(v string) bool {
 	return err == nil && (u.Scheme == "ws" || u.Scheme == "wss") && u.Hostname() != "" && u.User == nil && !strings.ContainsAny(v, "?#")
 }
 
-func uintField(v string) (uint64, bool) {
+func UintField(v string) (uint64, bool) {
 	if v == "" || strings.IndexFunc(v, func(r rune) bool { return r < '0' || r > '9' }) != -1 {
 		return 0, false
 	}
@@ -151,12 +151,12 @@ func ParseControl(ev *nostr.Event) (Control, error) {
 	}
 	c := Control{Kind: ev.Kind}
 	target, err := f.one("p", 2)
-	if err != nil || !pubkey(field(target, 1)) {
+	if err != nil || !pubkey(Field(target, 1)) {
 		return Control{}, fmt.Errorf("invalid coordinator addressing")
 	}
 	c.Coordinator = target[1]
 	for _, t := range f["a"] {
-		if !repo(field(t, 1)) {
+		if !repo(Field(t, 1)) {
 			return Control{}, fmt.Errorf("invalid repository address")
 		}
 		c.Repositories = append(c.Repositories, t[1])
@@ -169,7 +169,7 @@ func ParseControl(ev *nostr.Event) (Control, error) {
 		return c, nil
 	case WorkflowCancel, WorkflowForce:
 		t, err := f.one("r", 2)
-		if err != nil || !lowerHex(field(t, 1), 32) {
+		if err != nil || !lowerHex(Field(t, 1), 32) {
 			return Control{}, fmt.Errorf("invalid cancellation run ID")
 		}
 		c.RunID = t[1]
@@ -191,26 +191,26 @@ func ParseControl(ev *nostr.Event) (Control, error) {
 			parent, parentErr := f.one("e", 2)
 			parentKind, parentKindErr := f.one("k", 2)
 			if rootErr != nil || kindErr != nil || ownerErr != nil || parentErr != nil || parentKindErr != nil ||
-				!lowerHex(field(root, 1), 32) || field(kind, 1) != "1618" || !pubkey(field(owner, 1)) ||
-				!lowerHex(field(parent, 1), 32) || !enum(field(parentKind, 1), "1618", "1619") || len(f["r"]) != 0 {
+				!lowerHex(Field(root, 1), 32) || Field(kind, 1) != "1618" || !pubkey(Field(owner, 1)) ||
+				!lowerHex(Field(parent, 1), 32) || !enum(Field(parentKind, 1), "1618", "1619") || len(f["r"]) != 0 {
 				return Control{}, fmt.Errorf("invalid manual PR context")
 			}
 			c.PRRoot, c.PRParent = root[1], parent[1]
 		}
 		for _, t := range f["c"] {
-			if !lowerHex(field(t, 1), 20) && !lowerHex(field(t, 1), 32) {
+			if !lowerHex(Field(t, 1), 20) && !lowerHex(Field(t, 1), 32) {
 				return Control{}, fmt.Errorf("invalid Git object ID")
 			}
 			c.Commits = append(c.Commits, t[1])
 		}
 		w, err := f.one("w", 3)
-		if len(c.Commits) == 0 || err != nil || !relative(field(w, 1)) || !lowerHex(field(w, 2), 32) {
+		if len(c.Commits) == 0 || err != nil || !relative(Field(w, 1)) || !lowerHex(Field(w, 2), 32) {
 			return Control{}, fmt.Errorf("invalid manual workflow or commit binding")
 		}
 		c.Workflow, c.WorkflowSHA256 = w[1], w[2]
 		if len(f["r"]) != 0 {
 			r, err := f.one("r", 2)
-			if err != nil || !gitRef(field(r, 1)) {
+			if err != nil || !gitRef(Field(r, 1)) {
 				return Control{}, fmt.Errorf("invalid manual ref")
 			}
 			c.Ref = r[1]
@@ -226,10 +226,10 @@ func ParseControl(ev *nostr.Event) (Control, error) {
 		}
 		if len(f["U"]) != 0 {
 			u, err := f.one("U", 2)
-			if err != nil || !lowerHex(field(u, 1), 32) || (len(u) > 2 && u[2] == "") {
+			if err != nil || !lowerHex(Field(u, 1), 32) || (len(u) > 2 && u[2] == "") {
 				return Control{}, fmt.Errorf("invalid restart binding")
 			}
-			c.RestartResult, c.RestartJob = u[1], field(u, 2)
+			c.RestartResult, c.RestartJob = u[1], Field(u, 2)
 		}
 	default:
 		return Control{}, fmt.Errorf("not a NIP-C1 control kind")
@@ -255,7 +255,7 @@ func gitRef(v string) bool {
 func validateManualOverrides(f fields) error {
 	pins := map[string]bool{}
 	for _, tag := range f["x"] {
-		digest, url, job := field(tag, 1), field(tag, 2), field(tag, 3)
+		digest, url, job := Field(tag, 1), Field(tag, 2), Field(tag, 3)
 		if !lowerHex(digest, 32) || job == "" || pins[job] {
 			return fmt.Errorf("invalid or duplicate manual environment override")
 		}
@@ -268,9 +268,9 @@ func validateManualOverrides(f fields) error {
 	}
 	predicates := map[[3]string]bool{}
 	for _, tag := range f["f"] {
-		path, rest, ok := strings.Cut(field(tag, 1), ":")
+		path, rest, ok := strings.Cut(Field(tag, 1), ":")
 		operator, operand, ok2 := strings.Cut(rest, ":")
-		job := field(tag, 2)
+		job := Field(tag, 2)
 		if !ok || !ok2 || path == "" || job == "" || !enum(operator, "eq", "gte", "lte", "contains") {
 			return fmt.Errorf("invalid manual requirement override")
 		}

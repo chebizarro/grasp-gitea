@@ -39,29 +39,29 @@ func ParseWorkflow(ev *nostr.Event, now nostr.Timestamp) (Workflow, error) {
 		return out, fmt.Errorf("invalid workflow envelope")
 	}
 	for i, t := range f["a"] {
-		if i > 0 && strings.HasPrefix(field(t, 1), "30063:") {
+		if i > 0 && strings.HasPrefix(Field(t, 1), "30063:") {
 			continue
 		}
-		if !repo(field(t, 1)) {
+		if !repo(Field(t, 1)) {
 			return out, fmt.Errorf("invalid workflow repository")
 		}
 		out.Repositories = append(out.Repositories, t[1])
 	}
 	for _, t := range f["c"] {
-		if !lowerHex(field(t, 1), 20) && !lowerHex(field(t, 1), 32) {
+		if !lowerHex(Field(t, 1), 20) && !lowerHex(Field(t, 1), 32) {
 			return out, fmt.Errorf("invalid workflow commit")
 		}
 		out.Commits = append(out.Commits, t[1])
 	}
 	w, e1 := f.one("w", 3)
 	o, e2 := f.one("o", 2)
-	if len(out.Repositories) == 0 || len(out.Commits) == 0 || e1 != nil || e2 != nil || !relative(field(w, 1)) || !lowerHex(field(w, 2), 32) || !enum(field(o, 1), "push", "pull_request", "manual", "issues", "release", "schedule") {
+	if len(out.Repositories) == 0 || len(out.Commits) == 0 || e1 != nil || e2 != nil || !relative(Field(w, 1)) || !lowerHex(Field(w, 2), 32) || !enum(Field(o, 1), "push", "pull_request", "manual", "issues", "release", "schedule") {
 		return out, fmt.Errorf("invalid common workflow binding")
 	}
 	out.Path, out.SHA256, out.Reason = w[1], w[2], o[1]
 	var ref string
 	for _, t := range f["r"] {
-		v := field(t, 1)
+		v := Field(t, 1)
 		switch {
 		case lowerHex(v, 32) && ev.Kind == WorkflowResult && out.RunID == "":
 			out.RunID = v
@@ -94,7 +94,7 @@ func ParseWorkflow(ev *nostr.Event, now nostr.Timestamp) (Workflow, error) {
 	case WorkflowProgress:
 		d, e1 := f.one("d", 2)
 		s, e2 := f.one("status", 2)
-		if e1 != nil || e2 != nil || !lowerHex(field(d, 1), 32) || !enum(field(s, 1), "queued", "in_progress", "concluded") {
+		if e1 != nil || e2 != nil || !lowerHex(Field(d, 1), 32) || !enum(Field(s, 1), "queued", "in_progress", "concluded") {
 			return out, fmt.Errorf("invalid workflow progress identity or status")
 		}
 		out.RunID, out.Status = d[1], s[1]
@@ -114,7 +114,7 @@ func ParseWorkflow(ev *nostr.Event, now nostr.Timestamp) (Workflow, error) {
 	}
 	if out.Status == "concluded" {
 		c, err := f.one("conclusion", 2)
-		if err != nil || !conclusion(field(c, 1)) {
+		if err != nil || !conclusion(Field(c, 1)) {
 			return out, fmt.Errorf("invalid workflow conclusion")
 		}
 		out.Conclusion = c[1]
@@ -126,9 +126,9 @@ func ParseWorkflow(ev *nostr.Event, now nostr.Timestamp) (Workflow, error) {
 		if len(q) < 2 {
 			return out, fmt.Errorf("malformed workflow quote")
 		}
-		switch marker := field(q, 4); marker {
+		switch marker := Field(q, 4); marker {
 		case "manual-trigger", "service-request":
-			if !lowerHex(q[1], 32) || !relayURL(field(q, 2)) || !pubkey(field(q, 3)) {
+			if !lowerHex(q[1], 32) || !relayURL(Field(q, 2)) || !pubkey(Field(q, 3)) {
 				return out, fmt.Errorf("invalid workflow request provenance")
 			}
 			if marker == "manual-trigger" {
@@ -147,11 +147,11 @@ func ParseWorkflow(ev *nostr.Event, now nostr.Timestamp) (Workflow, error) {
 				continue
 			}
 			if strings.HasPrefix(q[1], "39846:") {
-				if out.Status != "in_progress" || !relayURL(field(q, 2)) || !pubkey(field(q, 3)) || !strings.HasPrefix(q[1], "39846:"+q[3]+":") || !lowerHex(strings.TrimPrefix(q[1], "39846:"+q[3]+":"), 32) || seenJobs[marker] {
+				if out.Status != "in_progress" || !relayURL(Field(q, 2)) || !pubkey(Field(q, 3)) || !strings.HasPrefix(q[1], "39846:"+q[3]+":") || !lowerHex(strings.TrimPrefix(q[1], "39846:"+q[3]+":"), 32) || seenJobs[marker] {
 					return out, fmt.Errorf("invalid job progress quote")
 				}
 			} else {
-				if !lowerHex(q[1], 32) || !relayURL(field(q, 2)) || !pubkey(field(q, 3)) || !conclusion(field(q, 5)) || seenJobs[marker] {
+				if !lowerHex(q[1], 32) || !relayURL(Field(q, 2)) || !pubkey(Field(q, 3)) || !conclusion(Field(q, 5)) || seenJobs[marker] {
 					return out, fmt.Errorf("invalid job result quote")
 				}
 				out.Jobs = append(out.Jobs, JobQuote{EventID: q[1], Relay: q[2], Publisher: q[3], Job: marker, Conclusion: q[5]})
@@ -174,7 +174,7 @@ func VerifyJobQuote(quote JobQuote, job *nostr.Event) error {
 	}
 	name, e1 := f.one("job", 2)
 	result, e2 := f.one("conclusion", 2)
-	if e1 != nil || e2 != nil || job.Kind != JobResult || job.ID.Hex() != quote.EventID || job.PubKey.Hex() != quote.Publisher || field(name, 1) != quote.Job || field(result, 1) != quote.Conclusion || !conclusion(quote.Conclusion) {
+	if e1 != nil || e2 != nil || job.Kind != JobResult || job.ID.Hex() != quote.EventID || job.PubKey.Hex() != quote.Publisher || Field(name, 1) != quote.Job || Field(result, 1) != quote.Conclusion || !conclusion(quote.Conclusion) {
 		return fmt.Errorf("workflow quote does not match signed job outcome")
 	}
 	return nil

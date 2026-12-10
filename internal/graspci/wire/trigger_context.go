@@ -10,7 +10,7 @@ import (
 func validateIssueRelease(f fields, reason string) error {
 	var releaseAddress nostr.Tag
 	for _, tag := range f["a"] {
-		if !strings.HasPrefix(field(tag, 1), "30063:") {
+		if !strings.HasPrefix(Field(tag, 1), "30063:") {
 			continue
 		}
 		if releaseAddress != nil || len(tag) < 4 || !lowerHex(tag[3], 32) || tag[2] != "" && !relayURL(tag[2]) {
@@ -38,7 +38,7 @@ func validateIssueRelease(f fields, reason string) error {
 		}
 		seen := map[string]bool{}
 		for _, asset := range f["release-asset"] {
-			id := field(asset, 1)
+			id := Field(asset, 1)
 			if !lowerHex(id, 32) || seen[id] {
 				return fmt.Errorf("invalid or duplicate release asset")
 			}
@@ -51,7 +51,7 @@ func validateIssueRelease(f fields, reason string) error {
 		}
 		tag, e1 := f.one("issue", 5)
 		ref, e2 := f.one("r", 2)
-		if e1 != nil || e2 != nil || !gitRef(field(ref, 1)) || !lowerHex(field(tag, 1), 32) || !lowerHex(field(tag, 2), 32) || !enum(field(tag, 3), "opened", "closed", "reopened") {
+		if e1 != nil || e2 != nil || !gitRef(Field(ref, 1)) || !lowerHex(Field(tag, 1), 32) || !lowerHex(Field(tag, 2), 32) || !enum(Field(tag, 3), "opened", "closed", "reopened") {
 			return fmt.Errorf("invalid issue activity binding")
 		}
 	}

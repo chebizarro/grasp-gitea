@@ -11,6 +11,7 @@ import (
 	"strings"
 
 	"fiatjaf.com/nostr"
+	"github.com/sharegap/grasp-gitea/internal/graspci/wire"
 	"github.com/sharegap/grasp-gitea/internal/graspci/workflow"
 )
 
@@ -70,11 +71,11 @@ func resourceValue(v any) bool {
 func ManualRequirements(tags nostr.Tags) (map[string]workflow.Requirements, error) {
 	jobs := map[string]workflow.Requirements{}
 	for _, tag := range tags {
-		if at(tag, 0) != "f" {
+		if wire.Field(tag, 0) != "f" {
 			continue
 		}
-		parts := strings.SplitN(at(tag, 1), ":", 3)
-		job := at(tag, 2)
+		parts := strings.SplitN(wire.Field(tag, 1), ":", 3)
+		job := wire.Field(tag, 2)
 		if len(parts) != 3 || job == "" {
 			return nil, fmt.Errorf("invalid job requirement override")
 		}

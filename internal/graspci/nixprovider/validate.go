@@ -73,18 +73,18 @@ func (v Validator) Validate(ctx context.Context, a SignedAllocation, ev nostr.Ev
 			continue
 		}
 		byName[t[0]] = append(byName[t[0]], t)
-		if at(t, 0) == "q" {
-			if at(t, 4) == "job-allocation" {
-				inbox = at(t, 2)
-			} else if at(t, 1) == b.Workflow {
-				runRelay = at(t, 2)
+		if wire.Field(t, 0) == "q" {
+			if wire.Field(t, 4) == "job-allocation" {
+				inbox = wire.Field(t, 2)
+			} else if wire.Field(t, 1) == b.Workflow {
+				runRelay = wire.Field(t, 2)
 			}
 		}
 	}
 	var pinnedRunRelay string
 	for _, t := range allocation.Tags {
-		if at(t, 0) == "q" && at(t, 1) == b.Workflow {
-			pinnedRunRelay = at(t, 2)
+		if wire.Field(t, 0) == "q" && wire.Field(t, 1) == b.Workflow {
+			pinnedRunRelay = wire.Field(t, 2)
 		}
 	}
 	if !containsRelay(b.InboxRelays, inbox) || !containsRelay([]string{pinnedRunRelay}, runRelay) {
@@ -95,15 +95,15 @@ func (v Validator) Validate(ctx context.Context, a SignedAllocation, ev nostr.Ev
 	outputPaths := map[string]bool{}
 	artifactPaths := map[[2]string]string{}
 	for _, t := range allocation.Tags {
-		switch at(t, 0) {
+		switch wire.Field(t, 0) {
 		case "x":
 			pinnedEnvironment = t
 		case "build-step", "run-step":
-			steps[at(t, 1)] = true
+			steps[wire.Field(t, 1)] = true
 		case "output-path":
-			outputPaths[at(t, 1)] = true
+			outputPaths[wire.Field(t, 1)] = true
 		case "artifact-path":
-			artifactPaths[[2]string{at(t, 5), at(t, 1)}] = at(t, 4)
+			artifactPaths[[2]string{wire.Field(t, 5), wire.Field(t, 1)}] = wire.Field(t, 4)
 		}
 	}
 	environment := byName["x"]
@@ -117,7 +117,7 @@ func (v Validator) Validate(ctx context.Context, a SignedAllocation, ev nostr.Ev
 	if ev.Kind == wire.JobResult && !executed && len(environment) != 0 {
 		return out, fmt.Errorf("not-started result cannot claim an executed environment")
 	}
-	if len(environment) > 1 || len(environment) == 0 && requireEnvironment || len(environment) == 1 && (pinnedEnvironment == nil || at(environment[0], 1) != at(pinnedEnvironment, 1) || at(environment[0], 2) != at(pinnedEnvironment, 2)) {
+	if len(environment) > 1 || len(environment) == 0 && requireEnvironment || len(environment) == 1 && (pinnedEnvironment == nil || wire.Field(environment[0], 1) != wire.Field(pinnedEnvironment, 1) || wire.Field(environment[0], 2) != wire.Field(pinnedEnvironment, 2)) {
 		return out, fmt.Errorf("provider environment differs from allocation")
 	}
 	if _, err := resourceValues(ev.Tags); err != nil {
@@ -125,7 +125,7 @@ func (v Validator) Validate(ctx context.Context, a SignedAllocation, ev nostr.Ev
 	}
 	out = Observation{Binding: job, EventID: ev.ID, CreatedAt: ev.CreatedAt, Steps: map[string]StepEvidence{}, Outputs: map[string]string{}, Artifacts: map[ArtifactKey]string{}}
 	if start := byName["started_at"]; len(start) > 0 {
-		n, ok := decimal(at(start[0], 1))
+		n, ok := wire.UintField(wire.Field(start[0], 1))
 		if !ok || n > uint64(b.Expires) {
 			return Observation{}, fmt.Errorf("execution began after latest start")
 		}
@@ -133,7 +133,7 @@ func (v Validator) Validate(ctx context.Context, a SignedAllocation, ev nostr.Ev
 		out.HasStarted = true
 	}
 	if q := byName["queued_at"]; len(q) > 0 {
-		n, ok := decimal(at(q[0], 1))
+		n, ok := wire.UintField(wire.Field(q[0], 1))
 		if len(q) != 1 || !ok || n > uint64(ev.CreatedAt) || out.HasStarted && n > uint64(out.StartedAt) {
 			return Observation{}, fmt.Errorf("invalid provider queued timestamp")
 		}
@@ -147,7 +147,7 @@ func (v Validator) Validate(ctx context.Context, a SignedAllocation, ev nostr.Ev
 		return Observation{}, err
 	}
 	for _, t := range byName["step"] {
-		id, status, pub := at(t, 1), at(t, 5), at(t, 6)
+		id, status, pub := wire.Field(t, 1), wire.Field(t, 5), wire.Field(t, 6)
 		if len(t) < 6 || id == "" || len(id) > 256 || len(steps) > 0 && !steps[id] || !slices.Contains([]string{"pending", "running", "success", "failure", "neutral", "cancelled", "skipped", "timed_out", "startup_failure", "cached", "unknown"}, status) {
 			return Observation{}, fmt.Errorf("invalid provider step")
 		}
@@ -155,8 +155,8 @@ func (v Validator) Validate(ctx context.Context, a SignedAllocation, ev nostr.Ev
 			return Observation{}, fmt.Errorf("duplicate provider step")
 		}
 		offset, duration := t[3], t[4]
-		_, offsetOK := decimal(offset)
-		_, durationOK := decimal(duration)
+		_, offsetOK := wire.UintField(offset)
+		_, durationOK := wire.UintField(duration)
 		active := status == "pending" || status == "running"
 		if offset != "" && !offsetOK || duration != "" && !durationOK || status == "pending" && (offset != "" || duration != "") || status == "running" && (offset == "" || duration != "" || !out.HasStarted) || active && (ev.Kind != wire.JobProgress || pub != "") || offset != "" && !out.HasStarted {
 			return Observation{}, fmt.Errorf("invalid provider step timing")
@@ -182,7 +182,7 @@ func (v Validator) Validate(ctx context.Context, a SignedAllocation, ev nostr.Ev
 		if len(t) < 4 || blobDigest(t[1]) == "" {
 			return Observation{}, fmt.Errorf("invalid artifact URL or fields")
 		}
-		if err := addArtifact(out.Artifacts, artifactPaths, ArtifactKey{at(t, 4), t[3], t[2]}, t[1], ""); err != nil {
+		if err := addArtifact(out.Artifacts, artifactPaths, ArtifactKey{wire.Field(t, 4), t[3], t[2]}, t[1], ""); err != nil {
 			return Observation{}, err
 		}
 	}
@@ -238,7 +238,7 @@ func (v Validator) Validate(ctx context.Context, a SignedAllocation, ev nostr.Ev
 	totalOutput := 0
 	for _, kind := range []string{"output", "output-omitted"} {
 		for _, t := range byName[kind] {
-			name := at(t, 1)
+			name := wire.Field(t, 1)
 			if len(t) < 3 || !outputPaths[name] || seenOutputs[name] {
 				return Observation{}, fmt.Errorf("undeclared or duplicate public output")
 			}
@@ -268,19 +268,6 @@ func containsRelay(relays []string, value string) bool {
 	}
 	return slices.ContainsFunc(relays, func(r string) bool { endpoint, err := relay.NormalizeEndpoint(r); return err == nil && endpoint == n })
 }
-func at(t nostr.Tag, i int) string {
-	if i >= len(t) {
-		return ""
-	}
-	return t[i]
-}
-func decimal(s string) (uint64, bool) {
-	if s == "" || strings.IndexFunc(s, func(r rune) bool { return r < '0' || r > '9' }) >= 0 {
-		return 0, false
-	}
-	n, err := strconv.ParseUint(s, 10, 64)
-	return n, err == nil
-}
 func digest(s string) bool {
 	d, err := hex.DecodeString(s)
 	return err == nil && len(d) == 32 && strings.ToLower(s) == s
@@ -309,8 +296,8 @@ func addArtifact(got map[ArtifactKey]string, allowed map[[2]string]string, key A
 }
 
 func (v Validator) expandManifest(ctx context.Context, t nostr.Tag, got map[ArtifactKey]string, allowed map[[2]string]string) error {
-	hash := blobDigest(at(t, 1))
-	archive := at(t, 2)
+	hash := blobDigest(wire.Field(t, 1))
+	archive := wire.Field(t, 2)
 	if hash == "" || archive != "" && blobDigest(archive) == "" || v.http == nil {
 		return fmt.Errorf("invalid artifact manifest locator")
 	}
@@ -324,7 +311,7 @@ func (v Validator) expandManifest(ctx context.Context, t nostr.Tag, got map[Arti
 	if !ok || object["version"] != json.Number("1") || len(object) != 2 || len(entries) == 0 || len(entries) > 4096 {
 		return fmt.Errorf("invalid artifact manifest")
 	}
-	if count := at(t, 3); count != "" && count != strconv.Itoa(len(entries)) {
+	if count := wire.Field(t, 3); count != "" && count != strconv.Itoa(len(entries)) {
 		return fmt.Errorf("artifact manifest count mismatch")
 	}
 	for _, entry := range entries {
@@ -342,7 +329,7 @@ func (v Validator) expandManifest(ctx context.Context, t nostr.Tag, got map[Arti
 		if archive != "" {
 			evidence = archive + "#" + value
 		}
-		if err := addArtifact(got, allowed, ArtifactKey{at(t, 5), name, filename}, evidence, at(t, 4)); err != nil {
+		if err := addArtifact(got, allowed, ArtifactKey{wire.Field(t, 5), name, filename}, evidence, wire.Field(t, 4)); err != nil {
 			return err
 		}
 	}
@@ -358,7 +345,7 @@ func validateExecutionDetails(tags map[string][]nostr.Tag, kind nostr.Kind) erro
 		if kind == wire.JobProgress {
 			return fmt.Errorf("progress contains terminal execution details")
 		}
-		if enums, ok := known[key]; ok && (len(entries) != 1 || !slices.Contains(enums, at(entries[0], 1))) {
+		if enums, ok := known[key]; ok && (len(entries) != 1 || !slices.Contains(enums, wire.Field(entries[0], 1))) {
 			return fmt.Errorf("invalid execution detail %q", key)
 		}
 	}
@@ -366,7 +353,7 @@ func validateExecutionDetails(tags map[string][]nostr.Tag, kind nostr.Kind) erro
 		if len(tags[name]) != 1 {
 			return ""
 		}
-		return at(tags[name][0], 1)
+		return wire.Field(tags[name][0], 1)
 	}
 	end, cancel := get("exec-termination"), get("exec-cancellation")
 	if end == "forced" && cancel != "forced" || (end == "grace_expired" || get("exec-stop") != "") && cancel == "" {

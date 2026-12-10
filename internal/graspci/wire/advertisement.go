@@ -25,7 +25,7 @@ type Advertisement struct {
 
 func expiration(ev *nostr.Event, f fields, now nostr.Timestamp, max uint64) (nostr.Timestamp, error) {
 	t, err := f.one("expiration", 2)
-	value, ok := uintField(field(t, 1))
+	value, ok := UintField(Field(t, 1))
 	if err != nil || !ok || value > uint64(1<<63-1) || value <= uint64(ev.CreatedAt) || value-uint64(ev.CreatedAt) > max || nostr.Timestamp(value) <= now || ev.CreatedAt > now {
 		return 0, fmt.Errorf("invalid, expired, or not yet live expiration")
 	}
@@ -57,7 +57,7 @@ func capabilities(f fields, selector string, mandatory, fold bool) ([]string, []
 	covered := make(map[string]bool)
 	seenSelectors := make(map[string]bool)
 	for _, tag := range f["W"] {
-		v := field(tag, 1)
+		v := Field(tag, 1)
 		if fold {
 			v = asciiFold(v)
 		}
@@ -70,7 +70,7 @@ func capabilities(f fields, selector string, mandatory, fold bool) ([]string, []
 		}
 	}
 	for _, tag := range f[selector] {
-		v := field(tag, 1)
+		v := Field(tag, 1)
 		if fold {
 			v = asciiFold(v)
 		}
@@ -92,7 +92,7 @@ func capabilities(f fields, selector string, mandatory, fold bool) ([]string, []
 
 func recipient(ev *nostr.Event, f fields, name string) (string, []string, error) {
 	t, err := f.one(name, 4)
-	if err != nil || field(t, 1) != "nip44-v2" || !pubkey(field(t, 2)) || t[2] == ev.PubKey.Hex() {
+	if err != nil || Field(t, 1) != "nip44-v2" || !pubkey(Field(t, 2)) || t[2] == ev.PubKey.Hex() {
 		return "", nil, fmt.Errorf("invalid %s recipient", name)
 	}
 	inboxes := append([]string(nil), t[3:]...)
@@ -123,13 +123,13 @@ func ParseAdvertisement(ev *nostr.Event, now nostr.Timestamp) (Advertisement, er
 		}
 		m, e1 := f.one("M", 2)
 		x, e2 := f.one("X", 2)
-		a.Admission, a.Policy = field(m, 1), field(x, 1)
+		a.Admission, a.Policy = Field(m, 1), Field(x, 1)
 		if e1 != nil || e2 != nil || !enum(a.Admission, "operator-selected", "maintainer-request", "open") || !enum(a.Policy, "automatic", "request-required") {
 			return a, fmt.Errorf("invalid coordinator policy")
 		}
 		if len(f["B"]) != 0 {
 			b, err := f.one("B", 2)
-			a.Billing = field(b, 1)
+			a.Billing = Field(b, 1)
 			if err != nil || !enum(a.Billing, "not-required", "out-of-band") {
 				return a, fmt.Errorf("invalid billing policy")
 			}
@@ -152,8 +152,8 @@ func ParseAdvertisement(ev *nostr.Event, now nostr.Timestamp) (Advertisement, er
 		for _, name := range []string{"a", "p"} {
 			seen := make(map[string]bool)
 			for _, t := range f[name] {
-				v := field(t, 1)
-				if len(t) < 2 || len(t) > 3 || seen[v] || (name == "a" && !repo(v)) || (name == "p" && !pubkey(v)) || (field(t, 2) != "" && !relayURL(t[2])) {
+				v := Field(t, 1)
+				if len(t) < 2 || len(t) > 3 || seen[v] || (name == "a" && !repo(v)) || (name == "p" && !pubkey(v)) || (Field(t, 2) != "" && !relayURL(t[2])) {
 					return a, fmt.Errorf("invalid readiness item")
 				}
 				seen[v] = true
@@ -166,32 +166,32 @@ func ParseAdvertisement(ev *nostr.Event, now nostr.Timestamp) (Advertisement, er
 		}
 		d, e1 := f.one("d", 2)
 		s, e2 := f.one("s", 2)
-		if e1 != nil || e2 != nil || !repo(field(d, 1)) || s[1] != "acting" || len(f["a"]) == 0 || field(f["a"][0], 1) != d[1] {
+		if e1 != nil || e2 != nil || !repo(Field(d, 1)) || s[1] != "acting" || len(f["a"]) == 0 || Field(f["a"][0], 1) != d[1] {
 			return a, fmt.Errorf("invalid repository status identity")
 		}
 		a.Repository = d[1]
 		last := ""
 		for _, t := range f["a"][1:] {
-			v := field(t, 1)
+			v := Field(t, 1)
 			if !repo(v) || v == a.Repository || v <= last {
 				return a, fmt.Errorf("invalid maintainer closure")
 			}
 			last = v
 		}
 		for _, t := range f["workflow-path"] {
-			if !relative(field(t, 1)) {
+			if !relative(Field(t, 1)) {
 				return a, fmt.Errorf("invalid workflow path")
 			}
 		}
 		seen := make(map[string]bool)
 		for _, t := range f["secret"] {
-			name := field(t, 1)
+			name := Field(t, 1)
 			if !secretName(name) || seen[name] {
 				return a, fmt.Errorf("invalid inventory name")
 			}
 			seen[name] = true
 			if len(t) > 2 {
-				if _, ok := uintField(field(t, 3)); !pubkey(t[2]) || !ok || (len(t) > 4 && t[4] != "sealed") {
+				if _, ok := UintField(Field(t, 3)); !pubkey(t[2]) || !ok || (len(t) > 4 && t[4] != "sealed") {
 					return a, fmt.Errorf("invalid inventory origin")
 				}
 			}
@@ -217,7 +217,7 @@ func ParseAdvertisement(ev *nostr.Event, now nostr.Timestamp) (Advertisement, er
 			}
 			f["W"] = []nostr.Tag{{"W", "nix"}}
 			for i, t := range f["S"] {
-				if field(t, 1) == "" || strings.Contains(t[1], ":") {
+				if Field(t, 1) == "" || strings.Contains(t[1], ":") {
 					return a, fmt.Errorf("invalid legacy Nix system")
 				}
 				f["S"][i] = nostr.Tag{"S", "nix:" + t[1]}
@@ -233,9 +233,9 @@ func ParseAdvertisement(ev *nostr.Event, now nostr.Timestamp) (Advertisement, er
 		}
 		i, e1 := f.one("isolation", 2)
 		c, e2 := f.one("capacity", 3)
-		a.Isolation = field(i, 1)
-		total, o1 := uintField(field(c, 1))
-		available, o2 := uintField(field(c, 2))
+		a.Isolation = Field(i, 1)
+		total, o1 := UintField(Field(c, 1))
+		available, o2 := UintField(Field(c, 2))
 		if e1 != nil || e2 != nil || !enum(a.Isolation, "direct", "hardware-vm", "weak-container") || !o1 || !o2 || total == 0 || available > total {
 			return a, fmt.Errorf("invalid offering capacity or isolation")
 		}
@@ -252,7 +252,7 @@ func environment(f fields) (string, string, error) {
 		return "", "", nil
 	}
 	t, err := f.one("x", 3)
-	if err != nil || !lowerHex(field(t, 1), 32) || !cloneURL(field(t, 2)) {
+	if err != nil || !lowerHex(Field(t, 1), 32) || !cloneURL(Field(t, 2)) {
 		return "", "", fmt.Errorf("invalid environment identity")
 	}
 	u, _ := url.Parse(t[2])

@@ -31,13 +31,13 @@ func JobRoutes(ev nostr.Event) (coordinators []string, allocations []nostr.ID) {
 		return nil, nil
 	}
 	for _, q := range ev.Tags {
-		if field(q, 0) != "q" {
+		if Field(q, 0) != "q" {
 			continue
 		}
 		if coordinator, _, ok := workflowAddress(q); ok {
 			coordinators = append(coordinators, coordinator)
 		}
-		if field(q, 4) == "job-allocation" && lowerHex(field(q, 1), 32) {
+		if Field(q, 4) == "job-allocation" && lowerHex(Field(q, 1), 32) {
 			id, err := nostr.IDFromHex(q[1])
 			if err == nil {
 				allocations = append(allocations, id)
@@ -48,8 +48,8 @@ func JobRoutes(ev nostr.Event) (coordinators []string, allocations []nostr.ID) {
 }
 
 func workflowAddress(q nostr.Tag) (string, string, bool) {
-	address := field(q, 1)
-	if !strings.HasPrefix(address, "39842:") || !relayURL(field(q, 2)) {
+	address := Field(q, 1)
+	if !strings.HasPrefix(address, "39842:") || !relayURL(Field(q, 2)) {
 		return "", "", false
 	}
 	coordinator, run, ok := strings.Cut(strings.TrimPrefix(address, "39842:"), ":")
@@ -94,11 +94,11 @@ func ParseAllocationBinding(ev, ad *nostr.Event, now nostr.Timestamp) (Allocatio
 	b.Provider = ad.PubKey.Hex()
 	providers := 0
 	for _, p := range f["p"] {
-		if field(p, 3) != "job-provider" {
+		if Field(p, 3) != "job-provider" {
 			continue
 		}
 		providers++
-		if field(p, 1) != b.Provider {
+		if Field(p, 1) != b.Provider {
 			return b, fmt.Errorf("incorrect marked allocation provider")
 		}
 	}
@@ -107,13 +107,13 @@ func ParseAllocationBinding(ev, ad *nostr.Event, now nostr.Timestamp) (Allocatio
 	}
 	offerings, runs := 0, 0
 	for _, q := range f["q"] {
-		if field(q, 4) == "allocation-key" {
+		if Field(q, 4) == "allocation-key" {
 			offerings++
-			if field(q, 1) != "39845:"+b.Provider+":"+a.Offering || !relayURL(field(q, 2)) || field(q, 3) != "" || field(q, 5) != ad.ID.Hex() {
+			if Field(q, 1) != "39845:"+b.Provider+":"+a.Offering || !relayURL(Field(q, 2)) || Field(q, 3) != "" || Field(q, 5) != ad.ID.Hex() {
 				return b, fmt.Errorf("incorrect exact offering quote")
 			}
 			b.OfferingID = q[5]
-		} else if strings.HasPrefix(field(q, 1), "39842:") {
+		} else if strings.HasPrefix(Field(q, 1), "39842:") {
 			runs++
 			coordinator, _, ok := workflowAddress(q)
 			if !ok || coordinator != ev.PubKey.Hex() {
@@ -130,9 +130,9 @@ func ParseAllocationBinding(ev, ad *nostr.Event, now nostr.Timestamp) (Allocatio
 	system, e3 := f.one("S", 2)
 	cache, e4 := f.one("cache-write", 2)
 	timeout, e5 := f.one("timeout", 2)
-	seconds, ok := uintField(field(timeout, 1))
-	if e1 != nil || e2 != nil || e3 != nil || e4 != nil || e5 != nil || !ok || seconds == 0 || field(job, 1) == "" || field(mode, 2) == "" || !enum(field(mode, 1), "build", "run", "steps") ||
-		!strings.HasPrefix(field(system, 1), "nix:") || !slices.Contains(a.Selectors, system[1]) || !enum(field(cache, 1), "none", "shared") {
+	seconds, ok := UintField(Field(timeout, 1))
+	if e1 != nil || e2 != nil || e3 != nil || e4 != nil || e5 != nil || !ok || seconds == 0 || Field(job, 1) == "" || Field(mode, 2) == "" || !enum(Field(mode, 1), "build", "run", "steps") ||
+		!strings.HasPrefix(Field(system, 1), "nix:") || !slices.Contains(a.Selectors, system[1]) || !enum(Field(cache, 1), "none", "shared") {
 		return b, fmt.Errorf("invalid allocation job, action, system, timeout, or cache policy")
 	}
 	b.Job, b.System = job[1], system[1]
@@ -141,19 +141,19 @@ func ParseAllocationBinding(ev, ad *nostr.Event, now nostr.Timestamp) (Allocatio
 			return b, err
 		}
 	}
-	if (field(f["o"][0], 1) == "pull_request" || len(f["E"]) != 0) && (ev.Content != "" || len(f["secret"]) != 0 || cache[1] != "none" || a.Isolation != "hardware-vm") {
+	if (Field(f["o"][0], 1) == "pull_request" || len(f["E"]) != 0) && (ev.Content != "" || len(f["secret"]) != 0 || cache[1] != "none" || a.Isolation != "hardware-vm") {
 		return b, fmt.Errorf("PR allocation violates isolation, cache, or secret policy")
 	}
 	if len(f["clone"]) == 0 || len(f["result-relay"]) == 0 {
 		return b, fmt.Errorf("allocation requires clone and result destinations")
 	}
 	for _, c := range f["clone"] {
-		if !cloneURL(field(c, 1)) {
+		if !cloneURL(Field(c, 1)) {
 			return b, fmt.Errorf("invalid allocation clone URL")
 		}
 	}
 	for _, r := range f["result-relay"] {
-		if !relayURL(field(r, 1)) {
+		if !relayURL(Field(r, 1)) {
 			return b, fmt.Errorf("invalid result relay")
 		}
 		b.ResultRelays = append(b.ResultRelays, r[1])
@@ -167,7 +167,7 @@ func ParseAllocationBinding(ev, ad *nostr.Event, now nostr.Timestamp) (Allocatio
 		sender, e1 := f.one("sender", 2)
 		recipient, e2 := f.one("recipient", 2)
 		enc, e3 := f.one("encryption", 2)
-		if e1 != nil || e2 != nil || e3 != nil || !pubkey(field(sender, 1)) || field(recipient, 1) != a.Recipient || field(enc, 1) != "nip44-v2" || len(f["secret"]) == 0 {
+		if e1 != nil || e2 != nil || e3 != nil || !pubkey(Field(sender, 1)) || Field(recipient, 1) != a.Recipient || Field(enc, 1) != "nip44-v2" || len(f["secret"]) == 0 {
 			return b, fmt.Errorf("invalid allocation encryption binding")
 		}
 	}
@@ -188,7 +188,7 @@ func ParseAllocationCancellation(ev, ad *nostr.Event) (AllocationBinding, []byte
 	e, e1 := f.one("e", 2)
 	p, e2 := f.one("p", 2)
 	var embedded nostr.Event
-	if e1 != nil || e2 != nil || json.Unmarshal([]byte(ev.Content), &embedded) != nil || embedded.PubKey != ev.PubKey || embedded.ID.Hex() != field(e, 1) || embedded.CreatedAt > ev.CreatedAt {
+	if e1 != nil || e2 != nil || json.Unmarshal([]byte(ev.Content), &embedded) != nil || embedded.PubKey != ev.PubKey || embedded.ID.Hex() != Field(e, 1) || embedded.CreatedAt > ev.CreatedAt {
 		return AllocationBinding{}, nil, fmt.Errorf("allocation cancellation does not match signed proof")
 	}
 	b, err := ParseAllocationBinding(&embedded, ad, embedded.CreatedAt)
@@ -205,27 +205,27 @@ func validateExecutionCommon(f fields) error {
 	if len(f["a"]) == 0 || len(f["c"]) == 0 {
 		return fmt.Errorf("missing execution repository or commit")
 	}
-	if !repo(field(f["a"][0], 1)) {
+	if !repo(Field(f["a"][0], 1)) {
 		return fmt.Errorf("invalid primary execution repository")
 	}
 	for _, a := range f["a"] {
-		if !repo(field(a, 1)) && !strings.HasPrefix(field(a, 1), "30063:") {
+		if !repo(Field(a, 1)) && !strings.HasPrefix(Field(a, 1), "30063:") {
 			return fmt.Errorf("invalid execution repository")
 		}
 	}
 	for _, c := range f["c"] {
-		if !lowerHex(field(c, 1), 20) && !lowerHex(field(c, 1), 32) {
+		if !lowerHex(Field(c, 1), 20) && !lowerHex(Field(c, 1), 32) {
 			return fmt.Errorf("invalid execution commit")
 		}
 	}
 	w, e1 := f.one("w", 3)
 	o, e2 := f.one("o", 2)
-	if e1 != nil || e2 != nil || !relative(field(w, 1)) || !lowerHex(field(w, 2), 32) || !enum(field(o, 1), "push", "pull_request", "manual", "issues", "release", "schedule") {
+	if e1 != nil || e2 != nil || !relative(Field(w, 1)) || !lowerHex(Field(w, 2), 32) || !enum(Field(o, 1), "push", "pull_request", "manual", "issues", "release", "schedule") {
 		return fmt.Errorf("invalid workflow trigger context")
 	}
 	if o[1] == "push" {
 		r, err := f.one("r", 2)
-		if err != nil || !gitRef(field(r, 1)) {
+		if err != nil || !gitRef(Field(r, 1)) {
 			return fmt.Errorf("invalid push ref")
 		}
 	}
@@ -254,8 +254,8 @@ func validatePR(f fields) error {
 	}
 	parents := 0
 	for _, t := range f["p"] {
-		if field(t, 3) != "job-provider" {
-			if !pubkey(field(t, 1)) {
+		if Field(t, 3) != "job-provider" {
+			if !pubkey(Field(t, 1)) {
 				return fmt.Errorf("invalid PR parent pubkey")
 			}
 			parents++
@@ -269,8 +269,8 @@ func validatePR(f fields) error {
 
 func prParent(f fields) string {
 	for _, t := range f["p"] {
-		if field(t, 3) != "job-provider" {
-			return field(t, 1)
+		if Field(t, 3) != "job-provider" {
+			return Field(t, 1)
 		}
 	}
 	return ""
@@ -300,19 +300,19 @@ func ParseJobBinding(ev, allocation *nostr.Event, now nostr.Timestamp) (JobBindi
 	out.Workflow, out.WorkflowSHA256 = f["w"][0][1], f["w"][0][2]
 	var runQuote, allocationQuote nostr.Tag
 	for _, q := range f["q"] {
-		if strings.HasPrefix(field(q, 1), "39842:") {
+		if strings.HasPrefix(Field(q, 1), "39842:") {
 			if runQuote != nil {
 				return out, fmt.Errorf("duplicate workflow quote")
 			}
 			runQuote = q
 		}
-		if field(q, 4) == "job-allocation" {
+		if Field(q, 4) == "job-allocation" {
 			if allocationQuote != nil {
 				return out, fmt.Errorf("duplicate allocation quote")
 			}
 			allocationQuote = q
 		}
-		if field(q, 4) == "service-request" {
+		if Field(q, 4) == "service-request" {
 			return out, fmt.Errorf("job carries a standing service quote")
 		}
 	}
@@ -325,7 +325,7 @@ func ParseJobBinding(ev, allocation *nostr.Event, now nostr.Timestamp) (JobBindi
 		return out, fmt.Errorf("allocated job lacks its allocation quote")
 	}
 	if allocationQuote != nil {
-		if allocation == nil || field(allocationQuote, 1) != allocation.ID.Hex() || field(allocationQuote, 3) != coordinator || allocation.PubKey.Hex() != coordinator || allocation.CreatedAt > ev.CreatedAt || !relayURL(field(allocationQuote, 2)) {
+		if allocation == nil || Field(allocationQuote, 1) != allocation.ID.Hex() || Field(allocationQuote, 3) != coordinator || allocation.PubKey.Hex() != coordinator || allocation.CreatedAt > ev.CreatedAt || !relayURL(Field(allocationQuote, 2)) {
 			return out, fmt.Errorf("job allocation quote mismatch")
 		}
 		a, err := envelope(allocation)
@@ -334,12 +334,12 @@ func ParseJobBinding(ev, allocation *nostr.Event, now nostr.Timestamp) (JobBindi
 		}
 		foundProvider, sameRun := false, false
 		for _, p := range a["p"] {
-			if field(p, 3) == "job-provider" && field(p, 1) == ev.PubKey.Hex() {
+			if Field(p, 3) == "job-provider" && Field(p, 1) == ev.PubKey.Hex() {
 				foundProvider = true
 			}
 		}
 		for _, q := range a["q"] {
-			if field(q, 1) == runQuote[1] {
+			if Field(q, 1) == runQuote[1] {
 				sameRun = true
 			}
 		}
@@ -348,15 +348,15 @@ func ParseJobBinding(ev, allocation *nostr.Event, now nostr.Timestamp) (JobBindi
 				return out, fmt.Errorf("job %s binding mismatch", name)
 			}
 			for i, t := range f[name] {
-				matching := field(t, 1) == field(a[name][i], 1)
+				matching := Field(t, 1) == Field(a[name][i], 1)
 				if name == "w" || name == "a" || name == "issue" || name == "release" {
-					matching = matching && field(t, 2) == field(a[name][i], 2)
+					matching = matching && Field(t, 2) == Field(a[name][i], 2)
 				}
-				if (name == "a" && strings.HasPrefix(field(t, 1), "30063:")) || name == "issue" || name == "release" {
-					matching = matching && field(t, 3) == field(a[name][i], 3)
+				if (name == "a" && strings.HasPrefix(Field(t, 1), "30063:")) || name == "issue" || name == "release" {
+					matching = matching && Field(t, 3) == Field(a[name][i], 3)
 				}
 				if name == "issue" {
-					matching = matching && field(t, 4) == field(a[name][i], 4)
+					matching = matching && Field(t, 4) == Field(a[name][i], 4)
 				}
 				if !matching {
 					return out, fmt.Errorf("job %s binding mismatch", name)
@@ -374,7 +374,7 @@ func ParseJobBinding(ev, allocation *nostr.Event, now nostr.Timestamp) (JobBindi
 	}
 	if len(f["started_at"]) != 0 {
 		t, err := f.one("started_at", 2)
-		started, ok := uintField(field(t, 1))
+		started, ok := UintField(Field(t, 1))
 		if err != nil || !ok || started > uint64(ev.CreatedAt) || (allocationQuote != nil && started < uint64(allocation.CreatedAt)) {
 			return out, fmt.Errorf("invalid job started_at")
 		}
@@ -395,12 +395,12 @@ func ParseJobBinding(ev, allocation *nostr.Event, now nostr.Timestamp) (JobBindi
 			return out, err
 		}
 		c, err := f.one("conclusion", 2)
-		if err != nil || !conclusion(field(c, 1)) {
+		if err != nil || !conclusion(Field(c, 1)) {
 			return out, fmt.Errorf("invalid job conclusion")
 		}
 		if len(f["skip-reason"]) != 0 {
 			tag, err := f.one("skip-reason", 2)
-			if err != nil || field(tag, 1) != "condition" || c[1] != "skipped" || allocationQuote != nil || ev.PubKey.Hex() != out.Coordinator ||
+			if err != nil || Field(tag, 1) != "condition" || c[1] != "skipped" || allocationQuote != nil || ev.PubKey.Hex() != out.Coordinator ||
 				len(f["started_at"])+len(f["step"])+len(f["exit_code"])+len(f["artifact"])+len(f["artifacts"])+len(f["output"]) != 0 {
 				return out, fmt.Errorf("invalid condition skip diagnostic")
 			}
