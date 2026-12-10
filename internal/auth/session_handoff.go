@@ -72,10 +72,10 @@ func NewSessionHandoffHandler(authService *Service) *SessionHandoffHandler {
 }
 
 func (h *SessionHandoffHandler) RegisterRoutes(mux *http.ServeMux) {
-	mux.HandleFunc("/auth/session/nip46/bind", corsMethodGuard(http.MethodPost, h.writeJSON, h.handleNIP46Bind))
-	mux.HandleFunc("/auth/session/nip46/status", corsMethodGuard(http.MethodGet, h.writeJSON, h.handleNIP46Status))
-	mux.HandleFunc("/auth/session/nip46/exchange", corsMethodGuard(http.MethodPost, h.writeJSON, h.handleNIP46Exchange))
-	mux.HandleFunc("/auth/session/handoff/consume", corsMethodGuard(http.MethodGet, h.writeJSON, h.handleConsume))
+	mux.HandleFunc("/auth/session/nip46/bind", corsMethodGuard(http.MethodPost, h.handleNIP46Bind))
+	mux.HandleFunc("/auth/session/nip46/status", corsMethodGuard(http.MethodGet, h.handleNIP46Status))
+	mux.HandleFunc("/auth/session/nip46/exchange", corsMethodGuard(http.MethodPost, h.handleNIP46Exchange))
+	mux.HandleFunc("/auth/session/handoff/consume", corsMethodGuard(http.MethodGet, h.handleConsume))
 }
 
 func normalizeRedirectURI(raw string) (string, error) {
@@ -326,12 +326,12 @@ func (h *SessionHandoffHandler) handleNIP46Bind(w http.ResponseWriter, r *http.R
 	var req ChallengeRequest
 	decoder := json.NewDecoder(r.Body)
 	if err := decoder.Decode(&req); err != nil {
-		h.writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json"})
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json"})
 		return
 	}
 	var trailing any
 	if err := decoder.Decode(&trailing); !errors.Is(err, io.EOF) {
-		h.writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json"})
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json"})
 		return
 	}
 	binding, err := h.authService.mintNIP46Binding(req.RedirectURI)
@@ -340,12 +340,12 @@ func (h *SessionHandoffHandler) handleNIP46Bind(w http.ResponseWriter, r *http.R
 		if errors.Is(err, ErrInvalidRedirectURI) {
 			status = http.StatusBadRequest
 		}
-		h.writeJSON(w, status, map[string]string{"error": err.Error()})
+		writeJSON(w, status, map[string]string{"error": err.Error()})
 		return
 	}
 	h.setNIP46BindingCookie(w, binding)
 	w.Header().Set("Cache-Control", "no-store")
-	h.writeJSON(w, http.StatusOK, map[string]string{
+	writeJSON(w, http.StatusOK, map[string]string{
 		"redirect_uri": binding.RedirectURI,
 		"expires_at":   binding.ExpiresAt.Format(time.RFC3339),
 	})
@@ -355,20 +355,20 @@ func (h *SessionHandoffHandler) handleNIP46Status(w http.ResponseWriter, r *http
 	w.Header().Set("Cache-Control", "no-store")
 	token := r.URL.Query().Get("session")
 	if token == "" || len(token) > 256 {
-		h.writeJSON(w, http.StatusBadRequest, map[string]string{"error": "session parameter required"})
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "session parameter required"})
 		return
 	}
 	sess, err := h.authService.store.GetNIP46Session(r.Context(), token)
 	if errors.Is(err, sql.ErrNoRows) {
-		h.writeJSON(w, http.StatusNotFound, map[string]string{"error": "session not found"})
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "session not found"})
 		return
 	}
 	if err != nil {
-		h.writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "internal error"})
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "internal error"})
 		return
 	}
 	if !sess.ExpiresAt.After(time.Now().UTC()) && sess.State == "pending" {
-		h.writeJSON(w, http.StatusOK, map[string]string{"status": "error", "error": "session expired"})
+		writeJSON(w, http.StatusOK, map[string]string{"status": "error", "error": "session expired"})
 		return
 	}
 	response := map[string]any{"status": sess.State}
@@ -390,7 +390,7 @@ func (h *SessionHandoffHandler) handleNIP46Status(w http.ResponseWriter, r *http
 	case "error":
 		response["error"] = sess.Error
 	}
-	h.writeJSON(w, http.StatusOK, response)
+	writeJSON(w, http.StatusOK, response)
 }
 
 func (h *SessionHandoffHandler) handleNIP46Exchange(w http.ResponseWriter, r *http.Request) {
@@ -400,22 +400,22 @@ func (h *SessionHandoffHandler) handleNIP46Exchange(w http.ResponseWriter, r *ht
 	}
 	decoder := json.NewDecoder(r.Body)
 	if err := decoder.Decode(&req); err != nil {
-		h.writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json"})
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json"})
 		return
 	}
 	var trailing any
 	if err := decoder.Decode(&trailing); !errors.Is(err, io.EOF) {
-		h.writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json"})
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json"})
 		return
 	}
 	handoff, err := h.authService.exchangeNIP46Session(r, req.SessionToken)
 	if err != nil {
-		h.writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "invalid or expired session"})
+		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "invalid or expired session"})
 		return
 	}
 	h.setBindingCookie(w, handoff)
 	w.Header().Set("Cache-Control", "no-store")
-	h.writeJSON(w, http.StatusOK, map[string]string{
+	writeJSON(w, http.StatusOK, map[string]string{
 		"handoff_url": handoff.URL,
 		"expires_at":  handoff.ExpiresAt.Format(time.RFC3339),
 	})
@@ -424,12 +424,12 @@ func (h *SessionHandoffHandler) handleNIP46Exchange(w http.ResponseWriter, r *ht
 func (h *SessionHandoffHandler) handleConsume(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	if r.Header.Get("X-Grasp-Internal-Handoff") != "1" {
-		h.writeJSON(w, http.StatusNotFound, map[string]string{"error": "not found"})
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "not found"})
 		return
 	}
 	cookie, err := r.Cookie(handoffBindingCookie)
 	if err != nil {
-		h.writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "invalid session handoff"})
+		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "invalid session handoff"})
 		return
 	}
 	record, err := h.authService.consumeSessionHandoff(
@@ -438,7 +438,7 @@ func (h *SessionHandoffHandler) handleConsume(w http.ResponseWriter, r *http.Req
 		r.Header.Get("X-Grasp-Handoff-Audience"),
 	)
 	if err != nil {
-		h.writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "invalid session handoff"})
+		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "invalid session handoff"})
 		return
 	}
 	w.Header().Set("X-Grasp-Auth-User", record.GiteaUser)
@@ -472,10 +472,4 @@ func (h *SessionHandoffHandler) setBindingCookie(w http.ResponseWriter, handoff 
 		Expires:  handoff.ExpiresAt,
 		MaxAge:   int(time.Until(handoff.ExpiresAt).Seconds()),
 	})
-}
-
-func (h *SessionHandoffHandler) writeJSON(w http.ResponseWriter, status int, payload any) {
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(status)
-	_ = json.NewEncoder(w).Encode(payload)
 }

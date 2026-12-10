@@ -109,8 +109,8 @@ func (h *NIP46Handler) SetActorEventBackfiller(backfiller ActorEventBackfiller) 
 
 // RegisterRoutes adds the NIP-46 auth routes to the given mux.
 func (h *NIP46Handler) RegisterRoutes(mux *http.ServeMux) {
-	mux.HandleFunc("/auth/nip46/init", h.methodGuard(http.MethodPost, h.handleInit))
-	mux.HandleFunc("/auth/nip46/status", h.methodGuard(http.MethodGet, h.handleStatus))
+	mux.HandleFunc("/auth/nip46/init", corsMethodGuard(http.MethodPost, h.handleInit))
+	mux.HandleFunc("/auth/nip46/status", corsMethodGuard(http.MethodGet, h.handleStatus))
 }
 
 // nip46InitRequest is the JSON body for POST /auth/nip46/init.
@@ -142,24 +142,24 @@ func (h *NIP46Handler) handleInit(w http.ResponseWriter, r *http.Request) {
 	r.Body = http.MaxBytesReader(w, r.Body, nip46MaxInitBodyBytes)
 	var req nip46InitRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		h.writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json"})
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json"})
 		return
 	}
 
 	if req.BunkerURI == "" {
-		h.writeJSON(w, http.StatusBadRequest, map[string]string{"error": "bunker_uri is required"})
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "bunker_uri is required"})
 		return
 	}
 
 	// Validate bunker URI format.
 	bunkerPubkey, err := parseBunkerURI(req.BunkerURI)
 	if err != nil {
-		h.writeJSON(w, http.StatusBadRequest, map[string]string{"error": fmt.Sprintf("invalid bunker_uri: %v", err)})
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": fmt.Sprintf("invalid bunker_uri: %v", err)})
 		return
 	}
 
 	if !h.admitInit(h.clientIP(r), time.Now().UTC()) {
-		h.writeJSON(w, http.StatusTooManyRequests, map[string]string{"error": "too many NIP-46 initialization requests"})
+		writeJSON(w, http.StatusTooManyRequests, map[string]string{"error": "too many NIP-46 initialization requests"})
 		return
 	}
 	releaseFlow := true
@@ -173,7 +173,7 @@ func (h *NIP46Handler) handleInit(w http.ResponseWriter, r *http.Request) {
 	token, err := generateSessionToken()
 	if err != nil {
 		h.logger.Error("generate session token failed", "error", err)
-		h.writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "internal error"})
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "internal error"})
 		return
 	}
 
@@ -190,7 +190,7 @@ func (h *NIP46Handler) handleInit(w http.ResponseWriter, r *http.Request) {
 
 	if err := h.store.CreateNIP46Session(r.Context(), sess); err != nil {
 		h.logger.Error("create NIP-46 session failed", "error", err)
-		h.writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "internal error"})
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "internal error"})
 		return
 	}
 
@@ -205,7 +205,7 @@ func (h *NIP46Handler) handleInit(w http.ResponseWriter, r *http.Request) {
 	}()
 
 	pollURL := h.publicURL + "/auth/nip46/status?session=" + url.QueryEscape(token)
-	h.writeJSON(w, http.StatusOK, nip46InitResponse{
+	writeJSON(w, http.StatusOK, nip46InitResponse{
 		SessionToken: token,
 		PollURL:      pollURL,
 		ExpiresAt:    sess.ExpiresAt.Format(time.RFC3339),
@@ -297,24 +297,24 @@ func (h *NIP46Handler) clientIP(r *http.Request) string { return h.clients.IP(r)
 func (h *NIP46Handler) handleStatus(w http.ResponseWriter, r *http.Request) {
 	token := r.URL.Query().Get("session")
 	if token == "" {
-		h.writeJSON(w, http.StatusBadRequest, map[string]string{"error": "session parameter required"})
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "session parameter required"})
 		return
 	}
 
 	sess, err := h.store.GetNIP46Session(r.Context(), token)
 	if err == sql.ErrNoRows {
-		h.writeJSON(w, http.StatusNotFound, map[string]string{"error": "session not found"})
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "session not found"})
 		return
 	}
 	if err != nil {
 		h.logger.Error("get NIP-46 session failed", "error", err)
-		h.writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "internal error"})
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "internal error"})
 		return
 	}
 
 	// Check if session has expired.
 	if time.Now().UTC().After(sess.ExpiresAt) && sess.State == "pending" {
-		h.writeJSON(w, http.StatusOK, nip46StatusResponse{
+		writeJSON(w, http.StatusOK, nip46StatusResponse{
 			Status: "error",
 			Error:  "session expired",
 		})
@@ -341,7 +341,7 @@ func (h *NIP46Handler) handleStatus(w http.ResponseWriter, r *http.Request) {
 		resp.Error = sess.Error
 	}
 
-	h.writeJSON(w, http.StatusOK, resp)
+	writeJSON(w, http.StatusOK, resp)
 }
 
 // runBunkerFlow runs the NIP-46 bunker connection in a goroutine.
@@ -432,14 +432,4 @@ func generateSessionToken() (string, error) {
 		return "", err
 	}
 	return hex.EncodeToString(b), nil
-}
-
-func (h *NIP46Handler) methodGuard(expected string, next http.HandlerFunc) http.HandlerFunc {
-	return corsMethodGuard(expected, h.writeJSON, next)
-}
-
-func (h *NIP46Handler) writeJSON(w http.ResponseWriter, status int, payload any) {
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(status)
-	_ = json.NewEncoder(w).Encode(payload)
 }

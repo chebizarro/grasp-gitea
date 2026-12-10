@@ -43,8 +43,8 @@ func NewNIP55Handler(
 
 // RegisterRoutes adds the NIP-55 auth routes to the given mux.
 func (h *NIP55Handler) RegisterRoutes(mux *http.ServeMux) {
-	mux.HandleFunc("/auth/nip55/challenge", h.methodGuard(http.MethodGet, h.handleChallenge))
-	mux.HandleFunc("/auth/nip55/callback", h.methodGuard(http.MethodPost, h.handleCallback))
+	mux.HandleFunc("/auth/nip55/challenge", corsMethodGuard(http.MethodGet, h.handleChallenge))
+	mux.HandleFunc("/auth/nip55/callback", corsMethodGuard(http.MethodPost, h.handleCallback))
 }
 
 // nip55ChallengeResponse is the JSON response for GET /auth/nip55/challenge.
@@ -78,11 +78,11 @@ func (h *NIP55Handler) handleChallenge(w http.ResponseWriter, r *http.Request) {
 	}, "/auth/nip55/callback")
 	if err != nil {
 		if errors.Is(err, ErrInvalidRedirectURI) {
-			h.writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 			return
 		}
 		h.logger.Error("issue NIP-55 challenge failed", "error", err)
-		h.writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to issue challenge"})
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to issue challenge"})
 		return
 	}
 
@@ -102,7 +102,7 @@ func (h *NIP55Handler) handleChallenge(w http.ResponseWriter, r *http.Request) {
 	})
 	if err != nil {
 		h.logger.Error("marshal NIP-55 challenge failed", "error", err)
-		h.writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to issue challenge"})
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to issue challenge"})
 		return
 	}
 	challengePayload := url.QueryEscape(string(payloadJSON))
@@ -110,7 +110,7 @@ func (h *NIP55Handler) handleChallenge(w http.ResponseWriter, r *http.Request) {
 	signerURI := fmt.Sprintf("nostrsigner:%s?type=sign_event&callbackUrl=%s",
 		challengePayload, url.QueryEscape(callbackURL))
 
-	h.writeJSON(w, http.StatusOK, nip55ChallengeResponse{
+	writeJSON(w, http.StatusOK, nip55ChallengeResponse{
 		Nonce:          challenge.Nonce,
 		NostrSignerURI: signerURI,
 		CallbackURL:    callbackURL,
@@ -126,13 +126,13 @@ func (h *NIP55Handler) handleCallback(w http.ResponseWriter, r *http.Request) {
 	var req nip55CallbackRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		metrics.IncNIP55VerifyFailure()
-		h.writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json"})
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json"})
 		return
 	}
 
 	if req.SignedEvent == nil {
 		metrics.IncNIP55VerifyFailure()
-		h.writeJSON(w, http.StatusBadRequest, map[string]string{"error": "signed_event is required"})
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "signed_event is required"})
 		return
 	}
 
@@ -142,7 +142,7 @@ func (h *NIP55Handler) handleCallback(w http.ResponseWriter, r *http.Request) {
 	if _, err := h.authService.VerifyNIP98(ev, http.MethodPost, h.authService.publicURL+"/auth/nip55/callback"); err != nil {
 		metrics.IncNIP55VerifyFailure()
 		h.logger.Warn("NIP-55 callback: NIP-98 verification failed", "error", err)
-		h.writeJSON(w, http.StatusUnauthorized, map[string]string{"error": err.Error()})
+		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": err.Error()})
 		return
 	}
 
@@ -150,7 +150,7 @@ func (h *NIP55Handler) handleCallback(w http.ResponseWriter, r *http.Request) {
 	nonce := tagValue(ev.Tags, "nonce")
 	if nonce == "" {
 		metrics.IncNIP55VerifyFailure()
-		h.writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "missing nonce tag"})
+		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "missing nonce tag"})
 		return
 	}
 
@@ -158,7 +158,7 @@ func (h *NIP55Handler) handleCallback(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		metrics.IncNIP55VerifyFailure()
 		h.logger.Warn("NIP-55 callback: challenge validation failed", "nonce", nonce, "error", err)
-		h.writeJSON(w, http.StatusUnauthorized, map[string]string{"error": err.Error()})
+		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": err.Error()})
 		return
 	}
 
@@ -166,7 +166,7 @@ func (h *NIP55Handler) handleCallback(w http.ResponseWriter, r *http.Request) {
 	if err := h.authService.ConsumeChallenge(r.Context(), nonce); err != nil {
 		metrics.IncNIP55VerifyFailure()
 		h.logger.Error("NIP-55 callback: consume challenge failed", "nonce", nonce, "error", err)
-		h.writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to consume challenge"})
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to consume challenge"})
 		return
 	}
 
@@ -175,26 +175,16 @@ func (h *NIP55Handler) handleCallback(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		metrics.IncNIP55VerifyFailure()
 		h.logger.Error("NIP-55 callback: identity resolution failed", "pubkey", ev.PubKey.Hex(), "error", err)
-		h.writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to resolve identity"})
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to resolve identity"})
 		return
 	}
 
 	metrics.IncNIP55VerifySuccess()
 	h.logger.Info("NIP-55 login verified", "pubkey", ev.PubKey.Hex(), "gitea_user", identity.GiteaUser)
 
-	h.writeJSON(w, http.StatusOK, nip55CallbackResponse{
+	writeJSON(w, http.StatusOK, nip55CallbackResponse{
 		OK:          true,
 		Identity:    identity,
 		RedirectURI: challenge.RedirectURI,
 	})
-}
-
-func (h *NIP55Handler) methodGuard(expected string, next http.HandlerFunc) http.HandlerFunc {
-	return corsMethodGuard(expected, h.writeJSON, next)
-}
-
-func (h *NIP55Handler) writeJSON(w http.ResponseWriter, status int, payload any) {
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(status)
-	_ = json.NewEncoder(w).Encode(payload)
 }

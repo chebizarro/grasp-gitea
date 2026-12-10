@@ -43,8 +43,8 @@ func NewNIP07Handler(
 
 // RegisterRoutes adds the NIP-07 auth routes to the given mux.
 func (h *NIP07Handler) RegisterRoutes(mux *http.ServeMux) {
-	mux.HandleFunc("/auth/nip07/challenge", h.methodGuard(http.MethodPost, h.handleChallenge))
-	mux.HandleFunc("/auth/nip07/verify", h.methodGuard(http.MethodPost, h.handleVerify))
+	mux.HandleFunc("/auth/nip07/challenge", corsMethodGuard(http.MethodPost, h.handleChallenge))
+	mux.HandleFunc("/auth/nip07/verify", corsMethodGuard(http.MethodPost, h.handleVerify))
 	h.sessionHandoff.RegisterRoutes(mux)
 }
 
@@ -56,7 +56,7 @@ func (h *NIP07Handler) handleChallenge(w http.ResponseWriter, r *http.Request) {
 	var req ChallengeRequest
 	if r.ContentLength > 0 {
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-			h.writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json"})
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json"})
 			return
 		}
 	}
@@ -64,15 +64,15 @@ func (h *NIP07Handler) handleChallenge(w http.ResponseWriter, r *http.Request) {
 	resp, err := h.authService.IssueChallenge(r.Context(), req)
 	if err != nil {
 		if errors.Is(err, ErrInvalidRedirectURI) {
-			h.writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 			return
 		}
 		h.logger.Error("issue challenge failed", "error", err)
-		h.writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to issue challenge"})
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to issue challenge"})
 		return
 	}
 
-	h.writeJSON(w, http.StatusOK, resp)
+	writeJSON(w, http.StatusOK, resp)
 }
 
 // handleVerify validates a signed NIP-98 login proof.
@@ -83,13 +83,13 @@ func (h *NIP07Handler) handleVerify(w http.ResponseWriter, r *http.Request) {
 	var req verifyRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		metrics.IncAuthVerifyFailure()
-		h.writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json"})
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json"})
 		return
 	}
 
 	if req.SignedEvent == nil {
 		metrics.IncAuthVerifyFailure()
-		h.writeJSON(w, http.StatusBadRequest, map[string]string{"error": "signed_event is required"})
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "signed_event is required"})
 		return
 	}
 
@@ -99,7 +99,7 @@ func (h *NIP07Handler) handleVerify(w http.ResponseWriter, r *http.Request) {
 	if _, err := h.authService.VerifyNIP98(ev, http.MethodPost, h.authService.publicURL+"/auth/nip07/verify"); err != nil {
 		metrics.IncAuthVerifyFailure()
 		h.logger.Warn("NIP-98 verification failed", "error", err, "pubkey", ev.PubKey.Hex())
-		h.writeJSON(w, http.StatusUnauthorized, map[string]string{"error": err.Error()})
+		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": err.Error()})
 		return
 	}
 
@@ -107,7 +107,7 @@ func (h *NIP07Handler) handleVerify(w http.ResponseWriter, r *http.Request) {
 	nonce := tagValue(ev.Tags, "nonce")
 	if nonce == "" {
 		metrics.IncAuthVerifyFailure()
-		h.writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "missing nonce tag"})
+		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "missing nonce tag"})
 		return
 	}
 
@@ -116,7 +116,7 @@ func (h *NIP07Handler) handleVerify(w http.ResponseWriter, r *http.Request) {
 		// ValidateChallenge already increments replay metric if needed.
 		metrics.IncAuthVerifyFailure()
 		h.logger.Warn("challenge validation failed", "nonce", nonce, "error", err)
-		h.writeJSON(w, http.StatusUnauthorized, map[string]string{"error": err.Error()})
+		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": err.Error()})
 		return
 	}
 
@@ -124,7 +124,7 @@ func (h *NIP07Handler) handleVerify(w http.ResponseWriter, r *http.Request) {
 	if err := h.authService.ConsumeChallenge(r.Context(), nonce); err != nil {
 		metrics.IncAuthVerifyFailure()
 		h.logger.Error("consume challenge failed", "nonce", nonce, "error", err)
-		h.writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to consume challenge"})
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to consume challenge"})
 		return
 	}
 
@@ -133,7 +133,7 @@ func (h *NIP07Handler) handleVerify(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		metrics.IncAuthVerifyFailure()
 		h.logger.Error("identity resolution failed", "pubkey", ev.PubKey.Hex(), "error", err)
-		h.writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to resolve identity"})
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to resolve identity"})
 		return
 	}
 
@@ -141,7 +141,7 @@ func (h *NIP07Handler) handleVerify(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		metrics.IncAuthVerifyFailure()
 		h.logger.Error("session handoff creation failed", "pubkey", ev.PubKey.Hex(), "error", err)
-		h.writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "failed to establish login session"})
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "failed to establish login session"})
 		return
 	}
 	h.sessionHandoff.setBindingCookie(w, handoff)
@@ -159,7 +159,7 @@ func (h *NIP07Handler) handleVerify(w http.ResponseWriter, r *http.Request) {
 		HandoffURL:       handoff.URL,
 		HandoffExpiresAt: handoff.ExpiresAt,
 	}
-	h.writeJSON(w, http.StatusOK, resp)
+	writeJSON(w, http.StatusOK, resp)
 }
 
 // verifyRequest is the JSON body for POST /auth/nip07/verify.
@@ -184,14 +184,4 @@ func tagValue(tags nostr.Tags, key string) string {
 		}
 	}
 	return ""
-}
-
-func (h *NIP07Handler) methodGuard(expected string, next http.HandlerFunc) http.HandlerFunc {
-	return corsMethodGuard(expected, h.writeJSON, next)
-}
-
-func (h *NIP07Handler) writeJSON(w http.ResponseWriter, status int, payload any) {
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(status)
-	_ = json.NewEncoder(w).Encode(payload)
 }
