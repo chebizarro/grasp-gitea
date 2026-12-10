@@ -133,8 +133,8 @@ func (c *Coordinator) HandleAccepted(ctx context.Context, ev nostr.Event, coordi
 				}
 			}
 		}
-	case nostr.KindRepositoryState, nostr.KindPatch, nostr.KindGitPullRequest, nostr.KindGitPullRequestUpdate, nostr.KindIssue, nostr.KindStatusOpen, nostr.KindStatusApplied, nostr.KindStatusClosed, 30063:
-		if (ev.Kind == nostr.KindIssue || ev.Kind == nostr.KindStatusOpen || ev.Kind == nostr.KindStatusApplied || ev.Kind == nostr.KindStatusClosed || ev.Kind == 30063) && c.WakeBackend == nil {
+	case nostr.KindRepositoryState, nostr.KindPatch, nostr.KindGitPullRequest, nostr.KindGitPullRequestUpdate, nostr.KindIssue, nostr.KindStatusOpen, nostr.KindStatusApplied, nostr.KindStatusClosed, nostr.KindReleaseArtifactSets:
+		if (ev.Kind == nostr.KindIssue || ev.Kind == nostr.KindStatusOpen || ev.Kind == nostr.KindStatusApplied || ev.Kind == nostr.KindStatusClosed || ev.Kind == nostr.KindReleaseArtifactSets) && c.WakeBackend == nil {
 			return nil
 		}
 		if nostrverify.ValidateEventIDAndSignature(&ev) != nil {
@@ -144,7 +144,7 @@ func (c *Coordinator) HandleAccepted(ctx context.Context, ev nostr.Event, coordi
 		if err != nil || !scope.Eligible {
 			return err
 		}
-		if (ev.Kind == nostr.KindRepositoryState || ev.Kind == 30063) && !scope.Maintainers[ev.PubKey.Hex()] {
+		if (ev.Kind == nostr.KindRepositoryState || ev.Kind == nostr.KindReleaseArtifactSets) && !scope.Maintainers[ev.PubKey.Hex()] {
 			return nil
 		}
 		return c.queue(ctx, Trigger{Event: ev, Coordinate: coordinate, Provenance: provenance})
