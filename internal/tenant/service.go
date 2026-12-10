@@ -656,14 +656,14 @@ func (s *Service) reconcileLocked(ctx context.Context, host string, forceSCIM bo
 	}
 	grantEnabled := s.worker && orgValid && teamPolicyValid && !scimConflict && t.State == store.TenantStateActive && t.Policy == store.TenantPolicySharedRead
 	for id, m := range desired {
+		ok, e := s.setAccess(ctx, t, m, store.TenantAccessPolicyRemoved, false, true, now)
+		if e != nil {
+			return e
+		}
+		if !ok {
+			return ErrConflict
+		}
 		if grantEnabled {
-			ok, e := s.setAccess(ctx, t, m, store.TenantAccessPolicyRemoved, false, true, now)
-			if e != nil {
-				return e
-			}
-			if !ok {
-				return ErrConflict
-			}
 			if _, present := actualByID[id]; !present {
 				if e := s.gitea.AddTeamMember(ctx, t.ReaderTeamID, m.GiteaUser); e != nil {
 					return s.recordError(ctx, t, e)
@@ -677,14 +677,6 @@ func (s *Service) reconcileLocked(ctx context.Context, host string, forceSCIM bo
 				_ = s.gitea.RemoveTeamMember(ctx, t.ReaderTeamID, m.GiteaUser)
 				return ErrConflict
 			}
-		} else {
-			ok, e := s.setAccess(ctx, t, m, store.TenantAccessPolicyRemoved, false, true, now)
-			if e != nil {
-				return e
-			}
-			if !ok {
-				return ErrConflict
-			}
 		}
 	}
 	for id, m := range observed {
@@ -696,7 +688,7 @@ func (s *Service) reconcileLocked(ctx context.Context, host string, forceSCIM bo
 		}
 		state, orphaned := store.TenantAccessRevoked, true
 		if scimEnabled {
-			state, orphaned = store.TenantAccessPolicyRemoved, true
+			state = store.TenantAccessPolicyRemoved
 		}
 		ok, e := s.setAccess(ctx, t, m, state, false, orphaned, now)
 		if e != nil {
@@ -727,7 +719,6 @@ func (s *Service) reconcileLocked(ctx context.Context, host string, forceSCIM bo
 		orphaned := true
 		if _, eligible := desired[id]; eligible || scimEnabled {
 			state = store.TenantAccessPolicyRemoved
-			orphaned = true
 		}
 		ok, e := s.setAccess(ctx, t, m, state, false, orphaned, now)
 		if e != nil {
@@ -744,9 +735,6 @@ func (s *Service) reconcileLocked(ctx context.Context, host string, forceSCIM bo
 		return s.recordError(ctx, t, fmt.Errorf("tenant organization identity, marker, or visibility drift"))
 	}
 	if !teamPolicyValid {
-		if teamErr != nil {
-			return s.recordError(ctx, t, teamErr)
-		}
 		return s.recordError(ctx, t, fmt.Errorf("tenant reader team identity or unit policy drift"))
 	}
 	if err := s.reconcilePackageAllocations(ctx, host); err != nil {
