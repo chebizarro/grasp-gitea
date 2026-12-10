@@ -664,7 +664,7 @@ func (r *Reflector) createReflectedPR(ctx context.Context, mapping store.Mapping
 }
 
 func (r *Reflector) reflectPRUpdate(ctx context.Context, mapping store.Mapping, ev *nostr.Event) (bool, error) {
-	rootID := prUpdateRootEventID(ev.Tags)
+	rootID := rootEventID(ev.Tags)
 	if rootID == "" {
 		r.logger.Info("reflector: PR update missing root PR event tag", "event", ev.ID.Hex())
 		return false, nil
@@ -1113,20 +1113,6 @@ func rootEventID(tags nostr.Tags) string {
 			continue
 		}
 		return tag[1]
-	}
-	return ""
-}
-
-func prUpdateRootEventID(tags nostr.Tags) string {
-	for _, tag := range tags {
-		if len(tag) >= 2 && tag[0] == "E" {
-			return tag[1]
-		}
-	}
-	for _, tag := range tags {
-		if len(tag) >= 2 && tag[0] == "e" && (len(tag) < 4 || tag[3] == "" || tag[3] == "root") {
-			return tag[1]
-		}
 	}
 	return ""
 }
