@@ -105,7 +105,7 @@ func NewResolver(events []nostr.Event) *Resolver {
 		if err := nostrverify.ValidateEventIDAndSignature(&ev); err != nil {
 			continue
 		}
-		ev.Tags = cloneTags(ev.Tags)
+		ev.Tags = ev.Tags.CloneDeep()
 		announcements = append(announcements, ev)
 	}
 	return &Resolver{announcements: announcements}
@@ -159,12 +159,4 @@ func (r *Resolver) IsAuthorized(pubkey, repoCoord string) (bool, error) {
 	}
 	_, ok := authority.members[pk.Hex()]
 	return ok, nil
-}
-
-func cloneTags(tags nostr.Tags) nostr.Tags {
-	out := make(nostr.Tags, len(tags))
-	for i, tag := range tags {
-		out[i] = append(nostr.Tag(nil), tag...)
-	}
-	return out
 }
