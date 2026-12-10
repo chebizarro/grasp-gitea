@@ -3,7 +3,6 @@ package proactivesync
 import (
 	"context"
 	"database/sql"
-	"encoding/json"
 	"errors"
 	"net/http"
 	"os"
@@ -462,16 +461,13 @@ func (h *Hydrator) process(ctx context.Context, job store.HydrationWork) (time.T
 		tasks = append(tasks, task{input: d, wants: missing, sources: sources, forceClosure: forceClosure})
 	}
 	for _, a := range announcements {
-		var ev nostr.Event
-		if json.Unmarshal(a.Raw, &ev) != nil {
-			continue
-		}
-		if _, err := h.admission.CurrentGitDemand(ctx, a); err != nil {
+		d, err := h.admission.CurrentGitDemand(ctx, a)
+		if err != nil {
 			continue
 		}
 		for i := range tasks {
 			if tasks[i].input.Event.Kind == nostr.KindRepositoryState {
-				tasks[i].sources = append(tasks[i].sources, tagValues(ev.Tags, "clone")...)
+				tasks[i].sources = append(tasks[i].sources, tagValues(d.Event.Tags, "clone")...)
 			}
 		}
 	}
