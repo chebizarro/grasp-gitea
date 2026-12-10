@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"database/sql"
+	"strings"
 	"time"
 )
 
@@ -198,28 +199,10 @@ func scanSCIMUsers(r *sql.Rows) ([]SCIMUser, error) {
 	return out, r.Err()
 }
 func (s *SQLiteStore) ListSCIMUsers(c context.Context, h string, o, l int) ([]SCIMUser, int, error) {
-	var n int
-	if e := s.db.QueryRowContext(c, `SELECT count(*) FROM scim_users WHERE host=?`, h).Scan(&n); e != nil {
-		return nil, 0, e
-	}
-	r, e := s.db.QueryContext(c, scimUserSelect+` WHERE host=? ORDER BY user_name,id LIMIT ? OFFSET ?`, h, l, o)
-	if e != nil {
-		return nil, 0, e
-	}
-	v, e := scanSCIMUsers(r)
-	return v, n, e
+	return listSCIMPage(c, s.db, false, "scim_users", scimUserSelect, "user_name", scanSCIMUsers, h, o, l)
 }
 func (s *PostgresStore) ListSCIMUsers(c context.Context, h string, o, l int) ([]SCIMUser, int, error) {
-	var n int
-	if e := s.db.QueryRowContext(c, `SELECT count(*) FROM scim_users WHERE host=$1`, h).Scan(&n); e != nil {
-		return nil, 0, e
-	}
-	r, e := s.db.QueryContext(c, scimUserSelect+` WHERE host=$1 ORDER BY user_name,id LIMIT $2 OFFSET $3`, h, l, o)
-	if e != nil {
-		return nil, 0, e
-	}
-	v, e := scanSCIMUsers(r)
-	return v, n, e
+	return listSCIMPage(c, s.db, true, "scim_users", scimUserSelect, "user_name", scanSCIMUsers, h, o, l)
 }
 
 func (s *SQLiteStore) CreateSCIMGroup(c context.Context, v SCIMGroup) error {
@@ -265,27 +248,28 @@ func scanSCIMGroups(r *sql.Rows) ([]SCIMGroup, error) {
 	return out, r.Err()
 }
 func (s *SQLiteStore) ListSCIMGroups(c context.Context, h string, o, l int) ([]SCIMGroup, int, error) {
-	var n int
-	if e := s.db.QueryRowContext(c, `SELECT count(*) FROM scim_groups WHERE host=?`, h).Scan(&n); e != nil {
-		return nil, 0, e
-	}
-	r, e := s.db.QueryContext(c, scimGroupSelect+` WHERE host=? ORDER BY display_name,id LIMIT ? OFFSET ?`, h, l, o)
-	if e != nil {
-		return nil, 0, e
-	}
-	v, e := scanSCIMGroups(r)
-	return v, n, e
+	return listSCIMPage(c, s.db, false, "scim_groups", scimGroupSelect, "display_name", scanSCIMGroups, h, o, l)
 }
 func (s *PostgresStore) ListSCIMGroups(c context.Context, h string, o, l int) ([]SCIMGroup, int, error) {
+	return listSCIMPage(c, s.db, true, "scim_groups", scimGroupSelect, "display_name", scanSCIMGroups, h, o, l)
+}
+
+func listSCIMPage[T any](c context.Context, db *sql.DB, postgres bool, table, selectSQL, orderBy string, scan func(*sql.Rows) ([]T, error), h string, o, l int) ([]T, int, error) {
+	count := `SELECT count(*) FROM ` + table + ` WHERE host=?1`
+	page := selectSQL + ` WHERE host=?1 ORDER BY ` + orderBy + `,id LIMIT ?2 OFFSET ?3`
+	if postgres {
+		count = strings.ReplaceAll(count, "?", "$")
+		page = strings.ReplaceAll(page, "?", "$")
+	}
 	var n int
-	if e := s.db.QueryRowContext(c, `SELECT count(*) FROM scim_groups WHERE host=$1`, h).Scan(&n); e != nil {
+	if e := db.QueryRowContext(c, count, h).Scan(&n); e != nil {
 		return nil, 0, e
 	}
-	r, e := s.db.QueryContext(c, scimGroupSelect+` WHERE host=$1 ORDER BY display_name,id LIMIT $2 OFFSET $3`, h, l, o)
+	r, e := db.QueryContext(c, page, h, l, o)
 	if e != nil {
 		return nil, 0, e
 	}
-	v, e := scanSCIMGroups(r)
+	v, e := scan(r)
 	return v, n, e
 }
 

@@ -42,8 +42,7 @@ SIGNER_MASTER_KEY=base64-or-hex-32-byte-key
 PROACTIVE_SYNC_INTERVAL=1h
 ```
 
-`GRASP05_ARCHIVE_MODE` is a legacy setting with no effect; GRASP-05 archive is
-`GRASP05_ENABLED` (see `docs/deploy/grasp05-archive.md`). The bridge reads
+GRASP-05 archive is enabled with `GRASP05_ENABLED` (see `docs/deploy/grasp05-archive.md`). The bridge reads
 these values from its process environment; it does not load env files.
 
 ## Signer authorization

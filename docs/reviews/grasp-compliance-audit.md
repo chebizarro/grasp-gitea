@@ -36,8 +36,7 @@ Archive admission matches configured repository scopes or service hostnames
 (or archive-all); blacklist rules take precedence. Archive data is hydrated
 through GRASP-02. Read-only archives use Gitea's native archived flag as well
 as proxy and hook checks; archive-only collaborators get read access only.
-The legacy `GRASP05_ARCHIVE_MODE` setting is inert: removing a clone tag is
-not an archive trigger. See `internal/repoadmission/`,
+Removing a clone tag is not an archive trigger. See `internal/repoadmission/`,
 `internal/proactivesync/archive_full_test.go` and `internal/policy/policy.go`.
 
 `TestGRASP05ArchiveAdmission` exercises local archive admission. No deployed
