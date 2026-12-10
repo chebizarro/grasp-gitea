@@ -1241,7 +1241,7 @@ func main() {
 
 	var subscriberDone <-chan struct{}
 	if cfg.GRASP02Enabled {
-		// Repository EVENT ingress is the local admission callback and W2's
+		// Repository EVENT ingress is the local admission callback and the
 		// targeted planner, never the broad legacy external subscriber.
 		done := make(chan struct{})
 		close(done)

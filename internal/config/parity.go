@@ -24,8 +24,7 @@ import (
 	"github.com/btcsuite/btcd/btcec/v2/schnorr"
 )
 
-// ParityConfig is boot-only. W0 validates configuration but does not wire or
-// advertise any of these capabilities.
+// ParityConfig holds boot-only settings; validation does not wire or advertise capabilities.
 type ParityConfig struct {
 	GRASP02Enabled, GRASP03Enabled, GRASP05Enabled, GRASP06Enabled, GRASP08Enabled      bool
 	GRASPLifecycleEnabled, GRASPDeletionDisrespector                                    bool
