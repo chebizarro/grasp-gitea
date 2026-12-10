@@ -78,8 +78,7 @@ setting; it cannot check that nginx and Gitea are actually deployed that way. Fo
 and SSH ingress to untrusted clients; the bridge cannot verify SSH exposure.
 Upgrade and configure the authenticated hook path with the full-proxy ingress.
 
-- **Archive:** configure a bounded admission scope; use `GRASP05_ENABLED`,
-  not the inert `GRASP05_ARCHIVE_MODE`. Read-only archives are marked archived
+- **Archive:** configure a bounded admission scope with `GRASP05_ENABLED`. Read-only archives are marked archived
   in Gitea; proxy and hook checks protect the associated paths too.
 - **Private:** use loopback-only `LISTEN` and HTTP `GITEA_URL` with explicit
   ports, an HTTPS origin and matching `GRASP_RELAY_URL`, a dedicated

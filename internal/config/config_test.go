@@ -392,9 +392,6 @@ func TestLoadDefaults(t *testing.T) {
 	if cfg.EmbeddedRelayPort != 3334 {
 		t.Errorf("default EmbeddedRelayPort: got %d", cfg.EmbeddedRelayPort)
 	}
-	if cfg.ArchiveMode {
-		t.Error("default ArchiveMode should be false")
-	}
 	if cfg.ProactiveSyncInterval != time.Hour {
 		t.Errorf("default ProactiveSyncInterval: got %v", cfg.ProactiveSyncInterval)
 	}
@@ -592,7 +589,6 @@ func TestLoadOverridesAllFields(t *testing.T) {
 		"EMBEDDED_RELAY":          "true",
 		"EMBEDDED_RELAY_PORT":     "4000",
 		"EMBEDDED_RELAY_DB":       "/tmp/relay-db",
-		"GRASP05_ARCHIVE_MODE":    "true",
 		"ADMIN_API_TOKEN":         "admin-secret",
 		"PROACTIVE_SYNC_INTERVAL": "30m",
 		"HIVE_CI_ENABLED":         "true",
@@ -635,9 +631,6 @@ func TestLoadOverridesAllFields(t *testing.T) {
 	}
 	if cfg.AdminAPIToken != "admin-secret" {
 		t.Errorf("AdminAPIToken: got %q", cfg.AdminAPIToken)
-	}
-	if !cfg.ArchiveMode {
-		t.Error("ArchiveMode should be true")
 	}
 	if cfg.ProactiveSyncInterval != 30*time.Minute {
 		t.Errorf("ProactiveSyncInterval: got %v", cfg.ProactiveSyncInterval)

@@ -389,15 +389,14 @@ func TestAnnouncementRejectsMissingServiceRelay(t *testing.T) {
 	}
 }
 
-func TestAnnouncementArchiveModeStillRequiresServiceRelay(t *testing.T) {
+func TestAnnouncementWithoutServiceRelayIsRejected(t *testing.T) {
 	svc, st, state, _ := newTestService(t)
-	svc.cfg.ArchiveMode = true
 	ctx := context.Background()
 
 	ev := makeSignedAnnouncementEventWithRelays(t, "archive-relay-strict", "https://git.example.com/whatever/archive-relay-strict.git", nil)
 	err := svc.HandleAnnouncementEvent(ctx, ev, "ws://relay")
 	if err == nil {
-		t.Fatal("expected archive mode announcement without the service relay to be rejected")
+		t.Fatal("expected announcement without the service relay to be rejected")
 	}
 	if !strings.Contains(err.Error(), "relays tags") {
 		t.Fatalf("expected relays tag error, got: %v", err)
@@ -408,14 +407,14 @@ func TestAnnouncementArchiveModeStillRequiresServiceRelay(t *testing.T) {
 		t.Fatal(mapErr)
 	}
 	if len(mappings) != 0 {
-		t.Fatalf("expected no mapping for rejected archive-mode announcement, got %d", len(mappings))
+		t.Fatalf("expected no mapping for rejected announcement, got %d", len(mappings))
 	}
 
 	state.mu.Lock()
 	repoCount := len(state.repos)
 	state.mu.Unlock()
 	if repoCount != 0 {
-		t.Fatalf("expected no repository for rejected archive-mode announcement, got %d", repoCount)
+		t.Fatalf("expected no repository for rejected announcement, got %d", repoCount)
 	}
 }
 
@@ -542,16 +541,9 @@ func TestAnnouncementWithUnresolvableHistoricalOwnersIsRejected(t *testing.T) {
 	}
 }
 
-func TestAnnouncementArchiveModeRejectsRemovedServiceClone(t *testing.T) {
-	t.Run("legacy_flag_unset", func(t *testing.T) { testRemovedServiceClone(t, false) })
-	t.Run("legacy_flag_set", func(t *testing.T) { testRemovedServiceClone(t, true) })
-}
-
-func testRemovedServiceClone(t *testing.T, legacyArchive bool) {
-	t.Helper()
+func TestAnnouncementRejectsRemovedServiceClone(t *testing.T) {
 	svc, st, state, _ := newTestService(t)
 	svc.cfg.GRASP05Enabled = false
-	svc.cfg.ArchiveMode = legacyArchive
 	ctx := context.Background()
 
 	// First: provision with both required service tags.
@@ -566,12 +558,11 @@ func testRemovedServiceClone(t *testing.T, legacyArchive bool) {
 	}
 	orgName := mappings[0].Owner
 
-	// A later announcement without the service clone is not accepted, even in
-	// archive mode; strict repository admission must always require both tags.
+	// A later announcement without the service clone is not accepted.
 	ev2 := makeSignedAnnouncementEvent(t, "archiveme", "")
 	err := svc.HandleAnnouncementEvent(ctx, ev2, "ws://relay")
 	if err == nil {
-		t.Fatal("expected archive mode announcement without the service clone to be rejected")
+		t.Fatal("expected announcement without the service clone to be rejected")
 	}
 	if !strings.Contains(err.Error(), "clone tags") {
 		t.Fatalf("expected clone tag error, got: %v", err)

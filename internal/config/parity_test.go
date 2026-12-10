@@ -19,7 +19,7 @@ func parityTestEnv(t *testing.T) {
 		"GITEA_ADMIN_TOKEN": "test", "CLONE_PREFIX": "https://git.example",
 		"RELAY_URLS": "wss://relay.example/", "EMBEDDED_RELAY": "false",
 		"GRASP_CONFIG_PATH": filepath.Join(dir, "missing.json"), "DB_PATH": filepath.Join(dir, "bridge.db"),
-		"POSTGRES_DSN": "", "BRIDGE_NSEC": "", "GRASP05_ARCHIVE_MODE": "true",
+		"POSTGRES_DSN": "", "BRIDGE_NSEC": "",
 	})
 }
 
@@ -40,7 +40,7 @@ func TestParityDefaultsLeaveLegacyArchiveUntouched(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !cfg.ArchiveMode || cfg.GRASP02Enabled || cfg.GRASP03Enabled || cfg.GRASP05Enabled || cfg.GRASP06Enabled || cfg.GRASP08Enabled || cfg.GRASPLifecycleEnabled || cfg.GRASPCIEnabled || cfg.GRASPCINixEnabled || cfg.GRASPArchiveAll || cfg.GRASPDeletionDisrespector || cfg.GRASPBlossomKeeperURL != "" || cfg.GRASPBlossomKeeperSignerFile != "" {
+	if cfg.GRASP02Enabled || cfg.GRASP03Enabled || cfg.GRASP05Enabled || cfg.GRASP06Enabled || cfg.GRASP08Enabled || cfg.GRASPLifecycleEnabled || cfg.GRASPCIEnabled || cfg.GRASPCINixEnabled || cfg.GRASPArchiveAll || cfg.GRASPDeletionDisrespector || cfg.GRASPBlossomKeeperURL != "" || cfg.GRASPBlossomKeeperSignerFile != "" {
 		t.Fatal("unexpected capability enabled")
 	}
 	if !cfg.GRASPArchiveReadOnly || cfg.GRASPCIExecutionPolicy != "automatic" || cfg.GRASPCIStateMode != "single" || cfg.GRASPHoldingRetention != 90*24*time.Hour || cfg.GRASSPRSMaxPushBytes != 128<<20 || cfg.GRASSPRSMaxRefs != 64 || cfg.GRASSPRSMaxDiskBytes != 10<<30 || cfg.GRASPBlossomMemberBytes != 50<<30 || cfg.GRASPBlossomNonmemberBytes != 10<<30 {
