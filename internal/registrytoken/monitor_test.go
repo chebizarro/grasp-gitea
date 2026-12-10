@@ -133,30 +133,32 @@ func TestProbeRejectsInvalidResponses(t *testing.T) {
 
 func TestRunProbesPeriodicallyAndStops(t *testing.T) {
 	var requests atomic.Int64
+	secondRequest := make(chan struct{})
 	monitor, server := newTestMonitor(t, func(w http.ResponseWriter, _ *http.Request) {
-		requests.Add(1)
+		if requests.Add(1) == 2 {
+			close(secondRequest)
+		}
 		_ = json.NewEncoder(w).Encode(map[string]string{"token": testJWT(t, 100, 400)})
 	}, 10*time.Minute, 5*time.Millisecond)
 	defer server.Close()
 
 	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
 		monitor.Run(ctx)
 	}()
-	deadline := time.Now().Add(time.Second)
-	for requests.Load() < 2 && time.Now().Before(deadline) {
-		time.Sleep(time.Millisecond)
+	select {
+	case <-secondRequest:
+	case <-time.After(time.Second):
+		t.Fatal("did not receive a second probe")
 	}
 	cancel()
 	select {
 	case <-done:
 	case <-time.After(time.Second):
 		t.Fatal("Run did not stop after cancellation")
-	}
-	if got := requests.Load(); got < 2 {
-		t.Fatalf("requests = %d, want at least 2", got)
 	}
 }
 
