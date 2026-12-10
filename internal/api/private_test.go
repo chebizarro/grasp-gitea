@@ -56,7 +56,6 @@ func TestPrivateGitProofBeforeLookupAndBody(t *testing.T) {
 		{path + "/git-upload-pack", "POST", credential, 404},
 		{path + "/git-receive-pack", "POST", credential, 404},
 		{path, "GET", credential, 404},
-		{path, "GET", credential, 404},
 		{path[:len(path)-4] + "2.git", "GET", credential, 401},
 	} {
 		r := httptest.NewRequest(test.method, test.path, unexpectedGitRead{t})

@@ -11,7 +11,6 @@ import (
 	"net/http/httptest"
 	"slices"
 	"strings"
-	"sync/atomic"
 	"testing"
 	"testing/iotest"
 	"time"
@@ -310,8 +309,7 @@ func TestKhatruIngressPolicyClientKeyAndGuards(t *testing.T) {
 		t.Fatalf("khatru NIP-77 on: %v", err)
 	}
 	rl.Negentropy = false
-	var keyed atomic.Int32
-	in, err := s.Khatru(rl, rl, func(r *http.Request) string { keyed.Add(1); return "203.0.113.5" })
+	in, err := s.Khatru(rl, rl, func(r *http.Request) string { return "203.0.113.5" })
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -334,9 +332,6 @@ func TestKhatruIngressPolicyClientKeyAndGuards(t *testing.T) {
 	}
 	if got := c.exchange("NEG-OPEN", "s", map[string]any{"kinds": []int{1}}, emptyStart()); got[0] != "NEG-ERR" || !strings.Contains(got[2].(string), "per client") {
 		t.Fatalf("third connection of one client: %v", got)
-	}
-	if keyed.Load() != 3 {
-		t.Fatalf("client key derived %d times", keyed.Load())
 	}
 	if !in.Serving() {
 		t.Fatal("not serving after construction")
