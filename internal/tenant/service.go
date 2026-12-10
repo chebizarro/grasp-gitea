@@ -458,17 +458,15 @@ func (s *Service) RotateSCIMToken(ctx context.Context, raw string) (store.Manage
 			return e
 		}
 		if e := s.reconcileLocked(ctx, h, true); e != nil {
-			_ = s.store.ClearPendingTenantSCIMToken(ctx, h, digest[:])
-			_ = s.reconcileLocked(ctx, h, false)
-			return fmt.Errorf("enforce SCIM authorization before token activation: %w", e)
+			return errors.Join(fmt.Errorf("enforce SCIM authorization before token activation: %w", e),
+				s.store.ClearPendingTenantSCIMToken(ctx, h, digest[:]), s.reconcileLocked(ctx, h, false))
 		}
 		ok, e := s.store.ActivateTenantSCIMToken(ctx, h, digest[:], t.Version, s.now().UTC())
 		if e != nil || !ok {
-			_ = s.store.ClearPendingTenantSCIMToken(ctx, h, digest[:])
 			if e == nil {
 				e = ErrConflict
 			}
-			return e
+			return errors.Join(e, s.store.ClearPendingTenantSCIMToken(ctx, h, digest[:]))
 		}
 		out, e = s.store.GetManagedTenant(ctx, h)
 		return e
@@ -674,8 +672,7 @@ func (s *Service) reconcileLocked(ctx context.Context, host string, forceSCIM bo
 				return e
 			}
 			if !ok {
-				_ = s.gitea.RemoveTeamMember(ctx, t.ReaderTeamID, m.GiteaUser)
-				return ErrConflict
+				return errors.Join(ErrConflict, s.gitea.RemoveTeamMember(ctx, t.ReaderTeamID, m.GiteaUser))
 			}
 		}
 	}
