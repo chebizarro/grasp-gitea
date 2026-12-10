@@ -183,13 +183,13 @@ func (s *Service) linkedOwner(ctx context.Context, npub, pubkey string, preferre
 }
 
 func (s *Service) HandleAnnouncementEvent(ctx context.Context, ev *nostr.Event, relayURL string) error {
-	return s.handleAnnouncement(ctx, ev, relayURL, false, false, false)
+	return s.handleAnnouncement(ctx, ev, relayURL, announcementOptions{})
 }
 
 // HandleParityAnnouncement provisions from signed input and local identity
 // data only. It is safe to call on a Git hydration retry deadline.
 func (s *Service) HandleParityAnnouncement(ctx context.Context, ev *nostr.Event, relayURL string) error {
-	return s.handleAnnouncement(ctx, ev, relayURL, true, false, false)
+	return s.handleAnnouncement(ctx, ev, relayURL, announcementOptions{localOnly: true})
 }
 
 // HandleAdmittedParityAnnouncement is only for the hydration worker after
@@ -204,12 +204,22 @@ func (s *Service) HandleAdmittedParityAnnouncement(ctx context.Context, ev *nost
 				return err
 			}
 		}
-		return s.handleAnnouncement(ctx, ev, relayURL, true, true, disposition == "archive" && s.cfg.GRASPArchiveReadOnly)
+		return s.handleAnnouncement(ctx, ev, relayURL, announcementOptions{
+			localOnly:         true,
+			admittedNonListed: true,
+			archiveReadOnly:   disposition == "archive" && s.cfg.GRASPArchiveReadOnly,
+		})
 	}
 	return s.HandleParityAnnouncement(ctx, ev, relayURL)
 }
 
-func (s *Service) handleAnnouncement(ctx context.Context, ev *nostr.Event, relayURL string, localOnly, admittedNonListed, archiveReadOnly bool) error {
+type announcementOptions struct {
+	localOnly         bool
+	admittedNonListed bool
+	archiveReadOnly   bool
+}
+
+func (s *Service) handleAnnouncement(ctx context.Context, ev *nostr.Event, relayURL string, opts announcementOptions) error {
 	metrics.IncAnnouncementReceived()
 	if ev == nil {
 		metrics.IncAnnouncementRejected()
@@ -246,7 +256,7 @@ func (s *Service) handleAnnouncement(ctx context.Context, ev *nostr.Event, relay
 	}
 
 	var cloneURL string
-	if admittedNonListed {
+	if opts.admittedNonListed {
 		if tag := ev.Tags.Find("clone"); tag != nil {
 			cloneURL = tag[1]
 		}
@@ -267,7 +277,7 @@ func (s *Service) handleAnnouncement(ctx context.Context, ev *nostr.Event, relay
 		}
 	}
 
-	if err := s.provisionFromAnnouncement(ctx, npub, ev.PubKey.Hex(), repoID, cloneURL, ev.ID.Hex(), relayURL, tenantPlacementIntent(ev.Tags), localOnly, archiveReadOnly); err != nil {
+	if err := s.provisionFromAnnouncement(ctx, npub, ev.PubKey.Hex(), repoID, cloneURL, ev.ID.Hex(), relayURL, tenantPlacementIntent(ev.Tags), opts.localOnly, opts.archiveReadOnly); err != nil {
 		metrics.IncAnnouncementRejected()
 		return err
 	}

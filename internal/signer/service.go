@@ -205,7 +205,8 @@ func (s *Service) CreateGrant(ctx context.Context, bunkerURI string) (GrantInfo,
 	clientSecretKey := clientSK.Hex()
 	clientPubkey := clientSK.Public().Hex()
 
-	bunker, err := s.connectBunker(ctx, clientSecretKey, bunkerURI)
+	// Keep CreateGrant's offline causes opaque so they cannot override its HTTP 502 classification.
+	bunker, err := connectBunker(ctx, s.connector, clientSecretKey, bunkerURI)
 	if err != nil {
 		return GrantInfo{}, fmt.Errorf("%w: connect bunker: %v", ErrSignerOffline, err)
 	}
@@ -299,7 +300,7 @@ func (s *Service) SignWithGrant(ctx context.Context, pubkey string, evt *nostr.E
 	}
 	if err := signer.SignEvent(ctx, evt); err != nil {
 		s.evictSigner(pubkey)
-		return fmt.Errorf("%w: sign event for %s: %v", ErrSignerOffline, pubkey, err)
+		return fmt.Errorf("%w: sign event for %s: %w", ErrSignerOffline, pubkey, err)
 	}
 	_ = s.store.RecordSignerGrantOK(ctx, pubkey, time.Now().UTC())
 	return nil
@@ -309,7 +310,7 @@ func (s *Service) SignWithGrant(ctx context.Context, pubkey string, evt *nostr.E
 // the client retains it for later signing calls. Unlike context.WithoutCancel,
 // this context is explicitly cancelled when the caller or handshake timeout
 // wins, so failed connection attempts cannot outlive the request.
-func (s *Service) connectBunker(ctx context.Context, clientSecretKey string, bunkerURI string) (BunkerSigner, error) {
+func connectBunker(ctx context.Context, connector BunkerConnector, clientSecretKey string, bunkerURI string) (BunkerSigner, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, fmt.Errorf("connect bunker: %w", err)
 	}
@@ -320,7 +321,7 @@ func (s *Service) connectBunker(ctx context.Context, clientSecretKey string, bun
 	resultCh := make(chan result, 1)
 	connCtx, connCancel := context.WithCancel(context.Background())
 	go func() {
-		bunker, err := s.connector(connCtx, clientSecretKey, bunkerURI)
+		bunker, err := connector(connCtx, clientSecretKey, bunkerURI)
 		resultCh <- result{bunker: bunker, err: err}
 	}()
 	timer := time.NewTimer(connectTimeout)
@@ -354,7 +355,11 @@ func connectNIP46Bunker(ctx context.Context, clientSecretKey string, bunkerURI s
 	if err != nil {
 		return nil, fmt.Errorf("invalid client secret key: %w", err)
 	}
-	return nip46.ConnectBunker(ctx, sk, bunkerURI, nil, func(string) {})
+	bunker, err := nip46.ConnectBunker(ctx, sk, bunkerURI, nil, func(string) {})
+	if bunker == nil {
+		return nil, err
+	}
+	return bunker, err
 }
 
 func (s *Service) signerForGrant(ctx context.Context, pubkey string) (BunkerSigner, error) {
@@ -397,9 +402,9 @@ func (s *Service) signerForGrant(ctx context.Context, pubkey string) (BunkerSign
 		return nil, fmt.Errorf("decrypt signer bunker URI: %w", err)
 	}
 
-	bunker, err := s.connectBunker(ctx, clientSecretKey, bunkerURI)
+	bunker, err := connectBunker(ctx, s.connector, clientSecretKey, bunkerURI)
 	if err != nil {
-		return nil, fmt.Errorf("%w: reconnect signer %s: %v", ErrSignerOffline, pubkey, err)
+		return nil, fmt.Errorf("%w: reconnect signer %s: %w", ErrSignerOffline, pubkey, err)
 	}
 	retained := false
 	defer func() {
@@ -409,14 +414,14 @@ func (s *Service) signerForGrant(ctx context.Context, pubkey string) (BunkerSign
 	}()
 	signerPK, err := bunker.GetPublicKey(ctx)
 	if err != nil {
-		return nil, fmt.Errorf("%w: verify signer %s: %v", ErrSignerOffline, pubkey, err)
+		return nil, fmt.Errorf("%w: verify signer %s: %w", ErrSignerOffline, pubkey, err)
 	}
 	signerPubkey := signerPK.Hex()
 	if signerPubkey != pubkey {
 		return nil, fmt.Errorf("signer grant pubkey mismatch: requested %s but signer reported %s", pubkey, signerPubkey)
 	}
 	if err := bunker.Ping(ctx); err != nil {
-		return nil, fmt.Errorf("%w: ping signer %s: %v", ErrSignerOffline, pubkey, err)
+		return nil, fmt.Errorf("%w: ping signer %s: %w", ErrSignerOffline, pubkey, err)
 	}
 
 	s.cacheSigner(pubkey, bunker, grant)

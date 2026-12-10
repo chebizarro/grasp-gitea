@@ -291,14 +291,7 @@ func (c *Client) EnsureOrg(ctx context.Context, org string) error {
 		return err
 	}
 
-	payload := map[string]string{
-		"username":   org,
-		"visibility": "public",
-	}
-	_, err = c.doJSON(ctx, http.MethodPost, "/api/v1/orgs", payload)
-	if err == nil {
-		return nil
-	}
+	err = c.CreateOrg(ctx, org)
 	if isConflict(err) {
 		return nil
 	}
@@ -511,27 +504,11 @@ func (c *Client) EnsureRepoWithVisibility(ctx context.Context, org, repo string,
 		return Repository{}, err
 	}
 
-	body := map[string]any{
-		"name":      repo,
-		"private":   private,
-		"auto_init": false,
+	repoResult, err := c.CreateRepoWithVisibility(ctx, org, repo, private)
+	if isConflict(err) {
+		return c.GetRepo(ctx, org, repo)
 	}
-	resp, err := c.doJSON(ctx, http.MethodPost, "/api/v1/orgs/"+url.PathEscape(org)+"/repos", body)
-	if err != nil {
-		if isConflict(err) {
-			return c.GetRepo(ctx, org, repo)
-		}
-		return Repository{}, err
-	}
-
-	out, err := parseRepo(resp)
-	if err != nil {
-		return Repository{}, err
-	}
-	if out.Owner == "" {
-		out.Owner = org
-	}
-	return out, nil
+	return repoResult, err
 }
 
 func (c *Client) ArchiveRepo(ctx context.Context, org string, repo string) error {

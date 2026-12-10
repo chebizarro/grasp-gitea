@@ -42,7 +42,6 @@ type Service struct {
 	additionalRelayURLs []string
 
 	bridgeSigner      ServerSigner
-	bridgePrivKey     string // legacy dev/test fallback
 	bridgePubKey      string
 	bridgePubKeyBytes nostr.PubKey
 
@@ -120,9 +119,6 @@ func NewWithServerSigner(signer ServerSigner, st *store.SQLiteStore, relayURLs [
 		if pk, err := nostr.PubKeyFromHex(s.bridgePubKey); err == nil {
 			s.bridgePubKeyBytes = pk
 		}
-		if local, ok := signer.(*localServerSigner); ok {
-			s.bridgePrivKey = local.privKey.Hex()
-		}
 		logger.Info("publisher initialized", "bridge_pubkey", s.bridgePubKey)
 	}
 	return s
@@ -130,7 +126,7 @@ func NewWithServerSigner(signer ServerSigner, st *store.SQLiteStore, relayURLs [
 
 // Enabled reports whether the publisher has a bridge/server signer configured.
 func (s *Service) Enabled() bool {
-	return s != nil && (s.bridgeSigner != nil || s.bridgePrivKey != "")
+	return s != nil && s.bridgeSigner != nil
 }
 
 // SetOwnerStateSigning wires the outbox and signer availability check
@@ -498,14 +494,7 @@ func (s *Service) signOutbound(ctx context.Context, ev *nostr.Event) error {
 	ev.PubKey = s.bridgePubKeyBytes
 	ev.ID = nostr.ID{}
 	ev.Sig = [64]byte{}
-	if s.bridgeSigner != nil {
-		return s.bridgeSigner.SignEvent(ctx, ev)
-	}
-	sk, err := nostr.SecretKeyFromHex(s.bridgePrivKey)
-	if err != nil {
-		return fmt.Errorf("invalid bridge private key: %w", err)
-	}
-	return ev.Sign(sk)
+	return s.bridgeSigner.SignEvent(ctx, ev)
 }
 
 // PublishSigned publishes an already-signed event to all configured relays.

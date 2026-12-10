@@ -216,6 +216,10 @@ func TestSignWithGrantSignsViaPooledSigner(t *testing.T) {
 	if !event.VerifySignature() {
 		t.Fatal("signed event signature did not verify")
 	}
+	fake.signErr = context.DeadlineExceeded
+	if err := svc.SignWithGrant(ctx, signerPubkey, event); !errors.Is(err, ErrSignerOffline) || !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("SignWithGrant error = %v; want offline with deadline cause", err)
+	}
 }
 
 func TestSignWithGrantRefusesCachedSignerAfterGrantRevocation(t *testing.T) {
@@ -305,6 +309,30 @@ func mustPubkey(t *testing.T, secret string) string {
 	return sk.Public().Hex()
 }
 
+// The authorization endpoint checks ErrDisabled before ErrSignerOffline.
+func TestCreateGrantOfflineDoesNotMatchDisabledCause(t *testing.T) {
+	pubkey := nostr.Generate().Public().Hex()
+	bunkerURI := "bunker://" + pubkey + "?relay=wss://relay.example"
+	for _, stage := range []string{"connect", "get public key", "ping"} {
+		t.Run(stage, func(t *testing.T) {
+			svc := newTestService(t, openTestStore(t), func(context.Context, string, string) (BunkerSigner, error) {
+				switch stage {
+				case "connect":
+					return nil, ErrDisabled
+				case "get public key":
+					return &fakeBunkerSigner{getErr: ErrDisabled}, nil
+				default:
+					return &fakeBunkerSigner{pubkey: pubkey, pingErr: ErrDisabled}, nil
+				}
+			})
+			_, err := svc.CreateGrant(t.Context(), bunkerURI)
+			if !errors.Is(err, ErrSignerOffline) || errors.Is(err, ErrDisabled) {
+				t.Fatalf("CreateGrant error = %v; want offline without disabled (HTTP 502, not 503)", err)
+			}
+		})
+	}
+}
+
 func TestConnectorReceivesCancellationDetachedContext(t *testing.T) {
 	st := openTestStore(t)
 	signerSecret := nostr.Generate().Hex()
@@ -327,5 +355,35 @@ func TestConnectorReceivesCancellationDetachedContext(t *testing.T) {
 	connCtx := <-captured
 	if err := connCtx.Err(); err != nil {
 		t.Fatalf("connector context must survive caller cancellation, got %v", err)
+	}
+	if err := svc.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if !errors.Is(connCtx.Err(), context.Canceled) {
+		t.Fatalf("connector context must be canceled on service close, got %v", connCtx.Err())
+	}
+}
+
+func TestConnectBunkerCancelsInFlightHandshake(t *testing.T) {
+	started := make(chan context.Context, 1)
+	connector := func(ctx context.Context, _ string, _ string) (BunkerSigner, error) {
+		started <- ctx
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	result := make(chan error, 1)
+	go func() {
+		_, err := connectBunker(ctx, connector, "", "")
+		result <- err
+	}()
+	connCtx := <-started
+	cancel()
+	if err := <-result; !errors.Is(err, context.Canceled) {
+		t.Fatalf("connectBunker error = %v, want cancellation", err)
+	}
+	if !errors.Is(connCtx.Err(), context.Canceled) {
+		t.Fatalf("handshake context must be canceled, got %v", connCtx.Err())
 	}
 }

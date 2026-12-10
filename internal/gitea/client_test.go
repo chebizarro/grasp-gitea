@@ -6,11 +6,13 @@ package gitea
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 )
 
@@ -425,14 +427,21 @@ func TestEnsureRepoIdempotent(t *testing.T) {
 
 func TestEnsureRepoConflictRecovers(t *testing.T) {
 	// First GET returns 404, POST returns conflict, second GET returns repo.
-	callNum := 0
+	var calls atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		callNum++
+		callNum := calls.Add(1)
 		if r.Method == http.MethodGet && callNum == 1 {
 			http.Error(w, `{"message":"not found"}`, http.StatusNotFound)
 			return
 		}
 		if r.Method == http.MethodPost {
+			var body struct {
+				Name    string `json:"name"`
+				Private bool   `json:"private"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body.Name != "racerepo" || !body.Private {
+				t.Errorf("unexpected create payload: %+v (%v)", body, err)
+			}
 			http.Error(w, `{"message":"conflict"}`, http.StatusConflict)
 			return
 		}
@@ -445,12 +454,33 @@ func TestEnsureRepoConflictRecovers(t *testing.T) {
 	defer srv.Close()
 
 	c := NewClient(srv.URL, "test-token")
-	repo, err := c.EnsureRepo(context.Background(), "org1", "racerepo")
+	repo, err := c.EnsureRepoWithVisibility(context.Background(), "org1", "racerepo", true)
 	if err != nil {
 		t.Fatalf("EnsureRepo conflict recovery: %v", err)
 	}
-	if repo.ID != 99 {
-		t.Errorf("expected repo ID 99, got %d", repo.ID)
+	if callNum := calls.Load(); repo.ID != 99 || callNum != 3 {
+		t.Errorf("expected repo ID 99 and three requests, got ID %d and %d requests", repo.ID, callNum)
+	}
+}
+
+func TestEnsureCreateErrorsRetainHTTPStatus(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		w.WriteHeader(http.StatusForbidden)
+	}))
+	defer srv.Close()
+
+	c := NewClient(srv.URL, "test-token")
+	orgErr := c.EnsureOrg(t.Context(), "org1")
+	_, repoErr := c.EnsureRepoWithVisibility(t.Context(), "org1", "repo1", true)
+	for _, err := range []error{orgErr, repoErr} {
+		var httpErr *HTTPError
+		if !errors.As(err, &httpErr) || httpErr.StatusCode != http.StatusForbidden {
+			t.Fatalf("expected HTTP 403, got %v", err)
+		}
 	}
 }
 

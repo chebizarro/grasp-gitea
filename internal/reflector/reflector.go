@@ -393,7 +393,7 @@ func (r *Reflector) issueStatusAuthorized(ctx context.Context, mapping store.Map
 		return false, fmt.Errorf("%w: cached owner announcement missing", nostrauthz.ErrAuthorityUnavailable)
 	}
 	if err := json.Unmarshal([]byte(mapping.AnnouncementEventJSON), &ownerAnnouncement); err != nil {
-		return false, fmt.Errorf("%w: decode cached owner announcement: %v", nostrauthz.ErrAuthorityUnavailable, err)
+		return false, fmt.Errorf("%w: decode cached owner announcement: %w", nostrauthz.ErrAuthorityUnavailable, err)
 	}
 	coord := fmt.Sprintf("%d:%s:%s", relay.KindRepositoryAnnouncement, mapping.Pubkey, mapping.RepoID)
 	pool := []nostr.Event{ownerAnnouncement}
@@ -409,7 +409,7 @@ func (r *Reflector) issueStatusAuthorized(ctx context.Context, mapping store.Map
 	defer cancel()
 	source, err := nostr.RelayConnect(fetchCtx, relayURL, nostr.RelayOptions{})
 	if err != nil {
-		return false, fmt.Errorf("%w: query maintainer announcements: %v", nostrauthz.ErrAuthorityUnavailable, err)
+		return false, fmt.Errorf("%w: query maintainer announcements: %w", nostrauthz.ErrAuthorityUnavailable, err)
 	}
 	defer source.Close()
 	sub, err := source.Subscribe(fetchCtx, nostr.Filter{
@@ -418,7 +418,7 @@ func (r *Reflector) issueStatusAuthorized(ctx context.Context, mapping store.Map
 		Limit: 200,
 	}, nostr.SubscriptionOptions{})
 	if err != nil {
-		return false, fmt.Errorf("%w: subscribe maintainer announcements: %v", nostrauthz.ErrAuthorityUnavailable, err)
+		return false, fmt.Errorf("%w: subscribe maintainer announcements: %w", nostrauthz.ErrAuthorityUnavailable, err)
 	}
 	for {
 		select {
@@ -719,14 +719,14 @@ func (r *Reflector) reflectPRUpdate(ctx context.Context, mapping store.Mapping, 
 			errs = append(errs, fmt.Sprintf("unsafe clone URL %q: %v", cloneURL, err))
 			continue
 		}
-		if err := gitFetch(ctx, repoPath, cloneURL, refspec); err != nil {
+		if err := bareRun(ctx, repoPath, "fetch", cloneURL, refspec); err != nil {
 			errs = append(errs, err.Error())
 			continue
 		}
 		// A PR update is a new revision of the existing PR branch. Rebased PRs are
 		// expected to force-move this ref; Gitea observes the changed head on its
 		// next branch synchronization.
-		if err := updateBareRef(ctx, repoPath, "refs/heads/"+root.HeadBranch, tip); err != nil {
+		if err := bareRun(ctx, repoPath, "update-ref", "refs/heads/"+root.HeadBranch, tip); err != nil {
 			r.logger.Warn("reflector: failed to update PR head branch for PR update", "event", ev.ID.Hex(), "root", rootID, "branch", root.HeadBranch, "tip", tip, "error", err)
 			return false, nil
 		}
@@ -765,11 +765,11 @@ func (r *Reflector) materializeTipBranch(ctx context.Context, mapping store.Mapp
 			errs = append(errs, fmt.Sprintf("unsafe clone URL %q: %v", cloneURL, err))
 			continue
 		}
-		if err := gitFetch(ctx, repoPath, cloneURL, refspec); err != nil {
+		if err := bareRun(ctx, repoPath, "fetch", cloneURL, refspec); err != nil {
 			errs = append(errs, err.Error())
 			continue
 		}
-		if err := updateBareRef(ctx, repoPath, "refs/heads/"+branch, tip); err != nil {
+		if err := bareRun(ctx, repoPath, "update-ref", "refs/heads/"+branch, tip); err != nil {
 			return err
 		}
 		if err := r.store.RecordPendingNostrRef(ctx, store.PendingNostrRef{
@@ -848,30 +848,6 @@ func (r *Reflector) recordPatchOnly(ctx context.Context, mapping store.Mapping, 
 	return true, nil
 }
 
-func gitFetch(ctx context.Context, repoPath string, remote string, refspec string) error {
-	out, err := exec.CommandContext(ctx, "git", "--git-dir", repoPath, "fetch", remote, refspec).CombinedOutput()
-	if err != nil {
-		msg := strings.TrimSpace(string(out))
-		if msg != "" {
-			return fmt.Errorf("git fetch %s %s: %w: %s", remote, refspec, err, msg)
-		}
-		return fmt.Errorf("git fetch %s %s: %w", remote, refspec, err)
-	}
-	return nil
-}
-
-func updateBareRef(ctx context.Context, repoPath string, ref string, value string) error {
-	out, err := exec.CommandContext(ctx, "git", "--git-dir", repoPath, "update-ref", ref, value).CombinedOutput()
-	if err != nil {
-		msg := strings.TrimSpace(string(out))
-		if msg != "" {
-			return fmt.Errorf("git update-ref %s %s: %w: %s", ref, value, err, msg)
-		}
-		return fmt.Errorf("git update-ref %s %s: %w", ref, value, err)
-	}
-	return nil
-}
-
 func resolveBaseBranch(ctx context.Context, repoPath string) (string, error) {
 	if out, err := exec.CommandContext(ctx, "git", "--git-dir", repoPath, "symbolic-ref", "--short", "HEAD").CombinedOutput(); err == nil {
 		base := strings.TrimSpace(string(out))
@@ -881,23 +857,11 @@ func resolveBaseBranch(ctx context.Context, repoPath string) (string, error) {
 		}
 	}
 	for _, candidate := range []string{"main", "master"} {
-		if err := verifyBareCommit(ctx, repoPath, "refs/heads/"+candidate); err == nil {
+		if err := bareRun(ctx, repoPath, "rev-parse", "--verify", "refs/heads/"+candidate+"^{commit}"); err == nil {
 			return candidate, nil
 		}
 	}
 	return "", fmt.Errorf("no symbolic HEAD, main, or master branch in %s", repoPath)
-}
-
-func verifyBareCommit(ctx context.Context, repoPath string, rev string) error {
-	out, err := exec.CommandContext(ctx, "git", "--git-dir", repoPath, "rev-parse", "--verify", rev+"^{commit}").CombinedOutput()
-	if err != nil {
-		msg := strings.TrimSpace(string(out))
-		if msg != "" {
-			return fmt.Errorf("git rev-parse %s: %w: %s", rev, err, msg)
-		}
-		return fmt.Errorf("git rev-parse %s: %w", rev, err)
-	}
-	return nil
 }
 
 func applyPatchContentBranch(ctx context.Context, repoPath string, base string, branch string, content string) error {
@@ -935,7 +899,7 @@ func applyPatchContentBranch(ctx context.Context, repoPath string, base string, 
 	if err != nil {
 		return err
 	}
-	return updateBareRef(ctx, repoPath, "refs/heads/"+branch, strings.TrimSpace(head))
+	return bareRun(ctx, repoPath, "update-ref", "refs/heads/"+branch, strings.TrimSpace(head))
 }
 
 func bareRun(ctx context.Context, repoPath string, args ...string) error {
@@ -997,7 +961,7 @@ func patchFallbackBranchName(ev *nostr.Event) string {
 }
 
 func bareRefExists(ctx context.Context, repoPath string, ref string) bool {
-	return verifyBareCommit(ctx, repoPath, ref) == nil
+	return bareRun(ctx, repoPath, "rev-parse", "--verify", ref+"^{commit}") == nil
 }
 
 func sanitizeBranchName(name string) string {
