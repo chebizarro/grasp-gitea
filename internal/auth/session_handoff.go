@@ -111,20 +111,7 @@ func normalizeRedirectURI(raw string) (string, error) {
 	u.Path = cleaned
 	u.RawPath = ""
 	u.Fragment = ""
-	return u.EscapedPath() + querySuffix(u), nil
-}
-
-func querySuffix(u *url.URL) string {
-	if u == nil {
-		return ""
-	}
-	if u.ForceQuery && u.RawQuery == "" {
-		return "?"
-	}
-	if u.RawQuery != "" {
-		return "?" + u.RawQuery
-	}
-	return ""
+	return u.RequestURI(), nil
 }
 
 func canonicalSessionAudience(raw string) (string, error) {
