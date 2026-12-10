@@ -612,26 +612,17 @@ func (s *Service) patchMembers(ctx context.Context, host string, current []strin
 			}
 		}
 		switch o {
-		case "add":
-			if !strings.EqualFold(path, "members") && path != "" {
+		case "add", "replace":
+			if !strings.EqualFold(path, "members") && (o != "add" || path != "") {
 				return nil, fmt.Errorf("unsupported Group PATCH path")
 			}
 			ids, e := s.validateMembers(ctx, host, vals)
 			if e != nil {
 				return nil, e
 			}
-			for _, id := range ids {
-				set[id] = true
+			if o == "replace" {
+				set = map[string]bool{}
 			}
-		case "replace":
-			if !strings.EqualFold(path, "members") {
-				return nil, fmt.Errorf("unsupported Group PATCH path")
-			}
-			ids, e := s.validateMembers(ctx, host, vals)
-			if e != nil {
-				return nil, e
-			}
-			set = map[string]bool{}
 			for _, id := range ids {
 				set[id] = true
 			}
