@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -479,13 +480,9 @@ func (s *Service) AuthorizePackageRequest(ctx context.Context, req PackageAuthor
 		if !policy.Enabled {
 			return ErrPackageDenied
 		}
-		allowed := map[string]bool{}
-		for _, f := range policy.AllowedFamilies {
-			allowed[f] = true
-		}
 		allPublic := true
 		for _, c := range req.Coordinates {
-			if !allowed[c.Family] {
+			if !slices.Contains(policy.AllowedFamilies, c.Family) {
 				return ErrPackageDenied
 			}
 			now := s.now().UTC()
@@ -499,9 +496,6 @@ func (s *Service) AuthorizePackageRequest(ctx context.Context, req PackageAuthor
 			}
 			if errors.Is(err, sql.ErrNoRows) && policy.AllocationMode == store.TenantPackageAllocationOpen {
 				if !c.Creation || req.Principal == nil {
-					if c.Write {
-						return ErrPackageDenied
-					}
 					return ErrPackageDenied
 				}
 				member, e := s.currentMember(ctx, t.Host, *req.Principal)
