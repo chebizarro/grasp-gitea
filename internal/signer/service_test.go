@@ -356,4 +356,34 @@ func TestConnectorReceivesCancellationDetachedContext(t *testing.T) {
 	if err := connCtx.Err(); err != nil {
 		t.Fatalf("connector context must survive caller cancellation, got %v", err)
 	}
+	if err := svc.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if !errors.Is(connCtx.Err(), context.Canceled) {
+		t.Fatalf("connector context must be canceled on service close, got %v", connCtx.Err())
+	}
+}
+
+func TestConnectBunkerCancelsInFlightHandshake(t *testing.T) {
+	started := make(chan context.Context, 1)
+	connector := func(ctx context.Context, _ string, _ string) (BunkerSigner, error) {
+		started <- ctx
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	result := make(chan error, 1)
+	go func() {
+		_, err := connectBunker(ctx, connector, "", "")
+		result <- err
+	}()
+	connCtx := <-started
+	cancel()
+	if err := <-result; !errors.Is(err, context.Canceled) {
+		t.Fatalf("connectBunker error = %v, want cancellation", err)
+	}
+	if !errors.Is(connCtx.Err(), context.Canceled) {
+		t.Fatalf("handshake context must be canceled, got %v", connCtx.Err())
+	}
 }

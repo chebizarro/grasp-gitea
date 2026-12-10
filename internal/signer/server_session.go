@@ -12,7 +12,6 @@ import (
 	"time"
 
 	"fiatjaf.com/nostr"
-	"fiatjaf.com/nostr/nip46"
 	"golang.org/x/crypto/nacl/secretbox"
 
 	"github.com/sharegap/grasp-gitea/internal/store"
@@ -182,47 +181,8 @@ func connectSignetSession(ctx context.Context, st bridgeSessionStore, clientKey 
 	return signer, nil
 }
 
-// connectBunkerDetached gives the long-lived bridge client its own context,
-// but cancels that context if the caller or handshake timeout wins. Successful
-// connections keep the context alive for their response subscription.
 func connectBunkerDetached(ctx context.Context, clientKey nostr.SecretKey, bunkerURL string) (BunkerSigner, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, fmt.Errorf("connect bunker: %w", err)
-	}
-	type result struct {
-		client *nip46.BunkerClient
-		err    error
-	}
-	resultCh := make(chan result, 1)
-	connCtx, connCancel := context.WithCancel(context.Background())
-	go func() {
-		client, err := nip46.ConnectBunker(connCtx, clientKey, bunkerURL, nil, func(string) {})
-		resultCh <- result{client: client, err: err}
-	}()
-	timer := time.NewTimer(connectTimeout)
-	defer timer.Stop()
-	select {
-	case r := <-resultCh:
-		if err := ctx.Err(); err != nil {
-			connCancel()
-			return nil, fmt.Errorf("connect bunker: %w", err)
-		}
-		if r.err != nil {
-			connCancel()
-			return nil, r.err
-		}
-		if r.client == nil {
-			connCancel()
-			return nil, fmt.Errorf("connector returned no bunker client")
-		}
-		return &managedBunkerSigner{BunkerSigner: r.client, cancel: connCancel}, nil
-	case <-timer.C:
-		connCancel()
-		return nil, fmt.Errorf("connect bunker: %w", context.DeadlineExceeded)
-	case <-ctx.Done():
-		connCancel()
-		return nil, fmt.Errorf("connect bunker: %w", ctx.Err())
-	}
+	return connectBunker(ctx, connectNIP46Bunker, clientKey.Hex(), bunkerURL)
 }
 
 const sessionSealPrefix = byte(1)
