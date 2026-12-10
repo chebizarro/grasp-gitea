@@ -1,35 +1,6 @@
-# Full-proxy overlay: apply ONLY during the cutover described in
-# docs/fullproxy-cutover-runbook.md.
-#
-#   docker compose \
-#     -f docker-compose.yml \
-#     -f deploy/docker-compose.hardening.yml \
-#     -f deploy/docker-compose.fullproxy.yml \
-#     up -d
-#
-# This is a separate file because it requires two secret files that ordinary
-# deployments do not have. Compose fails to start if a declared secret file is
-# missing, so keeping them here means the base hardening overlay still works
-# before the cutover.
-#
-# Create the secrets first:
-#   mkdir -p ./secrets
-#   echo "current:$(openssl rand -base64 32)" > ./secrets/grasp-credential-keys
-#   openssl rand -base64 32 > ./secrets/grasp-edge-shared-secret
-#   chmod 600 ./secrets/grasp-credential-keys ./secrets/grasp-edge-shared-secret
-#
-# BACK UP grasp-credential-keys. Losing every key in the ring makes stored
-# hidden PATs undecryptable; they must then be deleted from Gitea and
-# re-provisioned.
-#
-# PREREQUISITE THIS FILE CANNOT ENFORCE: Gitea must have no published ports.
-# Compose merges `ports` additively, so an overlay cannot remove a publication
-# declared by the base file. Remove it there, and verify with:
-#
-#   docker compose config | grep -A5 'gitea:' | grep -i published
-#
-# If Gitea is reachable from outside the private network, bridge scope
-# enforcement is bypassable and this cutover is unsafe.
+# Apply only during the cutover in docs/fullproxy-cutover-runbook.md.
+# Gitea must not publish any ports. Remove publications from the base file:
+# Compose merges ports additively, and direct access bypasses the bridge.
 
 services:
   grasp-bridge:
