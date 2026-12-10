@@ -163,18 +163,6 @@ func TestValidHexPattern(t *testing.T) {
 	}
 }
 
-func TestTagValue(t *testing.T) {
-	tags := nostr.Tags{
-		{"p", "somepubkey"},
-	}
-	if v := tagValue(tags, "p"); v != "somepubkey" {
-		t.Errorf("expected 'somepubkey', got %q", v)
-	}
-	if v := tagValue(tags, "missing"); v != "" {
-		t.Errorf("expected empty for missing tag, got %q", v)
-	}
-}
-
 func TestNewServiceStoresFields(t *testing.T) {
 	resolver := &stubResolver{}
 	logger := testLogger()

@@ -621,8 +621,8 @@ func (s *Service) fetchPRTip(ctx context.Context, repoPath string, ev *nostr.Eve
 	if ev == nil || !validNostrEventID.MatchString(ev.ID.Hex()) {
 		return nil
 	}
-	tipSHA := tagValue(ev.Tags, "c")
-	if !validHex.MatchString(tipSHA) {
+	tip := ev.Tags.Find("c")
+	if tip == nil || !validHex.MatchString(tip[1]) {
 		return nil
 	}
 	cloneURLs := tagValues(ev.Tags, "clone")
@@ -630,7 +630,7 @@ func (s *Service) fetchPRTip(ctx context.Context, repoPath string, ev *nostr.Eve
 		return nil
 	}
 	ref := "refs/nostr/" + ev.ID.Hex()
-	refspec := "+" + tipSHA + ":" + ref
+	refspec := "+" + tip[1] + ":" + ref
 	var errs []string
 	for _, cloneURL := range cloneURLs {
 		if err := s.git.Fetch(ctx, repoPath, cloneURL, []string{refspec}); err != nil {
@@ -845,7 +845,12 @@ func prEventMatchesRepo(ev *nostr.Event, coord string) bool {
 	if ev == nil || (ev.Kind != nostr.KindGitPullRequest && ev.Kind != nostr.KindGitPullRequestUpdate) {
 		return false
 	}
-	return tagValue(ev.Tags, "a") == coord && tagValue(ev.Tags, "c") != "" && len(tagValues(ev.Tags, "clone")) > 0
+	var eventCoord string
+	if tag := ev.Tags.Find("a"); tag != nil {
+		eventCoord = tag[1]
+	}
+	tip := ev.Tags.Find("c")
+	return eventCoord == coord && tip != nil && tip[1] != "" && len(tagValues(ev.Tags, "clone")) > 0
 }
 
 func repoCoordinate(mapping store.Mapping) string {
@@ -858,14 +863,6 @@ func repoPathForMapping(repositoriesDir string, mapping store.Mapping) string {
 		repoName = mapping.RepoID
 	}
 	return filepath.Join(repositoriesDir, mapping.Owner, repoName+".git")
-}
-
-func tagValue(tags nostr.Tags, key string) string {
-	v := tags.Find(key)
-	if v == nil {
-		return ""
-	}
-	return v[1]
 }
 
 func tagValues(tags nostr.Tags, key string) []string {

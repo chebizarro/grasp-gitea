@@ -226,7 +226,7 @@ func (r *Runner) handleEvent(ctx context.Context, ev *nostr.Event, coordinate *n
 		}
 	} else {
 		if ev.Kind == nostr.KindRepositoryState {
-			repoID := tagValue(ev.Tags, "d")
+			repoID := ev.Tags.GetD()
 			if repoID == "" {
 				return nil
 			}

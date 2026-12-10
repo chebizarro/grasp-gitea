@@ -776,7 +776,7 @@ jobs:
 		if json.Unmarshal(item.Payload, &ev) != nil {
 			continue
 		}
-		if ev.Kind == wire.WorkflowProgress && tagValue(ev, "status") == "concluded" && tagValue(ev, "d") == run {
+		if ev.Kind == wire.WorkflowProgress && tagValue(ev, "status") == "concluded" && ev.Tags.GetD() == run {
 			concludedProgress = true
 		}
 		if ev.Kind == wire.WorkflowResult {
