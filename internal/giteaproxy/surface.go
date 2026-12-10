@@ -246,46 +246,6 @@ func containerAction(r *http.Request) Action {
 	return methodAction(r)
 }
 
-// dockerTokenScope maps the docker-requested access (the repeated `scope`
-// query parameter, `resource:name:action[,action...]`) to the bridge scope
-// the exchange requires. Pull-only needs packages:read; push or delete needs
-// packages:write. No requested scope (a bare `docker login` probe) is an
-// authentication check and needs packages:read. Any malformed scope or
-// unknown action returns "" so the exchange fails closed rather than
-// guessing at authority.
-func dockerTokenScope(r *http.Request) string {
-	requested := r.URL.Query()["scope"]
-	if len(requested) == 0 {
-		return auth.ScopePackagesRead
-	}
-	write := false
-	for _, s := range requested {
-		// Strictly resource:name:actions with non-empty components and a
-		// recognized resource type. Anything looser risks the bridge and
-		// Gitea interpreting the same scope differently.
-		parts := strings.SplitN(s, ":", 3)
-		if len(parts) != 3 || parts[0] == "" || parts[1] == "" || parts[2] == "" {
-			return ""
-		}
-		if parts[0] != "repository" {
-			return ""
-		}
-		for _, action := range strings.Split(parts[2], ",") {
-			switch action {
-			case "pull":
-			case "push", "delete", "*":
-				write = true
-			default:
-				return ""
-			}
-		}
-	}
-	if write {
-		return auth.ScopePackagesWrite
-	}
-	return auth.ScopePackagesRead
-}
-
 func isLFSPath(path string) bool {
 	return strings.Contains(path, "/info/lfs/") || strings.HasSuffix(path, "/info/lfs")
 }
