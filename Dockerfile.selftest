@@ -1,10 +1,10 @@
 # syntax=docker/dockerfile:1.6
-FROM golang:1.25-alpine
+FROM golang:1.25-alpine@sha256:1ae0735f00daffa3aaf1363a5184c0d2dc55c78e3db4ec70241cdac97bf84b59
 ARG PRIVATE_MODULE_AUTH="required"
 ENV GOPRIVATE=git.sharegap.net/*
 WORKDIR /src
 RUN apk add --no-cache git git-daemon build-base
-COPY . .
+COPY go.mod go.sum ./
 RUN --mount=type=secret,id=git-credentials,target=/root/.git-credentials \
 	set -eu; \
 	if [ -s /root/.git-credentials ]; then \
@@ -17,7 +17,8 @@ RUN --mount=type=secret,id=git-credentials,target=/root/.git-credentials \
 	  echo "See docs/deploy/private-module-auth.md for the exact CI recipe." >&2; \
 	  exit 78; \
 	fi; \
-	go mod tidy -diff; \
 	go mod download all
+COPY . .
 ENV GOPROXY=off GONOPROXY=none
+RUN go mod tidy -diff
 CMD ["go", "test", "./...", "-count=1"]
