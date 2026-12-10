@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -205,7 +206,17 @@ func TestFilterTargetsTrustedAuthorsAndEverySupportedDTag(t *testing.T) {
 	if len(filter.Authors) != 1 || filter.Authors[0] != author.Public() {
 		t.Fatalf("authors = %v", filter.Authors)
 	}
-	if len(filter.Tags["d"]) != len(policy.SupportedDesiredPolicies()) {
+	want := []string{
+		"service:grasp-bridge:access",
+		"service:grasp-bridge:ci",
+		"service:grasp-bridge:embedded-relay",
+		"service:grasp-bridge:full-proxy",
+		"service:grasp-bridge:hive-ci",
+		"service:grasp-bridge:profile-sync",
+		"service:grasp-bridge:provision",
+		"service:grasp-bridge:relays",
+	}
+	if !slices.Equal(filter.Tags["d"], want) {
 		t.Fatalf("d tags = %v", filter.Tags["d"])
 	}
 }
