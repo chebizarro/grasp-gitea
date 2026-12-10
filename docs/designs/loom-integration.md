@@ -1,6 +1,6 @@
 # Design: Loom Integration for grasp-gitea (Decentralized CI over Nostr)
 
-Status: **Proposed (design-only)** · Bead: `phase1-yk8` · Owner: bridge team · Item **F** of the security & completeness remediation plan (`docs/reviews/security-remediation-plan.md`)
+Status: **Proposed (design-only)** · Bead: `phase1-yk8` · Owner: bridge team
 
 > This is a **design pass only** — no code is implemented in this bead. It defines
 > which Loom-protocol events grasp-gitea consumes/publishes, their Nostr kinds,
