@@ -49,13 +49,13 @@ func hydrationGit(ctx context.Context, log *slog.Logger, cwd string, limit int, 
 }
 
 func runHydrationGit(ctx context.Context, log *slog.Logger, cwd string, input io.Reader, limit int, args ...string) ([]byte, error) {
-	return runBoundedGit(ctx, log, cwd, input, nil, limit, "http", "", args...)
+	return runGitProcess(ctx, log, cwd, input, nil, limit, "http", "", 0, args...)
 }
 
 // RunLocalGit runs trusted local plumbing without network transports. If dst
 // is set, the caller owns response deadlines and the byte stream is not captured.
 func RunLocalGit(ctx context.Context, log *slog.Logger, cwd string, input io.Reader, dst io.Writer, limit int, args ...string) ([]byte, error) {
-	return runBoundedGit(ctx, log, cwd, input, dst, limit, "file", "", args...)
+	return runGitProcess(ctx, log, cwd, input, dst, limit, "file", "", 0, args...)
 }
 
 // RunLimitedLocalGit applies RLIMIT_FSIZE to Git and every child. A caller must
@@ -65,10 +65,6 @@ func RunLimitedLocalGit(ctx context.Context, log *slog.Logger, cwd string, input
 		return nil, errors.New("Git file budget exhausted")
 	}
 	return runGitProcess(ctx, log, cwd, input, nil, limit, "file", "", maxFile, args...)
-}
-
-func runBoundedGit(ctx context.Context, log *slog.Logger, cwd string, input io.Reader, dst io.Writer, limit int, transports, protocol string, args ...string) ([]byte, error) {
-	return runGitProcess(ctx, log, cwd, input, dst, limit, transports, protocol, 0, args...)
 }
 
 func runGitProcess(ctx context.Context, log *slog.Logger, cwd string, input io.Reader, dst io.Writer, limit int, transports, protocol string, maxFile int64, args ...string) ([]byte, error) {

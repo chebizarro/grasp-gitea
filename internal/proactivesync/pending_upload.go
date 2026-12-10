@@ -75,7 +75,7 @@ func (h *Hydrator) servePendingUpload(ctx context.Context, w http.ResponseWriter
 		args = append(args, "--advertise-refs")
 	}
 	v2 := r.Header.Get("Git-Protocol") == "version=2"
-	out, err := runBoundedGit(ctx, h.sync.logger, empty, input, nil, gitOutputLimit, "", r.Header.Get("Git-Protocol"), append(args, ".")...)
+	out, err := runGitProcess(ctx, h.sync.logger, empty, input, nil, gitOutputLimit, "", r.Header.Get("Git-Protocol"), 0, append(args, ".")...)
 	if err != nil && (!rpc || len(out) == 0) {
 		http.Error(w, "pending Git upload refused", 400)
 		return true
