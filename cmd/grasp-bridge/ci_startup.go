@@ -677,7 +677,7 @@ func resolveCINixSource(ctx context.Context, cfg config.Config, sqlite *store.SQ
 		}
 		return []graspci.NixSource{s}, nil
 	}
-	if t.Event.Kind == 30063 {
+	if t.Event.Kind == nostr.KindReleaseArtifactSets {
 		if !maintainers[t.Event.PubKey.Hex()] || t.Event.CreatedAt < nostr.Now()-1800 {
 			return nil, nil
 		}
@@ -895,19 +895,19 @@ func ciNixDefaultState(ctx context.Context, a *repoadmission.Service, c nostraut
 func ciNixRelease(ctx context.Context, a *repoadmission.Service, ev nostr.Event, repo string) (string, nostr.Tags, workflow.Trigger, error) {
 	var empty workflow.Trigger
 	app, version, channel, commit := ciNixSingle(ev, "a"), ciNixSingle(ev, "version"), ciNixSingle(ev, "c"), ciNixSingle(ev, "commit")
-	identifier, ok := strings.CutPrefix(app, "32267:"+ev.PubKey.Hex()+":")
+	identifier, ok := strings.CutPrefix(app, strconv.Itoa(int(nostr.KindSoftwareApplication))+":"+ev.PubKey.Hex()+":")
 	if !ok || identifier == "" || version == "" || channel == "" || len(commit) != 40 || ciNixSingle(ev, "i") != identifier || ciNixSingle(ev, "d") != identifier+"@"+version {
 		return "", nil, empty, nil
 	}
 	appBound := false
-	err := a.WalkVisible(ctx, nostr.Filter{Kinds: []nostr.Kind{32267}, Authors: []nostr.PubKey{ev.PubKey}, Tags: nostr.TagMap{"d": {identifier}}}, func(e nostr.Event) bool {
+	err := a.WalkVisible(ctx, nostr.Filter{Kinds: []nostr.Kind{nostr.KindSoftwareApplication}, Authors: []nostr.PubKey{ev.PubKey}, Tags: nostr.TagMap{"d": {identifier}}}, func(e nostr.Event) bool {
 		appBound = ciNixSingle(e, "d") == identifier && ciNixSingle(e, "name") != "" && ciNixContains(e, "a", repo)
 		return !appBound
 	})
 	if err != nil || !appBound {
 		return "", nil, empty, err
 	}
-	tags := nostr.Tags{{"a", "30063:" + ev.PubKey.Hex() + ":" + identifier + "@" + version, "", ev.ID.Hex()}, {"release", app, version, channel}}
+	tags := nostr.Tags{{"a", strconv.Itoa(int(nostr.KindReleaseArtifactSets)) + ":" + ev.PubKey.Hex() + ":" + identifier + "@" + version, "", ev.ID.Hex()}, {"release", app, version, channel}}
 	ids := map[string]bool{}
 	platforms := map[string]bool{}
 	for _, tag := range ev.Tags {
@@ -1011,7 +1011,7 @@ func ciNixPRThread(ctx context.Context, a *repoadmission.Service, coordinate, ro
 	if commit == "" {
 		return nil, "", "", nil
 	}
-	return nostr.Tags{{"E", rootID}, {"K", "1618"}, {"P", root.PubKey.Hex()}, {"e", parentID}, {"k", strconv.Itoa(int(parent.Kind))}, {"p", parent.PubKey.Hex()}}, commit, branch, nil
+	return nostr.Tags{{"E", rootID}, {"K", strconv.Itoa(int(nostr.KindGitPullRequest))}, {"P", root.PubKey.Hex()}, {"e", parentID}, {"k", strconv.Itoa(int(parent.Kind))}, {"p", parent.PubKey.Hex()}}, commit, branch, nil
 }
 
 func (d ciRelayDialer) Probe(ctx context.Context, endpoint string) (relay.Capabilities, error) {
