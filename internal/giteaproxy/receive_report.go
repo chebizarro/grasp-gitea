@@ -5,11 +5,9 @@ import (
 	"strconv"
 )
 
-// receiveReportCommitted recognizes report-status and report-status-v2,
+// receivedRefs recognizes report-status and report-status-v2,
 // including when their packet stream is sent on sideband channel 1. Channel
 // 2 progress and channel 3 errors cannot be mistaken for committed updates.
-func receiveReportCommitted(report []byte) bool { return len(receivedRefs(report)) > 0 }
-
 func receivedRefs(report []byte) []string {
 	var refs []string
 	var band []byte

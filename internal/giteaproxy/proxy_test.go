@@ -11,6 +11,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -266,18 +267,18 @@ func TestReceiveReportCommitDetection(t *testing.T) {
 	const ngRef = "ng refs/heads/next hook declined\n"
 	for _, tc := range []struct {
 		wire string
-		want bool
+		want []string
 	}{
-		{pkt(unpack) + pkt(ngRef) + "0000", false},
-		{pkt(unpack) + pkt(okRef), false},
-		{pkt("\x01" + pkt(unpack) + pkt(okRef) + "0000"), false},
-		{pkt("\x01"+pkt(unpack)+pkt(okRef)) + "0000", false},
-		{pkt(unpack) + pkt(ngRef) + pkt(okRef) + "0000", true},
-		{pkt("\x02"+pkt(okRef)) + pkt("\x01"+pkt(unpack)+pkt(ngRef)+"0000") + "0000", false},
-		{pkt("\x01"+pkt(unpack)) + pkt("\x01"+pkt(okRef)+"0000") + "0000", true},
+		{pkt(unpack) + pkt(ngRef) + "0000", nil},
+		{pkt(unpack) + pkt(okRef), nil},
+		{pkt("\x01" + pkt(unpack) + pkt(okRef) + "0000"), nil},
+		{pkt("\x01"+pkt(unpack)+pkt(okRef)) + "0000", nil},
+		{pkt(unpack) + pkt(ngRef) + pkt(okRef) + "0000", []string{"refs/heads/main"}},
+		{pkt("\x02"+pkt(okRef)) + pkt("\x01"+pkt(unpack)+pkt(ngRef)+"0000") + "0000", nil},
+		{pkt("\x01"+pkt(unpack)) + pkt("\x01"+pkt(okRef)+"0000") + "0000", []string{"refs/heads/main"}},
 	} {
-		if got := receiveReportCommitted([]byte(tc.wire)); got != tc.want {
-			t.Fatalf("wire %q: committed=%v, want %v", tc.wire, got, tc.want)
+		if got := receivedRefs([]byte(tc.wire)); !slices.Equal(got, tc.want) {
+			t.Fatalf("wire %q: refs=%v, want %v", tc.wire, got, tc.want)
 		}
 	}
 }
