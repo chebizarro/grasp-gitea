@@ -574,12 +574,7 @@ func (s *SQLiteStore) ListTerminalPATCredentials(ctx context.Context, state stri
 // while preserving the row's terminal state, so failing rows sort to the
 // back of the fair-retry queue.
 func (s *SQLiteStore) RecordTerminalDeleteFailure(ctx context.Context, giteaUserID, generation int64, lastError string) error {
-	_, err := s.db.ExecContext(ctx, `
-		UPDATE gitea_pat_credentials
-		SET delete_attempts = delete_attempts + 1, last_error = ?
-		WHERE gitea_user_id = ? AND generation = ?
-	`, lastError, giteaUserID, generation)
-	return err
+	return s.RecordPATDeleteFailure(ctx, giteaUserID, generation, lastError)
 }
 
 // DeletePATCredential removes a terminal reconciled row after its Gitea PAT
