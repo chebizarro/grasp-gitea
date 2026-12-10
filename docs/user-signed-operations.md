@@ -2,7 +2,7 @@
 
 ## Mode selection
 
-Set `SIGNER_MASTER_KEY` to enable persistent user signing. The value must decode to exactly 32 bytes from base64 or hex and is used to encrypt persisted NIP-46 signer grants.
+Set `SIGNER_MASTER_KEY` to enable persistent user signing. The value must decode to exactly 32 bytes from base64 or hex and is used to encrypt the reusable NIP-46 client credentials and bunker URI at rest.
 
 If `SIGNER_MASTER_KEY` is empty, the signer subsystem is disabled and the bridge stays in legacy bridge-signed transition mode where implemented. This compatibility fallback is intentional.
 
@@ -21,7 +21,7 @@ Content-Type: application/json
 {"bunker_uri":"bunker://..."}
 ```
 
-Owners need a grant for owner-authored repository state (`30618`). Contributors need their own linked grants before Gitea-authored PR, issue, comment, status, patch, or label events can publish under their pubkey.
+Owners need a grant for owner-authored repository state (`30618`). Contributors link their own grants through NIP-46 login/linking before Gitea-authored PR, issue, comment, status, patch, or label events can publish under their pubkey.
 
 ## Queue operations
 
@@ -32,7 +32,7 @@ GET /outbound-events?limit=50
 Authorization: Bearer <ADMIN_API_TOKEN>
 ```
 
-Watch these metrics:
+Queue entries include the template, attempt count, next retry time, last error and published event ID when available. Watch these metrics:
 
 - `outbox_queue_depth`
 - `outbox_published`

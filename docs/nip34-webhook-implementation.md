@@ -46,17 +46,9 @@ PROACTIVE_SYNC_INTERVAL=1h
 `GRASP05_ENABLED` (see `docs/deploy/grasp05-archive.md`). The bridge reads
 these values from its process environment; it does not load env files.
 
-When `SIGNER_MASTER_KEY` is empty, the persistent signer service is disabled and the bridge runs in legacy bridge-signed transition mode where applicable. This fallback is intentional for migration compatibility and should not be removed from code during documentation-only work.
-
 ## Signer authorization
 
-`POST /signer/authorize` creates a persistent NIP-46 signer grant from a bunker URI. The request must be authenticated with the admin bearer token.
-
-Request:
-
-```json
-{"bunker_uri":"bunker://..."}
-```
+See [User-Signed NIP-34 Operations](user-signed-operations.md) for signer mode selection, grant requests, queue inspection and metrics.
 
 Success response includes:
 
@@ -70,18 +62,9 @@ Success response includes:
 }
 ```
 
-The grant stores the bridge's reusable NIP-46 client credentials and bunker URI encrypted at rest with `SIGNER_MASTER_KEY`. Owners use this flow for owner-authored repository state. Contributors link their own signer grants through the NIP-46 login/linking flow before their Gitea-authored collaboration events can be published.
+## Webhook delivery
 
-## Outbound signing queue
-
-`GET /outbound-events?limit=50` is the admin queue inspection endpoint. It shows queued unsigned templates and their state, attempts, next retry time, last error, and published event id when available.
-
-Queue behavior:
-
-- Events are deduplicated before publish.
-- Offline bunkers cause retry/backoff instead of silent drops.
-- Repeated failures surface as dead-lettered queue entries and metrics.
-- Metrics include `outbox_queue_depth`, `outbox_published`, `outbox_retried`, `outbox_dead_lettered`, `bridge_signed_fallback`, and `unlinked_actor_skipped`.
+Events are deduplicated before publish. Offline bunkers cause retries with backoff rather than silent drops; repeated failures surface as dead-lettered entries and metrics.
 
 ## Gitea system webhook setup
 
