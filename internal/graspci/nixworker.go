@@ -618,7 +618,7 @@ func (w *NixWorker) driveRun(ctx context.Context, id string) error {
 					}
 					pendingSecrets = true
 				}
-				if !permiss.Allowed || !containsNixJob(ready, j.ID) {
+				if !permiss.Allowed || !slices.Contains(ready, j.ID) {
 					continue
 				}
 				gates, err := w.gates(ctx, validator, id, j.ID)
@@ -790,14 +790,6 @@ func (w *NixWorker) renewLease(ctx context.Context, lease store.ParityCILease) (
 	return latest, latest.Revision != lease.Revision, nil
 }
 
-func containsNixJob(jobs []string, id string) bool {
-	for _, job := range jobs {
-		if job == id {
-			return true
-		}
-	}
-	return false
-}
 func tagValue(event nostr.Event, name string) string {
 	for _, tag := range event.Tags {
 		if len(tag) >= 2 && tag[0] == name {
