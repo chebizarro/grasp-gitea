@@ -120,9 +120,6 @@ func (s *Service) init(ctx context.Context, path string) error {
 	_, err := s.git(ctx, path, "init", "--bare", "--template=", "--object-format=sha1", ".")
 	return err
 }
-func (s *Service) transfer(ctx context.Context, from, to, ref, oid string) error {
-	return s.transferWithLimit(ctx, from, to, ref, oid, 0)
-}
 func (s *Service) transferWithLimit(ctx context.Context, from, to, ref, oid string, maxFile int64) error {
 	if err := realDir(from, false); err != nil {
 		return err

@@ -112,7 +112,7 @@ func (s *Service) Mirror(ctx context.Context, item repoadmission.FeedItem, repos
 			return err
 		}
 		if len(prior) == 0 {
-			if err = s.transfer(ctx, source, path, ref, row.Commit); err != nil {
+			if err = s.transferWithLimit(ctx, source, path, ref, row.Commit, 0); err != nil {
 				return err
 			}
 		}
