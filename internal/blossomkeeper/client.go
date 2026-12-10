@@ -59,7 +59,7 @@ func (c *Client) request(ctx context.Context, method, path, action, digest strin
 	var encoded []byte
 	if action != "" {
 		now := time.Now().Unix()
-		e := nostr.Event{Kind: 24242, CreatedAt: nostr.Timestamp(now), Content: "GRASP Blossom retention", Tags: nostr.Tags{{"t", action}, {"server", c.host}, {"expiration", strconv.FormatInt(now+300, 10)}}}
+		e := nostr.Event{Kind: nostr.KindBlobs, CreatedAt: nostr.Timestamp(now), Content: "GRASP Blossom retention", Tags: nostr.Tags{{"t", action}, {"server", c.host}, {"expiration", strconv.FormatInt(now+300, 10)}}}
 		if digest != "" {
 			e.Tags = append(e.Tags, nostr.Tag{"x", digest})
 		}

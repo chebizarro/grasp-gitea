@@ -124,7 +124,7 @@ func references(ev nostr.Event) map[string][]string {
 		if len(tag) == 0 {
 			continue
 		}
-		if ev.Kind == 1063 || ev.Kind == 30063 {
+		if ev.Kind == nostr.KindFileMetadata || ev.Kind == nostr.KindReleaseArtifactSets {
 			switch tag[0] {
 			case "x":
 				hash := ""
@@ -165,7 +165,7 @@ func references(ev nostr.Event) map[string][]string {
 			scan(value)
 		}
 	}
-	if ev.Kind == 30063 && len(hashes) == 0 {
+	if ev.Kind == nostr.KindReleaseArtifactSets && len(hashes) == 0 {
 		for _, source := range sources {
 			scan(source)
 		}
