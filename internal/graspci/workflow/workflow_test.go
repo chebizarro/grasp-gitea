@@ -1,6 +1,8 @@
 package workflow
 
 import (
+	"errors"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -138,6 +140,20 @@ func TestDiscoveryUsesExactCommitAndSingleRoot(t *testing.T) {
 			t.Errorf("incorrect immutable source: %+v", files)
 		}
 	}
+	// A comment-only YAML stream makes the parser return io.EOF.
+	const emptyYAML = "# no workflow\n"
+	if _, err := Parse([]byte(emptyYAML)); !errors.Is(err, io.EOF) {
+		t.Fatalf("fixture did not produce EOF: %v", err)
+	}
+	if err := os.Remove(filepath.Join(dir, PreferredRoot, "linked.yaml")); err != nil {
+		t.Fatal(err)
+	}
+	put(t, dir, PreferredRoot+"/native.yaml", emptyYAML)
+	_, err := Discover(t.Context(), filepath.Join(dir, ".git"), commit())
+	if !errors.Is(err, ErrInvalidWorkflow) || errors.Is(err, io.EOF) {
+		t.Fatalf("discovery must classify parser EOF as invalid source, not an I/O error: %v", err)
+	}
+
 }
 
 func TestPathsIgnoreMixedChanges(t *testing.T) {
