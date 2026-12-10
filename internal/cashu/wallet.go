@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/btcsuite/btcd/btcec/v2"
+	"github.com/btcsuite/btcd/btcec/v2/schnorr"
 	gocashu "github.com/elnosh/gonuts/cashu"
 	gowallet "github.com/elnosh/gonuts/wallet"
 )
@@ -199,6 +200,5 @@ func parseNostrPubkey(raw string) (*btcec.PublicKey, error) {
 	if err != nil || len(x) != 32 {
 		return nil, fmt.Errorf("expected 32-byte hex x-only key")
 	}
-	compressed := append([]byte{0x02}, x...)
-	return btcec.ParsePubKey(compressed)
+	return schnorr.ParsePubKey(x)
 }
