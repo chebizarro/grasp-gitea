@@ -50,7 +50,7 @@ func (s *SQLiteStore) UpsertDomainAffiliation(ctx context.Context, a DomainAffil
 			failure_code=excluded.failure_code,
 			failure_detail=excluded.failure_detail
 		WHERE domain_affiliations.checked_at < excluded.checked_at
-	`, a.CanonicalIdentifier, a.LocalPart, a.Host, a.Pubkey, affiliationTime(a.VerifiedAt), affiliationTime(a.CheckedAt),
+	`, a.CanonicalIdentifier, a.LocalPart, a.Host, a.Pubkey, tt(a.VerifiedAt), tt(a.CheckedAt),
 		a.Status, a.FailureClass, a.FailureCode, a.FailureDetail)
 	return err
 }
@@ -61,7 +61,7 @@ func (s *SQLiteStore) GetDomainAffiliation(ctx context.Context, pubkey string) (
 
 func (s *SQLiteStore) ListVerifiedDomainAffiliations(ctx context.Context, host string, checkedAfter time.Time, limit int) ([]DomainAffiliation, error) {
 	rows, err := s.db.QueryContext(ctx, domainAffiliationSelect+` WHERE host = ? AND status = ? AND checked_at >= ? ORDER BY pubkey LIMIT ?`,
-		host, DomainAffiliationVerified, affiliationTime(checkedAfter), limit)
+		host, DomainAffiliationVerified, tt(checkedAfter), limit)
 	if err != nil {
 		return nil, err
 	}
@@ -84,7 +84,7 @@ func (s *PostgresStore) UpsertDomainAffiliation(ctx context.Context, a DomainAff
 			failure_code=excluded.failure_code,
 			failure_detail=excluded.failure_detail
 		WHERE domain_affiliations.checked_at < excluded.checked_at
-	`, a.CanonicalIdentifier, a.LocalPart, a.Host, a.Pubkey, affiliationTime(a.VerifiedAt), affiliationTime(a.CheckedAt),
+	`, a.CanonicalIdentifier, a.LocalPart, a.Host, a.Pubkey, tt(a.VerifiedAt), tt(a.CheckedAt),
 		a.Status, a.FailureClass, a.FailureCode, a.FailureDetail)
 	return err
 }
@@ -95,7 +95,7 @@ func (s *PostgresStore) GetDomainAffiliation(ctx context.Context, pubkey string)
 
 func (s *PostgresStore) ListVerifiedDomainAffiliations(ctx context.Context, host string, checkedAfter time.Time, limit int) ([]DomainAffiliation, error) {
 	rows, err := s.db.QueryContext(ctx, domainAffiliationSelect+` WHERE host = $1 AND status = $2 AND checked_at >= $3 ORDER BY pubkey LIMIT $4`,
-		host, DomainAffiliationVerified, affiliationTime(checkedAfter), limit)
+		host, DomainAffiliationVerified, tt(checkedAfter), limit)
 	if err != nil {
 		return nil, err
 	}
@@ -149,10 +149,4 @@ func parseStoreTime(raw string) (time.Time, error) {
 		return t, nil
 	}
 	return time.Parse(time.RFC3339Nano, raw)
-}
-func affiliationTime(t time.Time) string {
-	if t.IsZero() {
-		return ""
-	}
-	return t.UTC().Format(storeTimeLayout)
 }
