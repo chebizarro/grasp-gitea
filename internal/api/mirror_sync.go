@@ -64,9 +64,6 @@ func (s *Server) requireMirrorAuth(next http.HandlerFunc) http.HandlerFunc {
 		}
 
 		token := strings.TrimPrefix(auth, "Bearer ")
-		if token == auth {
-			token = auth
-		}
 		if token != s.mirrorCallbackToken {
 			writeJSON(w, http.StatusForbidden, map[string]string{"error": "invalid token"})
 			return
