@@ -64,7 +64,7 @@ func (h *Hydrator) probeGitReadiness(ctx context.Context) error {
 			return err
 		}
 		if m.HookInstalled && !m.Migrating {
-			coord := "30617:" + m.Pubkey + ":" + m.RepoID
+			coord := repoCoordinate(m)
 			_, visible, err := h.ledger.RepositoryVisibility(ctx, coord)
 			if err != nil {
 				return err

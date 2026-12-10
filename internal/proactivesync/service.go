@@ -849,7 +849,7 @@ func prEventMatchesRepo(ev *nostr.Event, coord string) bool {
 }
 
 func repoCoordinate(mapping store.Mapping) string {
-	return fmt.Sprintf("%d:%s:%s", relay.KindRepositoryAnnouncement, mapping.Pubkey, mapping.RepoID)
+	return (nostrauthz.RepositoryCoordinate{OwnerPubkey: mapping.Pubkey, RepoID: mapping.RepoID}).String()
 }
 
 func repoPathForMapping(repositoriesDir string, mapping store.Mapping) string {
