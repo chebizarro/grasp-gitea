@@ -94,14 +94,20 @@ func (s *SQLiteStore) LifecycleRevivalAnnouncement(ctx context.Context, coordina
  ORDER BY created_at DESC,event_id LIMIT 1`, coordinate, now))
 }
 
+const lifecycleHeldFields = `h.event_id,h.coordinate,COALESCE(h.archive_path,''),a.phase,a.kind,a.raw_event,h.reason`
+
 // LifecycleHeldForRequest supplies the exact journaled cleanup set, even
 // when the original LMDB events no longer exist after a partial recovery.
 func (s *SQLiteStore) LifecycleHeldForRequest(ctx context.Context, requestID string) ([]LifecycleHeldRecord, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT h.event_id,h.coordinate,COALESCE(h.archive_path,''),a.phase,a.kind,a.raw_event,h.reason
+	rows, err := s.db.QueryContext(ctx, `SELECT `+lifecycleHeldFields+`
  FROM repo_holding h JOIN repo_admission a ON a.event_id=h.event_id WHERE h.reason IN (?,?) ORDER BY h.coordinate,h.event_id`, "lifecycle:"+requestID, "lifecycle:"+requestID+":announcement-rollback")
 	if err != nil {
 		return nil, err
 	}
+	return scanLifecycleHeld(rows)
+}
+
+func scanLifecycleHeld(rows *sql.Rows) ([]LifecycleHeldRecord, error) {
 	defer rows.Close()
 	var held []LifecycleHeldRecord
 	for rows.Next() {
@@ -184,23 +190,14 @@ func (s *SQLiteStore) ForgetLifecycleRequest(ctx context.Context, id string) (er
 }
 
 func (s *SQLiteStore) ExpiredLifecycleHolding(ctx context.Context, now int64, limit int) ([]LifecycleHeldRecord, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT h.event_id,h.coordinate,COALESCE(h.archive_path,''),a.phase,a.kind,a.raw_event,h.reason
+	rows, err := s.db.QueryContext(ctx, `SELECT `+lifecycleHeldFields+`
  FROM repo_holding h JOIN repo_admission a ON a.event_id=h.event_id
  WHERE h.expires_at<=? AND h.reason LIKE 'lifecycle:%'
  AND NOT EXISTS (SELECT 1 FROM repo_admission r WHERE h.reason IN ('lifecycle:'||r.event_id,'lifecycle:'||r.event_id||':announcement-rollback') AND r.phase='intent') ORDER BY h.expires_at,h.event_id LIMIT ?`, now, limit)
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
-	var held []LifecycleHeldRecord
-	for rows.Next() {
-		var r LifecycleHeldRecord
-		if err := rows.Scan(&r.ID, &r.Coordinate, &r.ArchivePath, &r.Phase, &r.Kind, &r.Raw, &r.Reason); err != nil {
-			return nil, err
-		}
-		held = append(held, r)
-	}
-	return held, rows.Err()
+	return scanLifecycleHeld(rows)
 }
 
 func (s *SQLiteStore) ForgetLifecycleHolding(ctx context.Context, h LifecycleHeldRecord) (err error) {
