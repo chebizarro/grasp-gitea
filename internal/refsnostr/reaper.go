@@ -234,17 +234,7 @@ func EventListsDifferentTip(ev *nostr.Event, tipSHA string) bool {
 	if ev == nil || tipSHA == "" {
 		return false
 	}
-	seenCTag := false
-	for _, tag := range ev.Tags {
-		if len(tag) < 2 || tag[0] != "c" {
-			continue
-		}
-		seenCTag = true
-		if tag[1] == tipSHA {
-			return false
-		}
-	}
-	return seenCTag
+	return ev.Tags.FindWithValue("c", tipSHA) == nil && ev.Tags.Find("c") != nil
 }
 
 func EventIsAcceptedPRWithTip(ev *nostr.Event, eventID, tipSHA string) bool {
@@ -254,10 +244,5 @@ func EventIsAcceptedPRWithTip(ev *nostr.Event, eventID, tipSHA string) bool {
 	if ev.Kind != relay.KindPROpen && ev.Kind != relay.KindPRUpdate {
 		return false
 	}
-	for _, tag := range ev.Tags {
-		if len(tag) >= 2 && tag[0] == "c" && tag[1] == tipSHA {
-			return true
-		}
-	}
-	return false
+	return ev.Tags.FindWithValue("c", tipSHA) != nil
 }
