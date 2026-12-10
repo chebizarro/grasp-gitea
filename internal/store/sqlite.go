@@ -1051,17 +1051,6 @@ func scanOutboundEvent(scanner rowScanner) (OutboundEvent, error) {
 	return ev, nil
 }
 
-func truncateError(err error) string {
-	if err == nil {
-		return ""
-	}
-	msg := strings.TrimSpace(err.Error())
-	if len(msg) > 1000 {
-		return msg[:1000]
-	}
-	return msg
-}
-
 // SavePendingActorEvent stores an unsigned actor event for later enqueue once
 // the Gitea user links an active signer grant. Duplicate dedupe keys are no-ops.
 // It trims rows for the same user older than maxAge and oldest rows beyond
