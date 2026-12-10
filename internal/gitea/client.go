@@ -3,6 +3,7 @@ package gitea
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -860,16 +861,16 @@ func (c *Client) getOrg(ctx context.Context, org string) ([]byte, error) {
 }
 
 func (c *Client) doJSON(ctx context.Context, method string, path string, body any) ([]byte, error) {
-	return c.do(ctx, method, path, body, false)
+	return c.do(ctx, method, path, body, "token "+c.adminToken())
 }
 
 // doJSONBasic authenticates with HTTP Basic (adminUser + admin token) for the
 // endpoints Gitea gates behind reqBasicOrRevProxyAuth.
 func (c *Client) doJSONBasic(ctx context.Context, method string, path string, body any) ([]byte, error) {
-	return c.do(ctx, method, path, body, true)
+	return c.do(ctx, method, path, body, "Basic "+base64.StdEncoding.EncodeToString([]byte(c.adminUser+":"+c.adminToken())))
 }
 
-func (c *Client) do(ctx context.Context, method string, path string, body any, basicAuth bool) ([]byte, error) {
+func (c *Client) do(ctx context.Context, method string, path string, body any, authorization string) ([]byte, error) {
 	var payload io.Reader
 	if body != nil {
 		b, err := json.Marshal(body)
@@ -887,11 +888,7 @@ func (c *Client) do(ctx context.Context, method string, path string, body any, b
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}
-	if basicAuth {
-		req.SetBasicAuth(c.adminUser, c.adminToken())
-	} else {
-		req.Header.Set("Authorization", "token "+c.adminToken())
-	}
+	req.Header.Set("Authorization", authorization)
 
 	resp, err := c.http.Do(req)
 	if err != nil {

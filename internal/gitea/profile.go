@@ -1,10 +1,8 @@
 package gitea
 
 import (
-	"bytes"
 	"context"
 	"encoding/base64"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -172,13 +170,13 @@ func (c *Client) UpdateUserProfileFields(ctx context.Context, username string, f
 // set a user avatar, so the caller supplies a short-lived write:user PAT.
 func (c *Client) SetUserAvatarBasic(ctx context.Context, username, pat string, image []byte) error {
 	body := map[string]string{"image": base64.StdEncoding.EncodeToString(image)}
-	_, err := c.doAsUser(ctx, http.MethodPost, "/api/v1/user/avatar", username, pat, body)
+	_, err := c.do(ctx, http.MethodPost, "/api/v1/user/avatar", body, "Basic "+base64.StdEncoding.EncodeToString([]byte(username+":"+pat)))
 	return err
 }
 
 // DeleteUserAvatarBasic clears a user's custom avatar as that user.
 func (c *Client) DeleteUserAvatarBasic(ctx context.Context, username, pat string) error {
-	_, err := c.doAsUser(ctx, http.MethodDelete, "/api/v1/user/avatar", username, pat, nil)
+	_, err := c.do(ctx, http.MethodDelete, "/api/v1/user/avatar", nil, "Basic "+base64.StdEncoding.EncodeToString([]byte(username+":"+pat)))
 	return err
 }
 
@@ -186,7 +184,7 @@ func (c *Client) DeleteUserAvatarBasic(ctx context.Context, username, pat string
 // as. Gitea's Basic auth binds the password (PAT) to its owner and ignores
 // the Basic username, so the caller MUST verify this id before mutating.
 func (c *Client) GetAuthenticatedUserBasic(ctx context.Context, username, pat string) (User, error) {
-	resp, err := c.doAsUser(ctx, http.MethodGet, "/api/v1/user", username, pat, nil)
+	resp, err := c.do(ctx, http.MethodGet, "/api/v1/user", nil, "Basic "+base64.StdEncoding.EncodeToString([]byte(username+":"+pat)))
 	if err != nil {
 		return User{}, err
 	}
@@ -323,41 +321,4 @@ func downloadImage(ctx context.Context, imageURL string) ([]byte, string, error)
 
 	// Do not trust the remote Content-Type header; sniff the bounded payload.
 	return data, http.DetectContentType(data), nil
-}
-
-// doAsUser performs a request authenticated as an arbitrary Gitea user via
-// Basic login:PAT (not the admin identity). Used for the per-user avatar
-// endpoints, which admin edit cannot reach.
-func (c *Client) doAsUser(ctx context.Context, method, path, username, pat string, body any) ([]byte, error) {
-	var payload io.Reader
-	if body != nil {
-		b, err := json.Marshal(body)
-		if err != nil {
-			return nil, err
-		}
-		payload = bytes.NewReader(b)
-	}
-	req, err := http.NewRequestWithContext(ctx, method, c.baseURL+path, payload)
-	if err != nil {
-		return nil, err
-	}
-	req.Header.Set("Accept", "application/json")
-	if body != nil {
-		req.Header.Set("Content-Type", "application/json")
-	}
-	req.SetBasicAuth(username, pat)
-
-	resp, err := c.http.Do(req)
-	if err != nil {
-		return nil, err
-	}
-	defer resp.Body.Close()
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseSize))
-	if err != nil {
-		return nil, err
-	}
-	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
-		return raw, nil
-	}
-	return nil, &HTTPError{StatusCode: resp.StatusCode, Body: string(raw)}
 }
