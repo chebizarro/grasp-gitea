@@ -343,7 +343,7 @@ func (h *SessionHandoffHandler) handleNIP46Bind(w http.ResponseWriter, r *http.R
 		writeJSON(w, status, map[string]string{"error": err.Error()})
 		return
 	}
-	h.setNIP46BindingCookie(w, binding)
+	h.setBindingCookie(w, nip46BindingCookie, binding.Binder, binding.ExpiresAt)
 	w.Header().Set("Cache-Control", "no-store")
 	writeJSON(w, http.StatusOK, map[string]string{
 		"redirect_uri": binding.RedirectURI,
@@ -413,7 +413,7 @@ func (h *SessionHandoffHandler) handleNIP46Exchange(w http.ResponseWriter, r *ht
 		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "invalid or expired session"})
 		return
 	}
-	h.setBindingCookie(w, handoff)
+	h.setBindingCookie(w, handoffBindingCookie, handoff.Binder, handoff.ExpiresAt)
 	w.Header().Set("Cache-Control", "no-store")
 	writeJSON(w, http.StatusOK, map[string]string{
 		"handoff_url": handoff.URL,
@@ -446,30 +446,16 @@ func (h *SessionHandoffHandler) handleConsume(w http.ResponseWriter, r *http.Req
 	w.WriteHeader(http.StatusNoContent)
 }
 
-func (h *SessionHandoffHandler) setNIP46BindingCookie(w http.ResponseWriter, binding nip46Binding) {
+func (h *SessionHandoffHandler) setBindingCookie(w http.ResponseWriter, name, binder string, expiresAt time.Time) {
 	publicURL, _ := url.Parse(h.authService.publicURL)
 	http.SetCookie(w, &http.Cookie{
-		Name:     nip46BindingCookie,
-		Value:    binding.Binder,
+		Name:     name,
+		Value:    binder,
 		Path:     "/",
 		Secure:   publicURL != nil && publicURL.Scheme == "https",
 		HttpOnly: true,
 		SameSite: http.SameSiteStrictMode,
-		Expires:  binding.ExpiresAt,
-		MaxAge:   int(time.Until(binding.ExpiresAt).Seconds()),
-	})
-}
-
-func (h *SessionHandoffHandler) setBindingCookie(w http.ResponseWriter, handoff sessionHandoff) {
-	publicURL, _ := url.Parse(h.authService.publicURL)
-	http.SetCookie(w, &http.Cookie{
-		Name:     handoffBindingCookie,
-		Value:    handoff.Binder,
-		Path:     "/",
-		Secure:   publicURL != nil && publicURL.Scheme == "https",
-		HttpOnly: true,
-		SameSite: http.SameSiteStrictMode,
-		Expires:  handoff.ExpiresAt,
-		MaxAge:   int(time.Until(handoff.ExpiresAt).Seconds()),
+		Expires:  expiresAt,
+		MaxAge:   int(time.Until(expiresAt).Seconds()),
 	})
 }

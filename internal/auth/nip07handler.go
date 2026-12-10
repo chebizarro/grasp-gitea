@@ -144,7 +144,7 @@ func (h *NIP07Handler) handleVerify(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "failed to establish login session"})
 		return
 	}
-	h.sessionHandoff.setBindingCookie(w, handoff)
+	h.sessionHandoff.setBindingCookie(w, handoffBindingCookie, handoff.Binder, handoff.ExpiresAt)
 	w.Header().Set("Cache-Control", "no-store")
 
 	metrics.IncAuthVerifySuccess()
