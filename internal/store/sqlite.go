@@ -795,8 +795,12 @@ func (s *SQLiteStore) Ping(ctx context.Context) error {
 // HasAuthState reports whether the store contains durable state that must be
 // migrated before selecting a different auth backend.
 func (s *SQLiteStore) HasAuthState(ctx context.Context) (bool, error) {
+	return hasAuthState(ctx, s.db)
+}
+
+func hasAuthState(ctx context.Context, db *sql.DB) (bool, error) {
 	var present int
-	err := s.db.QueryRowContext(ctx, `
+	err := db.QueryRowContext(ctx, `
 		SELECT CASE WHEN
 			EXISTS(SELECT 1 FROM nostr_identity_links) OR
 			EXISTS(SELECT 1 FROM bridge_tokens) OR

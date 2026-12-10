@@ -118,15 +118,7 @@ func (s *PostgresStore) Check(ctx context.Context) error { return s.Ping(ctx) }
 
 // HasAuthState reports whether the store contains durable auth state.
 func (s *PostgresStore) HasAuthState(ctx context.Context) (bool, error) {
-	var present int
-	err := s.db.QueryRowContext(ctx, `
-		SELECT CASE WHEN
-			EXISTS(SELECT 1 FROM nostr_identity_links) OR
-			EXISTS(SELECT 1 FROM bridge_tokens) OR
-			EXISTS(SELECT 1 FROM signer_grants)
-		THEN 1 ELSE 0 END
-	`).Scan(&present)
-	return present != 0, err
+	return hasAuthState(ctx, s.db)
 }
 
 const schemaMigrationLeaseKey = int64(0x6772_6173_705f_6464) // "grasp_dd"
