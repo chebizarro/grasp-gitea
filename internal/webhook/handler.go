@@ -354,7 +354,7 @@ func (h *Handler) handlePush(ctx context.Context, body []byte) (retErr error) {
 		}
 	}
 
-	if err := h.publishRepoState(ctx, mapping, p.Repository); err != nil {
+	if err := h.pub.RepublishForGiteaRepo(ctx, p.Repository.ID); err != nil {
 		return err
 	}
 
@@ -368,12 +368,12 @@ func (h *Handler) handleCreate(ctx context.Context, body []byte) error {
 		return fmt.Errorf("parse create payload: %w", err)
 	}
 
-	mapping, err := h.store.GetMappingByGiteaRepoID(ctx, p.Repository.ID)
+	_, err := h.store.GetMappingByGiteaRepoID(ctx, p.Repository.ID)
 	if err != nil {
 		return nil
 	}
 
-	return h.publishRepoState(ctx, mapping, p.Repository)
+	return h.pub.RepublishForGiteaRepo(ctx, p.Repository.ID)
 }
 
 // handleDelete publishes kind:30618 for branch/tag deletion.
@@ -383,12 +383,12 @@ func (h *Handler) handleDelete(ctx context.Context, body []byte) error {
 		return fmt.Errorf("parse delete payload: %w", err)
 	}
 
-	mapping, err := h.store.GetMappingByGiteaRepoID(ctx, p.Repository.ID)
+	_, err := h.store.GetMappingByGiteaRepoID(ctx, p.Repository.ID)
 	if err != nil {
 		return nil
 	}
 
-	return h.publishRepoState(ctx, mapping, p.Repository)
+	return h.pub.RepublishForGiteaRepo(ctx, p.Repository.ID)
 }
 
 // handlePR publishes NIP-34 PR roots (kind:1618), tip-change updates
@@ -1073,11 +1073,6 @@ func (h *Handler) buildNIP32LabelEvent(mapping store.Mapping, targetKind int, ta
 // time (provisioner.CacheAnnouncementEvent) and rebroadcasts that owner-signed
 // event verbatim (publisher.republishAnnouncement). A bridge-signed 30617 would
 // misattribute the announcement to the bridge key, so no such method exists here.
-
-func (h *Handler) publishRepoState(ctx context.Context, mapping store.Mapping, repo Repository) error {
-	// Delegate to publisher service for kind:30618
-	return h.pub.RepublishForGiteaRepo(ctx, repo.ID)
-}
 
 func (h *Handler) publishActorEvent(ctx context.Context, actor User, mapping store.Mapping, ev *nostr.Event, scopeSuffix string) (bool, error) {
 	if !h.actorSigningEnabled() {
