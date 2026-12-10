@@ -29,7 +29,7 @@ import (
 	"github.com/sharegap/grasp-gitea/internal/echofp"
 	"github.com/sharegap/grasp-gitea/internal/gitea"
 	"github.com/sharegap/grasp-gitea/internal/nostrauthz"
-	"github.com/sharegap/grasp-gitea/internal/relay"
+
 	"github.com/sharegap/grasp-gitea/internal/store"
 )
 
@@ -236,7 +236,7 @@ func TestReflectorReflectsIssueCommentStatusAndDedupes(t *testing.T) {
 	r.SetStatusSyncEnabled(true)
 	actorPriv := nostr.Generate().Hex()
 
-	issueEv := signedEvent(t, actorPriv, relay.KindIssue, nostr.Tags{
+	issueEv := signedEvent(t, actorPriv, nostr.KindIssue, nostr.Tags{
 		{"a", coord},
 		{"subject", "Nostr issue title"},
 	}, "issue body")
@@ -257,16 +257,16 @@ func TestReflectorReflectsIssueCommentStatusAndDedupes(t *testing.T) {
 	if err != nil {
 		t.Fatalf("get reflected issue row: %v", err)
 	}
-	if ref.GiteaRepoID != mapping.GiteaRepoID || ref.GiteaIndex != 1 || ref.Kind != int(relay.KindIssue) || ref.EchoFingerprint != echofp.Issue("Nostr issue title", "issue body") {
+	if ref.GiteaRepoID != mapping.GiteaRepoID || ref.GiteaIndex != 1 || ref.Kind != int(nostr.KindIssue) || ref.EchoFingerprint != echofp.Issue("Nostr issue title", "issue body") {
 		t.Fatalf("unexpected reflected issue row: %+v", ref)
 	}
 
 	// Recreate the reflector to prove the root-only NIP-22 comment resolves from
 	// durable state rather than the old process-local thread map.
 	restarted := New(st, gitea.NewClient(ts.URL, "tok"), "", slog.New(slog.NewTextHandler(io.Discard, nil)))
-	commentEv := signedEvent(t, actorPriv, relay.KindNIP22Comment, nostr.Tags{
+	commentEv := signedEvent(t, actorPriv, nostr.KindComment, nostr.Tags{
 		{"E", issueEv.ID.Hex(), "", issueEv.PubKey.Hex()},
-		{"K", strconv.Itoa(int(relay.KindIssue))},
+		{"K", strconv.Itoa(int(nostr.KindIssue))},
 	}, "comment body")
 	if err := restarted.HandleEvent(ctx, commentEv, "wss://relay.test"); err != nil {
 		t.Fatalf("reflect comment: %v", err)
@@ -277,7 +277,7 @@ func TestReflectorReflectsIssueCommentStatusAndDedupes(t *testing.T) {
 	}
 	fake.mu.Unlock()
 
-	statusEv := signedEvent(t, actorPriv, relay.KindStatusClosed, nostr.Tags{
+	statusEv := signedEvent(t, actorPriv, nostr.KindStatusClosed, nostr.Tags{
 		{"a", coord},
 		{"e", issueEv.ID.Hex(), "", "root"},
 	}, "")
@@ -290,7 +290,7 @@ func TestReflectorReflectsIssueCommentStatusAndDedupes(t *testing.T) {
 	}
 	fake.mu.Unlock()
 
-	openEv := signedEvent(t, actorPriv, relay.KindStatusOpen, nostr.Tags{{"a", coord}, {"e", issueEv.ID.Hex(), "", "root"}}, "")
+	openEv := signedEvent(t, actorPriv, nostr.KindStatusOpen, nostr.Tags{{"a", coord}, {"e", issueEv.ID.Hex(), "", "root"}}, "")
 	if err := r.HandleEvent(ctx, openEv, "wss://relay.test"); err != nil {
 		t.Fatalf("reflect open status: %v", err)
 	}
@@ -304,11 +304,11 @@ func TestReflectorReflectsIssueCommentStatusAndDedupes(t *testing.T) {
 		NostrEventID: "gitea-origin-root",
 		GiteaRepoID:  mapping.GiteaRepoID,
 		GiteaIndex:   1,
-		Kind:         int(relay.KindIssue),
+		Kind:         int(nostr.KindIssue),
 	}); err != nil {
 		t.Fatalf("record gitea-origin root mapping: %v", err)
 	}
-	giteaRootComment := signedEvent(t, actorPriv, relay.KindNIP22Comment, nostr.Tags{
+	giteaRootComment := signedEvent(t, actorPriv, nostr.KindComment, nostr.Tags{
 		{"a", coord},
 		{"E", "gitea-origin-root", "", "root"},
 	}, "comment on gitea-origin root")
@@ -321,7 +321,7 @@ func TestReflectorReflectsIssueCommentStatusAndDedupes(t *testing.T) {
 	}
 	fake.mu.Unlock()
 
-	unknownEv := signedEvent(t, actorPriv, relay.KindIssue, nostr.Tags{
+	unknownEv := signedEvent(t, actorPriv, nostr.KindIssue, nostr.Tags{
 		{"a", "30617:" + mapping.Pubkey + ":unknown"},
 		{"subject", "ignored"},
 	}, "ignored")
@@ -354,7 +354,7 @@ func TestReflectorRejectsUnauthorizedIssueClose(t *testing.T) {
 	r := New(st, gitea.NewClient(ts.URL, "tok"), "", slog.New(slog.NewTextHandler(io.Discard, nil)))
 	r.SetStatusSyncEnabled(true)
 	authorPriv := nostr.Generate().Hex()
-	issueEv := signedEvent(t, authorPriv, relay.KindIssue, nostr.Tags{
+	issueEv := signedEvent(t, authorPriv, nostr.KindIssue, nostr.Tags{
 		{"a", coord},
 		{"subject", "authorization regression"},
 	}, "must remain open")
@@ -363,7 +363,7 @@ func TestReflectorRejectsUnauthorizedIssueClose(t *testing.T) {
 	}
 
 	attackerPriv := nostr.Generate().Hex()
-	closeEv := signedEvent(t, attackerPriv, relay.KindStatusClosed, nostr.Tags{
+	closeEv := signedEvent(t, attackerPriv, nostr.KindStatusClosed, nostr.Tags{
 		{"a", coord},
 		{"e", issueEv.ID.Hex(), "", "root"},
 	}, "")
@@ -395,7 +395,7 @@ func TestReflectorAppliesAndRemovesInboundNIP32Label(t *testing.T) {
 
 	r := New(st, gitea.NewClient(ts.URL, "tok"), "", slog.New(slog.NewTextHandler(io.Discard, nil)))
 	actorPriv := nostr.Generate().Hex()
-	issueEv := signedEvent(t, actorPriv, relay.KindIssue, nostr.Tags{
+	issueEv := signedEvent(t, actorPriv, nostr.KindIssue, nostr.Tags{
 		{"a", coord},
 		{"subject", "label target"},
 	}, "")
@@ -403,7 +403,7 @@ func TestReflectorAppliesAndRemovesInboundNIP32Label(t *testing.T) {
 		t.Fatalf("reflect issue: %v", err)
 	}
 
-	addEv := signedEvent(t, actorPriv, relay.KindNIP32Label, nostr.Tags{
+	addEv := signedEvent(t, actorPriv, nostr.KindLabel, nostr.Tags{
 		{"a", coord},
 		{"e", issueEv.ID.Hex(), "", "root"},
 		{"L", "gitea/label"},
@@ -420,7 +420,7 @@ func TestReflectorAppliesAndRemovesInboundNIP32Label(t *testing.T) {
 	}
 	fake.mu.Unlock()
 
-	removeEv := signedEvent(t, actorPriv, relay.KindNIP32Label, nostr.Tags{
+	removeEv := signedEvent(t, actorPriv, nostr.KindLabel, nostr.Tags{
 		{"a", coord},
 		{"e", issueEv.ID.Hex(), "", "root"},
 		{"L", "gitea/label"},
@@ -485,7 +485,7 @@ func TestParityGitFirstPRReconcilesGiteaEmptyMetadata(t *testing.T) {
 		}
 	}))
 	defer server.Close()
-	pr := signedEvent(t, nostr.Generate().Hex(), relay.KindPROpen, nostr.Tags{
+	pr := signedEvent(t, nostr.Generate().Hex(), nostr.KindGitPullRequest, nostr.Tags{
 		{"a", addr}, {"c", repo.tip}, {"clone", server.URL + canonical}, {"subject", "Git-first PR"},
 	}, "")
 	ref := "refs/nostr/" + pr.ID.Hex()
@@ -535,7 +535,7 @@ func TestNativePullRefusalAndPlacementRecheck(t *testing.T) {
 		t.Fatal(err)
 	}
 	newPR := func(subject string) *nostr.Event {
-		return signedEvent(t, nostr.Generate().Hex(), relay.KindPROpen, nostr.Tags{{"a", addr}, {"c", repo.tip}, {"subject", subject}}, "")
+		return signedEvent(t, nostr.Generate().Hex(), nostr.KindGitPullRequest, nostr.Tags{{"a", addr}, {"c", repo.tip}, {"subject", subject}}, "")
 	}
 	r.SetParityGitGate(func(ctx context.Context, _ nostr.Event, got store.Mapping, f func(func() error) error) (bool, error) {
 		return true, f(func() error { return nil })
@@ -572,7 +572,7 @@ func TestNativePullConflictRecoversOnlyExactExistingPull(t *testing.T) {
 	for _, match := range []bool{true, false} {
 		t.Run(fmt.Sprintf("match=%v", match), func(t *testing.T) {
 			st, mapping, addr := newReflectorTestStore(t)
-			ev := signedEvent(t, nostr.Generate().Hex(), relay.KindPROpen, nostr.Tags{{"a", addr}}, "")
+			ev := signedEvent(t, nostr.Generate().Hex(), nostr.KindGitPullRequest, nostr.Tags{{"a", addr}}, "")
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 				switch req.Method + " " + req.URL.Path {
 				case "GET /api/v1/repositories/42":
@@ -622,7 +622,7 @@ func TestLegacyReflectorDoesNotFallBackToLogicalRepoName(t *testing.T) {
 		t.Fatal("legacy path fell back to logical repository name")
 		return nil
 	}
-	pr := signedEvent(t, nostr.Generate().Hex(), relay.KindPROpen, nostr.Tags{{"a", addr}, {"c", repo.tip}, {"clone", "https://unreachable.test/x"}}, "")
+	pr := signedEvent(t, nostr.Generate().Hex(), nostr.KindGitPullRequest, nostr.Tags{{"a", addr}, {"c", repo.tip}, {"clone", "https://unreachable.test/x"}}, "")
 	if ok, err := r.reflectPatch(t.Context(), m, pr); err != nil || !ok {
 		t.Fatalf("legacy unavailable physical path: %v %v", ok, err)
 	}
@@ -648,11 +648,11 @@ func TestParityReflectorUsesOnlyLocalObjectsInsideGate(t *testing.T) {
 	})
 	coord, _ := nostrauthz.ParseRepositoryCoordinate(addr)
 	author := nostr.Generate().Hex()
-	root := signedEvent(t, author, relay.KindPROpen, nostr.Tags{{"a", addr}, {"c", repo.tip}, {"clone", "https://unreachable.test/repo.git"}, {"branch-name", "main"}}, "PR")
+	root := signedEvent(t, author, nostr.KindGitPullRequest, nostr.Tags{{"a", addr}, {"c", repo.tip}, {"clone", "https://unreachable.test/repo.git"}, {"branch-name", "main"}}, "PR")
 	if err := r.HandleAcceptedEvent(ctx, root, "wss://peer.test", coord); err != nil {
 		t.Fatal(err)
 	}
-	update := signedEvent(t, author, relay.KindPRUpdate, nostr.Tags{{"a", addr}, {"E", root.ID.Hex()}, {"P", m.Pubkey}, {"c", repo.base}}, "revision")
+	update := signedEvent(t, author, nostr.KindGitPullRequestUpdate, nostr.Tags{{"a", addr}, {"E", root.ID.Hex()}, {"P", m.Pubkey}, {"c", repo.base}}, "revision")
 	if err := r.HandleAcceptedEvent(ctx, update, "wss://peer.test", coord); err != nil {
 		t.Fatal(err)
 	}
@@ -669,7 +669,7 @@ func TestParityReflectorUsesOnlyLocalObjectsInsideGate(t *testing.T) {
 }
 
 func TestReflectorTipPatchCreatesPullRequest(t *testing.T) {
-	for _, kind := range []nostr.Kind{relay.KindPatch, relay.KindPROpen} {
+	for _, kind := range []nostr.Kind{nostr.KindPatch, nostr.KindGitPullRequest} {
 		t.Run(strconv.Itoa(int(kind)), func(t *testing.T) {
 			ctx := context.Background()
 			st, mapping, coord := newReflectorTestStore(t)
@@ -714,7 +714,7 @@ func TestReflectorTipPatchCreatesPullRequest(t *testing.T) {
 			if err != nil {
 				t.Fatalf("get reflected PR row: %v", err)
 			}
-			if ref.GiteaRepoID != mapping.GiteaRepoID || ref.GiteaIndex != 1 || ref.HeadBranch != "feature/tip" || ref.Kind != int(relay.KindPROpen) {
+			if ref.GiteaRepoID != mapping.GiteaRepoID || ref.GiteaIndex != 1 || ref.HeadBranch != "feature/tip" || ref.Kind != int(nostr.KindGitPullRequest) {
 				t.Fatalf("unexpected reflected row: %+v", ref)
 			}
 		})
@@ -741,7 +741,7 @@ func TestReflectorPRUpdateMovesExistingHeadBranchAndRecordsEchoGuard(t *testing.
 		GiteaRepoID:  mapping.GiteaRepoID,
 		GiteaIndex:   7,
 		HeadBranch:   headBranch,
-		Kind:         int(relay.KindPROpen),
+		Kind:         int(nostr.KindGitPullRequest),
 	}); err != nil {
 		t.Fatalf("record reflected root PR: %v", err)
 	}
@@ -754,7 +754,7 @@ func TestReflectorPRUpdateMovesExistingHeadBranchAndRecordsEchoGuard(t *testing.
 	newTip := strings.TrimSpace(reflectorGitOutput(t, repo.workDir, "rev-parse", "HEAD"))
 
 	actorPriv := nostr.Generate().Hex()
-	updateEv := signedEvent(t, actorPriv, relay.KindPRUpdate, nostr.Tags{
+	updateEv := signedEvent(t, actorPriv, nostr.KindGitPullRequestUpdate, nostr.Tags{
 		{"a", coord},
 		{"E", rootID},
 		{"P", mapping.Pubkey},
@@ -773,10 +773,10 @@ func TestReflectorPRUpdateMovesExistingHeadBranchAndRecordsEchoGuard(t *testing.
 	if err != nil {
 		t.Fatalf("get reflected PR update row: %v", err)
 	}
-	if ref.GiteaRepoID != mapping.GiteaRepoID || ref.GiteaIndex != 7 || ref.HeadBranch != headBranch || ref.Kind != int(relay.KindPRUpdate) || ref.EchoFingerprint != echofp.PRUpdate(newTip) {
+	if ref.GiteaRepoID != mapping.GiteaRepoID || ref.GiteaIndex != 7 || ref.HeadBranch != headBranch || ref.Kind != int(nostr.KindGitPullRequestUpdate) || ref.EchoFingerprint != echofp.PRUpdate(newTip) {
 		t.Fatalf("unexpected reflected PR update row: %+v", ref)
 	}
-	matched, err := st.CheckReflectedGiteaEcho(ctx, mapping.GiteaRepoID, 7, int(relay.KindPRUpdate), echofp.PRUpdate(newTip), time.Now().UTC(), store.DefaultEchoGuardWindow)
+	matched, err := st.CheckReflectedGiteaEcho(ctx, mapping.GiteaRepoID, 7, int(nostr.KindGitPullRequestUpdate), echofp.PRUpdate(newTip), time.Now().UTC(), store.DefaultEchoGuardWindow)
 	if err != nil {
 		t.Fatalf("check reflected PR-update echo: %v", err)
 	}
@@ -800,7 +800,7 @@ func TestReflectorPRUpdateUnknownRootIsIgnored(t *testing.T) {
 		t.Fatalf("seed PR head branch: %v", err)
 	}
 	actorPriv := nostr.Generate().Hex()
-	updateEv := signedEvent(t, actorPriv, relay.KindPRUpdate, nostr.Tags{
+	updateEv := signedEvent(t, actorPriv, nostr.KindGitPullRequestUpdate, nostr.Tags{
 		{"a", coord},
 		{"E", "unknown-root"},
 		{"c", repo.tip},
@@ -837,7 +837,7 @@ func TestReflectorExistingBranchNameFallsBackToEventBranch(t *testing.T) {
 	r := New(st, gitea.NewClient(ts.URL, "tok"), repo.repositoriesDir, slog.New(slog.NewTextHandler(io.Discard, nil)))
 	r.validateGitCloneURL = func(context.Context, string) error { return nil }
 	actorPriv := nostr.Generate().Hex()
-	ev := signedEvent(t, actorPriv, relay.KindPROpen, nostr.Tags{
+	ev := signedEvent(t, actorPriv, nostr.KindGitPullRequest, nostr.Tags{
 		{"a", coord},
 		{"subject", "Do not overwrite main"},
 		{"c", repo.tip},
@@ -877,7 +877,7 @@ func TestReflectorContentPatchAppliesAndCreatesPullRequest(t *testing.T) {
 	r := New(st, gitea.NewClient(ts.URL, "tok"), repo.repositoriesDir, slog.New(slog.NewTextHandler(io.Discard, nil)))
 	r.validateGitCloneURL = func(context.Context, string) error { return nil }
 	actorPriv := nostr.Generate().Hex()
-	ev := signedEvent(t, actorPriv, relay.KindPatch, nostr.Tags{
+	ev := signedEvent(t, actorPriv, nostr.KindPatch, nostr.Tags{
 		{"a", coord},
 		{"subject", "Content patch"},
 		{"branch-name", "content patch"},
@@ -904,7 +904,7 @@ func TestReflectorContentPatchAppliesAndCreatesPullRequest(t *testing.T) {
 	if err != nil {
 		t.Fatalf("get reflected content PR row: %v", err)
 	}
-	if ref.GiteaIndex != 1 || ref.Kind != int(relay.KindPROpen) {
+	if ref.GiteaIndex != 1 || ref.Kind != int(nostr.KindGitPullRequest) {
 		t.Fatalf("unexpected reflected content row: %+v", ref)
 	}
 }
@@ -923,7 +923,7 @@ func TestReflectorGarbagePatchFallsBackAndCleansWorktree(t *testing.T) {
 	r.SetPatchRejectionPublisher(rejectionPub)
 	actorPriv := nostr.Generate().Hex()
 	garbage := "From bad patch\n\ndiff --git a/README.md b/README.md\nthis is not a valid patch\n"
-	ev := signedEvent(t, actorPriv, relay.KindPatch, nostr.Tags{
+	ev := signedEvent(t, actorPriv, nostr.KindPatch, nostr.Tags{
 		{"a", coord},
 		{"subject", "Bad patch"},
 		{"branch-name", "bad-patch"},
@@ -942,14 +942,14 @@ func TestReflectorGarbagePatchFallsBackAndCleansWorktree(t *testing.T) {
 	if err != nil {
 		t.Fatalf("get reflected fallback row: %v", err)
 	}
-	if ref.GiteaIndex != 0 || ref.Kind != int(relay.KindPatch) {
+	if ref.GiteaIndex != 0 || ref.Kind != int(nostr.KindPatch) {
 		t.Fatalf("unexpected fallback reflected row: %+v", ref)
 	}
 	rejections := rejectionPub.published()
 	if len(rejections) != 1 {
 		t.Fatalf("expected 1 rejection event, got %d", len(rejections))
 	}
-	if rejections[0].Kind != relay.KindStatusClosed || tagValue(rejections[0].Tags, "status") != "rejected" || tagValue(rejections[0].Tags, "e") != ev.ID.Hex() {
+	if rejections[0].Kind != nostr.KindStatusClosed || tagValue(rejections[0].Tags, "status") != "rejected" || tagValue(rejections[0].Tags, "e") != ev.ID.Hex() {
 		t.Fatalf("unexpected rejection event: %+v", rejections[0])
 	}
 	if !strings.Contains(rejections[0].Content, "apply patch content failed") {
@@ -970,7 +970,7 @@ func TestReflectorRejectsUnverifiedEvent(t *testing.T) {
 
 	r := New(st, gitea.NewClient(ts.URL, "tok"), "", slog.New(slog.NewTextHandler(io.Discard, nil)))
 	priv := nostr.Generate().Hex()
-	ev := signedEvent(t, priv, relay.KindIssue, nostr.Tags{{"a", coord}, {"subject", "tampered"}}, "before")
+	ev := signedEvent(t, priv, nostr.KindIssue, nostr.Tags{{"a", coord}, {"subject", "tampered"}}, "before")
 	ev.Content = "after"
 	if err := r.HandleEvent(ctx, ev, "wss://relay.test"); err == nil {
 		t.Fatal("expected invalid signature error")
@@ -1024,7 +1024,7 @@ func newReflectorTestStore(t *testing.T) (*store.SQLiteStore, store.Mapping, str
 	if err := st.UpsertMapping(ctx, mapping); err != nil {
 		t.Fatalf("seed mapping: %v", err)
 	}
-	announcement := signedEvent(t, ownerPriv, relay.KindRepositoryAnnouncement, nostr.Tags{
+	announcement := signedEvent(t, ownerPriv, nostr.KindRepositoryAnnouncement, nostr.Tags{
 		{"d", mapping.RepoID},
 	}, "")
 	rawAnnouncement, err := json.Marshal(announcement)

@@ -14,7 +14,6 @@ import (
 	"fiatjaf.com/nostr/nip19"
 
 	"github.com/sharegap/grasp-gitea/internal/nostrstate"
-	"github.com/sharegap/grasp-gitea/internal/relay"
 )
 
 func genNsec(t *testing.T) string {
@@ -148,8 +147,8 @@ func TestBuildStateEventSignedAndStructured(t *testing.T) {
 		t.Fatalf("buildStateEvent: %v", err)
 	}
 
-	if ev.Kind != relay.KindRepositoryState {
-		t.Errorf("kind = %d, want %d", ev.Kind, relay.KindRepositoryState)
+	if ev.Kind != nostr.KindRepositoryState {
+		t.Errorf("kind = %d, want %d", ev.Kind, nostr.KindRepositoryState)
 	}
 	// State events are owner-authored templates. They stay unsigned here so the
 	// outbox can sign them with the owner's grant; bridge signing is only a

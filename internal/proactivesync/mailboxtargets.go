@@ -52,14 +52,14 @@ type MailboxOptions struct {
 }
 
 func mailboxIndexKind(kind nostr.Kind) bool {
-	return kind == repoadmission.KindMailboxRelays || kind == relay.KindRepositoryAnnouncement || repoadmission.IsMailboxThreadCandidate(kind)
+	return kind == repoadmission.KindMailboxRelays || kind == nostr.KindRepositoryAnnouncement || repoadmission.IsMailboxThreadCandidate(kind)
 }
 
 func mailboxIndexed(ev nostr.Event) bool {
 	if !mailboxIndexKind(ev.Kind) {
 		return false
 	}
-	if ev.Kind == repoadmission.KindMailboxRelays || ev.Kind == relay.KindRepositoryAnnouncement {
+	if ev.Kind == repoadmission.KindMailboxRelays || ev.Kind == nostr.KindRepositoryAnnouncement {
 		return true
 	}
 	for range repoadmission.MailboxReferences(ev) {
@@ -110,7 +110,7 @@ func deriveMailboxTopology(index map[string]acceptedTarget, now time.Time, eligi
 			}
 		}
 		switch ev.Kind {
-		case relay.KindRepositoryAnnouncement:
+		case nostr.KindRepositoryAnnouncement:
 			repo := nostrauthz.RepositoryCoordinate{OwnerPubkey: ev.PubKey.Hex(), RepoID: ev.Tags.GetD()}
 			if !eligible(repo) {
 				continue

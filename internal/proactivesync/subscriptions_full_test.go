@@ -201,7 +201,7 @@ func newPlannerFixture(t *testing.T, mapped bool) *plannerFixture {
 			}
 		}
 	})
-	ann := f.event(relay.KindRepositoryAnnouncement, 100, "announcement", nostr.Tag{"d", "repo"}, nostr.Tag{"relays", f.endpoint})
+	ann := f.event(nostr.KindRepositoryAnnouncement, 100, "announcement", nostr.Tag{"d", "repo"}, nostr.Tag{"relays", f.endpoint})
 	if ok, err := f.admission.Submit(ctx, repoadmission.Input{Event: ann, Origin: repoadmission.Client}); err != nil || !ok {
 		t.Fatalf("seed target: %v %v", ok, err)
 	}
@@ -266,7 +266,7 @@ func (f *plannerFixture) event(kind nostr.Kind, ts nostr.Timestamp, content stri
 	return e
 }
 func (f *plannerFixture) issue(ts nostr.Timestamp, label string) nostr.Event {
-	return f.event(relay.KindIssue, ts, label, nostr.Tag{"a", f.coord})
+	return f.event(nostr.KindIssue, ts, label, nostr.Tag{"a", f.coord})
 }
 func writePlanner(ctx context.Context, ws *websocket.Conn, args ...any) error {
 	raw, err := json.Marshal(args)
@@ -484,8 +484,8 @@ func TestPlannerReplaysNewestFirstReplyAfterParentAdmission(t *testing.T) {
 	if err := f.db.UpsertMapping(f.ctx, store.Mapping{Npub: nip19.EncodeNpub(f.owner.Public()), Pubkey: f.owner.Public().Hex(), RepoID: "other", Owner: "fixture", RepoName: "other", GiteaRepoID: 2}); err != nil {
 		t.Fatal(err)
 	}
-	parent := f.event(relay.KindIssue, 200, "older issue", nostr.Tag{"a", f.coord}, nostr.Tag{"a", other})
-	reply := f.event(relay.KindNIP22Comment, 300, "newer reply", nostr.Tag{"a", f.coord}, nostr.Tag{"E", parent.ID.Hex()})
+	parent := f.event(nostr.KindIssue, 200, "older issue", nostr.Tag{"a", f.coord}, nostr.Tag{"a", other})
+	reply := f.event(nostr.KindComment, 300, "newer reply", nostr.Tag{"a", f.coord}, nostr.Tag{"E", parent.ID.Hex()})
 	f.eose(f.next("REQ", true, 0))
 	f.eose(f.next("REQ", false, 0), reply, parent)
 	f.finishSecond(parent)
@@ -512,9 +512,9 @@ func TestPlannerDefersLiveReplyWithoutDisconnecting(t *testing.T) {
 	f.eose(live)
 	f.empty(0)
 	f.complete()
-	parent := f.event(relay.KindIssue, 200, "live issue", nostr.Tag{"a", f.coord}, nostr.Tag{"a", other})
-	barrier := f.event(relay.KindIssue, 199, "live barrier", nostr.Tag{"a", f.coord}, nostr.Tag{"a", other})
-	reply := f.event(relay.KindNIP22Comment, 300, "live reply", nostr.Tag{"a", f.coord}, nostr.Tag{"E", parent.ID.Hex()})
+	parent := f.event(nostr.KindIssue, 200, "live issue", nostr.Tag{"a", f.coord}, nostr.Tag{"a", other})
+	barrier := f.event(nostr.KindIssue, 199, "live barrier", nostr.Tag{"a", f.coord}, nostr.Tag{"a", other})
+	reply := f.event(nostr.KindComment, 300, "live reply", nostr.Tag{"a", f.coord}, nostr.Tag{"E", parent.ID.Hex()})
 	f.send(live, "EVENT", live.id, reply)
 	f.send(live, "EVENT", live.id, barrier)
 	if id := recvPlanner(t, f.ctx, f.admitted); id != barrier.ID {

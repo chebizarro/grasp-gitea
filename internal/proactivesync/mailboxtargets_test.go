@@ -10,7 +10,7 @@ import (
 
 	"fiatjaf.com/nostr"
 	"github.com/sharegap/grasp-gitea/internal/nostrauthz"
-	"github.com/sharegap/grasp-gitea/internal/relay"
+
 	"github.com/sharegap/grasp-gitea/internal/repoadmission"
 )
 
@@ -34,14 +34,14 @@ func TestMailboxRelayRolesAreBoundedAndCanonical(t *testing.T) {
 func TestLearnedMailboxBudgetReservesDiscoveryAndRepositoryCapacity(t *testing.T) {
 	owner := nostr.Generate().Public()
 	repo := (nostrauthz.RepositoryCoordinate{OwnerPubkey: owner.Hex(), RepoID: "repo"}).String()
-	root := nostr.Event{ID: nostr.ID{2}, Kind: relay.KindIssue, PubKey: owner, Tags: nostr.Tags{{"a", repo}}}
+	root := nostr.Event{ID: nostr.ID{2}, Kind: nostr.KindIssue, PubKey: owner, Tags: nostr.Tags{{"a", repo}}}
 	list := nostr.Event{ID: nostr.ID{3}, Kind: repoadmission.KindMailboxRelays, PubKey: owner}
 	for i := range 4 {
 		list.Tags = append(list.Tags, nostr.Tag{"r", fmt.Sprintf("wss://%d-read.example/", i), "read"}, nostr.Tag{"r", fmt.Sprintf("wss://%d-write.example/", i), "write"})
 	}
 	index := map[string]acceptedTarget{root.ID.Hex(): {event: root}, list.ID.Hex(): {event: list}}
 	for i := range maxActiveRelayPeers {
-		ev := nostr.Event{ID: nostr.ID{1, byte(i)}, Kind: relay.KindRepositoryAnnouncement, PubKey: owner, Tags: nostr.Tags{{"d", "repo"}, {"relays", fmt.Sprintf("wss://repo%d.example/", i)}}}
+		ev := nostr.Event{ID: nostr.ID{1, byte(i)}, Kind: nostr.KindRepositoryAnnouncement, PubKey: owner, Tags: nostr.Tags{{"d", "repo"}, {"relays", fmt.Sprintf("wss://repo%d.example/", i)}}}
 		index[ev.ID.Hex()] = acceptedTarget{event: ev, coordinate: repo}
 	}
 	base, _ := admitScopes(planSubscriptions(index, nil))
@@ -73,14 +73,14 @@ func TestMailboxSharedDescendantExpansionIsBounded(t *testing.T) {
 		index[id.Hex()] = acceptedTarget{event: nostr.Event{ID: id, PubKey: owner, Kind: kind, Tags: tags}}
 		return id.Hex()
 	}
-	seed(1, relay.KindRepositoryAnnouncement, nostr.Tags{{"d", "repo"}})
+	seed(1, nostr.KindRepositoryAnnouncement, nostr.Tags{{"d", "repo"}})
 	var parents nostr.Tags
 	for i := 2; i < 70; i++ {
-		parents = append(parents, nostr.Tag{"e", seed(i, relay.KindIssue, nostr.Tags{{"a", repo}})})
+		parents = append(parents, nostr.Tag{"e", seed(i, nostr.KindIssue, nostr.Tags{{"a", repo}})})
 	}
-	previous := seed(70, relay.KindNIP22Comment, parents)
+	previous := seed(70, nostr.KindComment, parents)
 	for i := 71; i < maxMailboxThreadVisits+100; i++ {
-		previous = seed(i, relay.KindNIP22Comment, nostr.Tags{{"e", previous}})
+		previous = seed(i, nostr.KindComment, nostr.Tags{{"e", previous}})
 	}
 	topology, _ := deriveMailboxTopology(index, time.Now(), allowMailboxRepo)
 	members := 0
@@ -100,8 +100,8 @@ func TestMailboxDiscoveryOnlyAndRootExpiry(t *testing.T) {
 	seed := func(ev nostr.Event) {
 		index[ev.ID.Hex()] = acceptedTarget{ev, repo}
 	}
-	seed(nostr.Event{ID: nostr.ID{1}, Kind: relay.KindRepositoryAnnouncement, PubKey: owner, Tags: nostr.Tags{{"d", "repo"}}})
-	seed(nostr.Event{ID: nostr.ID{2}, Kind: relay.KindIssue, PubKey: rootAuthor, Tags: nostr.Tags{{"a", repo}, {"expiration", "150"}}})
+	seed(nostr.Event{ID: nostr.ID{1}, Kind: nostr.KindRepositoryAnnouncement, PubKey: owner, Tags: nostr.Tags{{"d", "repo"}}})
+	seed(nostr.Event{ID: nostr.ID{2}, Kind: nostr.KindIssue, PubKey: rootAuthor, Tags: nostr.Tags{{"a", repo}, {"expiration", "150"}}})
 	seed(nostr.Event{ID: nostr.ID{3}, Kind: repoadmission.KindMailboxRelays, PubKey: rootAuthor, Tags: nostr.Tags{{"r", "wss://inbox.example/"}}})
 	opt := &MailboxOptions{UserIndex: []string{"wss://index.example/"}, DiscoveryOnly: true}
 	targets, expires, ready := planMailboxScopes(index, opt, nil, time.Unix(149, 0), allowMailboxRepo)

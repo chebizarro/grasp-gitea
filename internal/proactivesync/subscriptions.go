@@ -27,12 +27,12 @@ const plannerConsumer = "relay-subscriptions-v1"
 const filterChunk = 32
 
 var anchorKinds = []nostr.Kind{
-	relay.KindPatch, relay.KindPROpen, relay.KindPRUpdate, relay.KindIssue, relay.KindStatusOpen,
-	relay.KindStatusApplied, relay.KindStatusClosed, relay.KindStatusDraft, relay.KindNIP22Comment, relay.KindNIP32Label,
+	nostr.KindPatch, nostr.KindGitPullRequest, nostr.KindGitPullRequestUpdate, nostr.KindIssue, nostr.KindStatusOpen,
+	nostr.KindStatusApplied, nostr.KindStatusClosed, nostr.KindStatusDraft, nostr.KindComment, nostr.KindLabel,
 }
 
 func isPlannerKind(k nostr.Kind) bool {
-	return k == relay.KindRepositoryAnnouncement || slices.Contains(anchorKinds, k)
+	return k == nostr.KindRepositoryAnnouncement || slices.Contains(anchorKinds, k)
 }
 
 type acceptedTarget struct {
@@ -62,7 +62,7 @@ func planSubscriptions(index map[string]acceptedTarget, excluded map[string]bool
 		if item.coordinate == "" || (len(blocked) != 0 && blocked[0](item.coordinate)) {
 			continue
 		}
-		if item.event.Kind == relay.KindRepositoryAnnouncement {
+		if item.event.Kind == nostr.KindRepositoryAnnouncement {
 			announcements[item.coordinate] = append(announcements[item.coordinate], item.event)
 		} else {
 			threads[item.coordinate] = append(threads[item.coordinate], id)
@@ -109,7 +109,7 @@ func planSubscriptions(index map[string]acceptedTarget, excluded map[string]bool
 				out[endpoint] = filters
 			}
 			for chunk := range slices.Chunk(keys, filterChunk) {
-				f := nostr.Filter{Kinds: []nostr.Kind{relay.KindRepositoryAnnouncement, relay.KindRepositoryState}, Authors: chunk, Tags: nostr.TagMap{"d": {coord.RepoID}}}
+				f := nostr.Filter{Kinds: []nostr.Kind{nostr.KindRepositoryAnnouncement, nostr.KindRepositoryState}, Authors: chunk, Tags: nostr.TagMap{"d": {coord.RepoID}}}
 				filters[fingerprint(f)] = f
 			}
 			r := relations[endpoint]
@@ -129,7 +129,7 @@ func planSubscriptions(index map[string]acceptedTarget, excluded map[string]bool
 		filters := out[peer]
 		slices.SortFunc(rel.authors, func(a, b nostr.PubKey) int { return cmp.Compare(a.Hex(), b.Hex()) })
 		for authors := range slices.Chunk(slices.Compact(rel.authors), filterChunk) {
-			f := nostr.Filter{Kinds: []nostr.Kind{relay.KindUserGraspList}, Authors: authors}
+			f := nostr.Filter{Kinds: []nostr.Kind{nostr.KindUserGraspList}, Authors: authors}
 			filters[fingerprint(f)] = f
 		}
 		add := func(tag string, values []string) {
@@ -254,7 +254,7 @@ func (p *subscriptionPlanner) run(ctx context.Context, self []string) error {
 		archivePolicyChange = p.policyChanges()
 	}
 	var mu sync.Mutex
-	kinds := append(slices.Clone(anchorKinds), relay.KindRepositoryAnnouncement)
+	kinds := append(slices.Clone(anchorKinds), nostr.KindRepositoryAnnouncement)
 	mailboxIndex := make(map[string]acceptedTarget)
 	if p.mailbox != nil {
 		kinds = nil // descendants may be any accepted reference-bearing kind

@@ -28,23 +28,12 @@ import (
 	"github.com/sharegap/grasp-gitea/internal/metrics"
 	"github.com/sharegap/grasp-gitea/internal/publisher"
 	"github.com/sharegap/grasp-gitea/internal/refsnostr"
-	"github.com/sharegap/grasp-gitea/internal/relay"
+
 	"github.com/sharegap/grasp-gitea/internal/store"
 	"github.com/sharegap/grasp-gitea/internal/telemetry"
 )
 
 const (
-	KindComment       = int(relay.KindNIP22Comment)
-	KindPatch         = int(relay.KindPatch)
-	KindPROpen        = int(relay.KindPROpen)
-	KindPRUpdate      = int(relay.KindPRUpdate)
-	KindIssue         = int(relay.KindIssue)
-	KindStatusOpen    = int(relay.KindStatusOpen)
-	KindStatusApplied = int(relay.KindStatusApplied)
-	KindStatusClosed  = int(relay.KindStatusClosed)
-	KindStatusDraft   = int(relay.KindStatusDraft)
-	KindNIP32Label    = int(relay.KindNIP32Label)
-
 	pendingActorEventsMaxPerUser = 500
 	pendingActorEventsMaxAge     = 30 * 24 * time.Hour
 )
@@ -411,11 +400,11 @@ func (h *Handler) handlePR(ctx context.Context, body []byte) error {
 		if index == 0 {
 			index = p.PullRequest.Number
 		}
-		kind := KindPROpen
+		kind := int(nostr.KindGitPullRequest)
 		scope := "pr"
 		fingerprint := echofp.PROpen(p.PullRequest.Title, p.PullRequest.Body)
 		if p.Action == "synchronized" {
-			kind = KindPRUpdate
+			kind = int(nostr.KindGitPullRequestUpdate)
 			scope = "pr-update"
 			fingerprint = echofp.PRUpdate(p.PullRequest.Head.SHA)
 		}
@@ -435,16 +424,16 @@ func (h *Handler) handlePR(ctx context.Context, body []byte) error {
 			return err
 		}
 		if !emitted {
-			return h.rememberPendingThread(ctx, p.Sender, mapping, ev, scopeSuffix, "pr", p.Number, KindPROpen)
+			return h.rememberPendingThread(ctx, p.Sender, mapping, ev, scopeSuffix, "pr", p.Number, int(nostr.KindGitPullRequest))
 		}
-		if err := h.rememberThread(ctx, "pr", mapping.GiteaRepoID, p.Number, threadRef{EventID: ev.ID.Hex(), Pubkey: ev.PubKey.Hex(), Kind: KindPROpen}); err != nil {
+		if err := h.rememberThread(ctx, "pr", mapping.GiteaRepoID, p.Number, threadRef{EventID: ev.ID.Hex(), Pubkey: ev.PubKey.Hex(), Kind: int(nostr.KindGitPullRequest)}); err != nil {
 			return err
 		}
-		if err := h.recordNostrObjectMapping(ctx, mapping, ev.ID.Hex(), p.Number, KindPROpen, "PR root"); err != nil {
+		if err := h.recordNostrObjectMapping(ctx, mapping, ev.ID.Hex(), p.Number, int(nostr.KindGitPullRequest), "PR root"); err != nil {
 			return err
 		}
 		if p.PullRequest.Draft {
-			return h.publishPRStatus(ctx, p, mapping, threadRef{EventID: ev.ID.Hex(), Pubkey: ev.PubKey.Hex(), Kind: KindPROpen}, KindStatusDraft, euc)
+			return h.publishPRStatus(ctx, p, mapping, threadRef{EventID: ev.ID.Hex(), Pubkey: ev.PubKey.Hex(), Kind: int(nostr.KindGitPullRequest)}, int(nostr.KindStatusDraft), euc)
 		}
 		return nil
 	case "synchronized":
@@ -486,10 +475,10 @@ func (h *Handler) handleIssue(ctx context.Context, body []byte) error {
 	if p.Action == "labeled" || p.Action == "unlabeled" {
 		issueRef := fmt.Sprintf("%s/%s/issue/%d", mapping.Npub, mapping.RepoID, p.Number)
 		remove := p.Action == "unlabeled"
-		if h.wasReflected(ctx, mapping.GiteaRepoID, p.Number, KindNIP32Label, echofp.Label(p.Label.Name, remove), "issue label") {
+		if h.wasReflected(ctx, mapping.GiteaRepoID, p.Number, int(nostr.KindLabel), echofp.Label(p.Label.Name, remove), "issue label") {
 			return nil
 		}
-		return h.publishNIP32LabelForActor(ctx, p.Sender, mapping, int(KindIssue), issueRef, p.Label.Name, "gitea/label", remove)
+		return h.publishNIP32LabelForActor(ctx, p.Sender, mapping, int(int(nostr.KindIssue)), issueRef, p.Label.Name, "gitea/label", remove)
 	}
 
 	if h.shouldSkipReflectedIssueWebhook(ctx, mapping, p) {
@@ -508,15 +497,15 @@ func (h *Handler) handleIssue(ctx context.Context, body []byte) error {
 		}
 		if !emitted {
 			if p.Action == "opened" {
-				return h.rememberPendingThread(ctx, p.Sender, mapping, ev, scopeSuffix, "issue", p.Number, KindIssue)
+				return h.rememberPendingThread(ctx, p.Sender, mapping, ev, scopeSuffix, "issue", p.Number, int(nostr.KindIssue))
 			}
 			return nil
 		}
 		if p.Action == "opened" {
-			if err := h.rememberThread(ctx, "issue", mapping.GiteaRepoID, p.Number, threadRef{EventID: ev.ID.Hex(), Pubkey: ev.PubKey.Hex(), Kind: KindIssue}); err != nil {
+			if err := h.rememberThread(ctx, "issue", mapping.GiteaRepoID, p.Number, threadRef{EventID: ev.ID.Hex(), Pubkey: ev.PubKey.Hex(), Kind: int(nostr.KindIssue)}); err != nil {
 				return err
 			}
-			if err := h.recordNostrObjectMapping(ctx, mapping, ev.ID.Hex(), p.Number, KindIssue, "issue root"); err != nil {
+			if err := h.recordNostrObjectMapping(ctx, mapping, ev.ID.Hex(), p.Number, int(nostr.KindIssue), "issue root"); err != nil {
 				return err
 			}
 		}
@@ -527,9 +516,9 @@ func (h *Handler) handleIssue(ctx context.Context, body []byte) error {
 			h.warnMissingThread("issue status", mapping, p.Number)
 			return nil
 		}
-		statusKind := KindStatusClosed
+		statusKind := int(nostr.KindStatusClosed)
 		if p.Issue.State == "open" || p.Action == "reopened" {
-			statusKind = KindStatusOpen
+			statusKind = int(nostr.KindStatusOpen)
 		}
 		statusEv := h.buildStatusEvent(mapping, root, statusKind, "", euc)
 		_, err := h.publishActorEvent(ctx, p.Sender, mapping, statusEv, fmt.Sprintf("issue:%d:%s:status", p.Number, p.Action))
@@ -557,16 +546,16 @@ func (h *Handler) handleIssueComment(ctx context.Context, body []byte) error {
 	if commentIndex == 0 {
 		commentIndex = p.PullRequest.Number
 	}
-	if h.wasReflected(ctx, mapping.GiteaRepoID, commentIndex, KindComment, echofp.Comment(p.Comment.Body), "comment") {
+	if h.wasReflected(ctx, mapping.GiteaRepoID, commentIndex, int(nostr.KindComment), echofp.Comment(p.Comment.Body), "comment") {
 		return nil
 	}
 
 	threadKind := "issue"
-	rootKind := KindIssue
+	rootKind := int(nostr.KindIssue)
 	number := p.Issue.Number
 	if p.IsPull || p.PullRequest.Number != 0 {
 		threadKind = "pr"
-		rootKind = KindPROpen
+		rootKind = int(nostr.KindGitPullRequest)
 		if p.PullRequest.Number != 0 {
 			number = p.PullRequest.Number
 		}
@@ -604,7 +593,7 @@ func (h *Handler) buildPROpenEvent(mapping store.Mapping, p PullRequestPayload, 
 	}
 
 	return &nostr.Event{
-		Kind:      relay.KindPROpen,
+		Kind:      nostr.KindGitPullRequest,
 		CreatedAt: h.eventTimestamp(p.PullRequest.CreatedAt),
 		Tags:      tags,
 		Content:   p.PullRequest.Body,
@@ -632,7 +621,7 @@ func (h *Handler) buildPRUpdateEvent(mapping store.Mapping, p PullRequestPayload
 	}
 
 	return &nostr.Event{
-		Kind:      relay.KindPRUpdate,
+		Kind:      nostr.KindGitPullRequestUpdate,
 		CreatedAt: h.eventTimestamp(p.PullRequest.UpdatedAt),
 		Tags:      tags,
 	}
@@ -647,7 +636,7 @@ func (h *Handler) buildIssueEvent(mapping store.Mapping, p IssuePayload) *nostr.
 		tags = append(tags, nostr.Tag{"subject", p.Issue.Title})
 	}
 	return &nostr.Event{
-		Kind:      relay.KindIssue,
+		Kind:      nostr.KindIssue,
 		CreatedAt: h.eventTimestamp(p.Issue.CreatedAt),
 		Tags:      tags,
 		Content:   p.Issue.Body,
@@ -656,7 +645,7 @@ func (h *Handler) buildIssueEvent(mapping store.Mapping, p IssuePayload) *nostr.
 
 func (h *Handler) publishPRStatus(ctx context.Context, p PullRequestPayload, mapping store.Mapping, root threadRef, statusKind int, euc string) error {
 	statusEv := h.buildStatusEvent(mapping, root, statusKind, "", euc)
-	if statusKind == KindStatusApplied {
+	if statusKind == int(nostr.KindStatusApplied) {
 		if p.PullRequest.MergedCommitID != "" {
 			statusEv.Tags = append(statusEv.Tags,
 				nostr.Tag{"merge-commit", p.PullRequest.MergedCommitID},
@@ -690,7 +679,7 @@ func (h *Handler) buildStatusEvent(mapping store.Mapping, root threadRef, kind i
 
 func (h *Handler) buildCommentEvent(mapping store.Mapping, root threadRef, comment Comment) *nostr.Event {
 	return &nostr.Event{
-		Kind:      relay.KindNIP22Comment,
+		Kind:      nostr.KindComment,
 		CreatedAt: h.eventTimestamp(comment.CreatedAt),
 		Tags: nostr.Tags{
 			{"a", repoAddr(mapping)},
@@ -707,15 +696,15 @@ func (h *Handler) buildCommentEvent(mapping store.Mapping, root threadRef, comme
 
 func prStatusKind(pr PullRequest) int {
 	if pr.Draft {
-		return KindStatusDraft
+		return int(nostr.KindStatusDraft)
 	}
 	if pr.State == "open" {
-		return KindStatusOpen
+		return int(nostr.KindStatusOpen)
 	}
 	if pr.Merged {
-		return KindStatusApplied
+		return int(nostr.KindStatusApplied)
 	}
-	return KindStatusClosed
+	return int(nostr.KindStatusClosed)
 }
 
 func (h *Handler) prCloneURL(mapping store.Mapping, p PullRequestPayload) string {
@@ -816,14 +805,14 @@ func (h *Handler) shouldSkipReflectedIssueWebhook(ctx context.Context, mapping s
 	fingerprint := ""
 	switch p.Action {
 	case "opened", "edited":
-		kind = KindIssue
+		kind = int(nostr.KindIssue)
 		fingerprint = echofp.Issue(p.Issue.Title, p.Issue.Body)
 	case "closed":
-		kind = KindStatusClosed
+		kind = int(nostr.KindStatusClosed)
 		scope = "issue status"
 		fingerprint = echofp.IssueStatus("closed")
 	case "reopened":
-		kind = KindStatusOpen
+		kind = int(nostr.KindStatusOpen)
 		scope = "issue status"
 		fingerprint = echofp.IssueStatus("open")
 	default:
@@ -972,7 +961,7 @@ func (h *Handler) handlePatchPush(ctx context.Context, eventID string, p PushPay
 	}
 	if fetched == nil {
 		h.logger.Info("webhook: patch event not found on relays; emitting applied status from push metadata", "event_id", eventID)
-	} else if fetched.Kind != relay.KindPatch {
+	} else if fetched.Kind != nostr.KindPatch {
 		h.logger.Warn("webhook: refs/nostr referenced event is not a kind:1617 patch", "event_id", eventID, "kind", fetched.Kind)
 	} else {
 		patch = fetched
@@ -1022,7 +1011,7 @@ func (h *Handler) handlePatchPush(ctx context.Context, eventID string, p PushPay
 	}
 
 	statusEv := &nostr.Event{
-		Kind:      relay.KindStatusApplied,
+		Kind:      nostr.KindStatusApplied,
 		CreatedAt: h.eventTimestamp(time.Time{}),
 		Tags:      tags,
 	}
@@ -1055,7 +1044,7 @@ func (h *Handler) buildNIP32LabelEvent(mapping store.Mapping, targetKind int, ta
 		action = "remove"
 	}
 	return &nostr.Event{
-		Kind:      relay.KindNIP32Label,
+		Kind:      nostr.KindLabel,
 		CreatedAt: h.eventTimestamp(time.Time{}),
 		Tags: nostr.Tags{
 			{"L", namespace},
@@ -1204,5 +1193,5 @@ func (h *Handler) publish(ctx context.Context, ev *nostr.Event) error {
 // reference used in "a" tags of PR, issue, status, and label events so that
 // Nostr clients can resolve them back to the repo announcement.
 func repoAddr(m store.Mapping) string {
-	return fmt.Sprintf("%d:%s:%s", relay.KindRepositoryAnnouncement, m.Pubkey, m.RepoID)
+	return fmt.Sprintf("%d:%s:%s", nostr.KindRepositoryAnnouncement, m.Pubkey, m.RepoID)
 }

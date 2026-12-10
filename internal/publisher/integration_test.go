@@ -26,7 +26,6 @@ import (
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 	"go.opentelemetry.io/otel/trace"
 
-	relaypkg "github.com/sharegap/grasp-gitea/internal/relay"
 	appstore "github.com/sharegap/grasp-gitea/internal/store"
 	"github.com/sharegap/grasp-gitea/internal/telemetry"
 )
@@ -78,9 +77,9 @@ func TestRepublishForGiteaRepoPublishesStateAndSkipsUnchanged(t *testing.T) {
 		t.Fatalf("RepublishForGiteaRepo first call: %v", err)
 	}
 
-	savedStateEvents := relay.savedEventsByKind(relaypkg.KindRepositoryState)
+	savedStateEvents := relay.savedEventsByKind(nostr.KindRepositoryState)
 	if len(savedStateEvents) != 1 {
-		t.Fatalf("relay saved %d kind:%d events, want 1", len(savedStateEvents), relaypkg.KindRepositoryState)
+		t.Fatalf("relay saved %d kind:%d events, want 1", len(savedStateEvents), nostr.KindRepositoryState)
 	}
 	stateEvent := savedStateEvents[0]
 	if !stateEvent.VerifySignature() {
@@ -130,9 +129,9 @@ func TestRepublishForGiteaRepoPublishesStateAndSkipsUnchanged(t *testing.T) {
 	assertRefTag(t, stateEvent, "refs/tags/v1.0", tags["v1.0"])
 	assertRefTag(t, stateEvent, "HEAD", "ref: refs/heads/main")
 
-	queried := relay.query(t, nostr.Filter{Kinds: []nostr.Kind{relaypkg.KindRepositoryState}, Limit: 10})
+	queried := relay.query(t, nostr.Filter{Kinds: []nostr.Kind{nostr.KindRepositoryState}, Limit: 10})
 	if len(queried) != 1 {
-		t.Fatalf("relay query returned %d kind:%d events, want 1", len(queried), relaypkg.KindRepositoryState)
+		t.Fatalf("relay query returned %d kind:%d events, want 1", len(queried), nostr.KindRepositoryState)
 	}
 	if queried[0].ID != stateEvent.ID {
 		t.Fatalf("queried state event ID = %q, want saved event ID %q", queried[0].ID, stateEvent.ID)
@@ -213,8 +212,8 @@ func TestRepublishForGiteaRepoEnqueuesOwnerSignedStateWhenGrantPresent(t *testin
 		t.Fatalf("outbox enqueue calls = %d, want 1", len(outbox.calls))
 	}
 	call := outbox.calls[0]
-	if call.kind != int(relaypkg.KindRepositoryState) {
-		t.Fatalf("enqueued kind = %d, want %d", call.kind, relaypkg.KindRepositoryState)
+	if call.kind != int(nostr.KindRepositoryState) {
+		t.Fatalf("enqueued kind = %d, want %d", call.kind, nostr.KindRepositoryState)
 	}
 	if call.authorPubkey != ownerPub {
 		t.Fatalf("enqueued author = %q, want owner pubkey %q", call.authorPubkey, ownerPub)
@@ -279,9 +278,9 @@ func TestRepublishForGiteaRepoFallsBackToBridgeWhenOwnerGrantMissing(t *testing.
 	if len(outbox.calls) != 0 {
 		t.Fatalf("outbox enqueue calls = %d, want 0 without owner grant", len(outbox.calls))
 	}
-	savedStateEvents := relay.savedEventsByKind(relaypkg.KindRepositoryState)
+	savedStateEvents := relay.savedEventsByKind(nostr.KindRepositoryState)
 	if len(savedStateEvents) != 1 {
-		t.Fatalf("relay saved %d kind:%d events, want 1", len(savedStateEvents), relaypkg.KindRepositoryState)
+		t.Fatalf("relay saved %d kind:%d events, want 1", len(savedStateEvents), nostr.KindRepositoryState)
 	}
 	stateEvent := savedStateEvents[0]
 	if stateEvent.PubKey.Hex() != svc.bridgePubKey {
@@ -328,7 +327,7 @@ func TestRepublishForGiteaRepoRebroadcastsCachedAnnouncement(t *testing.T) {
 	announcement := nostr.Event{
 		PubKey:    nostr.MustPubKeyFromHex(ownerPub),
 		CreatedAt: nostr.Timestamp(1700000000),
-		Kind:      relaypkg.KindRepositoryAnnouncement,
+		Kind:      nostr.KindRepositoryAnnouncement,
 		Tags: nostr.Tags{
 			{"d", "announced-repo-id"},
 			{"name", "announced"},
@@ -355,9 +354,9 @@ func TestRepublishForGiteaRepoRebroadcastsCachedAnnouncement(t *testing.T) {
 		t.Fatalf("RepublishForGiteaRepo: %v", err)
 	}
 
-	savedAnnouncements := relay.savedEventsByKind(relaypkg.KindRepositoryAnnouncement)
+	savedAnnouncements := relay.savedEventsByKind(nostr.KindRepositoryAnnouncement)
 	if len(savedAnnouncements) != 1 {
-		t.Fatalf("relay saved %d kind:%d announcements, want 1", len(savedAnnouncements), relaypkg.KindRepositoryAnnouncement)
+		t.Fatalf("relay saved %d kind:%d announcements, want 1", len(savedAnnouncements), nostr.KindRepositoryAnnouncement)
 	}
 	assertSameEvent(t, &announcement, savedAnnouncements[0])
 

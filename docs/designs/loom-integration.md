@@ -472,7 +472,7 @@ if loomSvc != nil {
 → inbound status mapping; and (if `LOOM_DISPATCH_MODE` includes remote) it also
 receives the `30618`/PR trigger to submit jobs — OR, to keep the outbound trigger
 next to the existing CI trigger, `main.go` calls `loomSvc.MaybeDispatch(...)`
-inside the existing per-repo-locked `KindRepositoryState` block.
+inside the existing per-repo-locked `nostr.KindRepositoryState` block.
 
 **Composition root wiring** (new, in `main.go`):
 

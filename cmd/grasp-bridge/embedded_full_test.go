@@ -15,7 +15,7 @@ import (
 	"fiatjaf.com/nostr/nip19"
 
 	"github.com/sharegap/grasp-gitea/internal/config"
-	"github.com/sharegap/grasp-gitea/internal/relay"
+
 	"github.com/sharegap/grasp-gitea/internal/repoadmission"
 	"github.com/sharegap/grasp-gitea/internal/store"
 )
@@ -49,15 +49,15 @@ func TestEmbeddedRelayPolicyAcceptsCollaborationKindsReferencingHostedRepo(t *te
 	policy := repoadmission.Rules{Ledger: s}
 
 	kinds := []nostr.Kind{
-		relay.KindPatch,
-		relay.KindPROpen,
-		relay.KindPRUpdate,
-		relay.KindIssue,
-		relay.KindStatusOpen,
-		relay.KindStatusApplied,
-		relay.KindStatusClosed,
-		relay.KindStatusDraft,
-		relay.KindNIP22Comment,
+		nostr.KindPatch,
+		nostr.KindGitPullRequest,
+		nostr.KindGitPullRequestUpdate,
+		nostr.KindIssue,
+		nostr.KindStatusOpen,
+		nostr.KindStatusApplied,
+		nostr.KindStatusClosed,
+		nostr.KindStatusDraft,
+		nostr.KindComment,
 	}
 	for _, kind := range kinds {
 		t.Run(kind.String(), func(t *testing.T) {
@@ -80,7 +80,7 @@ func TestEmbeddedRelayPolicyRejectsIssueWithoutHostedRepoReference(t *testing.T)
 
 	policy := repoadmission.Rules{Ledger: embeddedPolicyStore(t)}
 	ev := &nostr.Event{
-		Kind: relay.KindIssue,
+		Kind: nostr.KindIssue,
 		Tags: nostr.Tags{{"a", "30617:" + pubkey + ":unknown"}},
 	}
 	if _, err := policy.Evaluate(context.Background(), repoadmission.Input{Event: *ev}); err == nil {
@@ -89,7 +89,7 @@ func TestEmbeddedRelayPolicyRejectsIssueWithoutHostedRepoReference(t *testing.T)
 }
 
 func TestEmbeddedRelayPolicyAcceptsStatusReferencingStoredPatch(t *testing.T) {
-	patch := nostr.Event{ID: nostr.ID{1}, Kind: relay.KindPatch}
+	patch := nostr.Event{ID: nostr.ID{1}, Kind: nostr.KindPatch}
 	policy := repoadmission.Rules{Query: func(_ context.Context, f nostr.Filter, _ int) iter.Seq[nostr.Event] {
 		return func(yield func(nostr.Event) bool) {
 			if f.Matches(patch) {
@@ -97,7 +97,7 @@ func TestEmbeddedRelayPolicyAcceptsStatusReferencingStoredPatch(t *testing.T) {
 			}
 		}
 	}}
-	ev := nostr.Event{Kind: relay.KindStatusApplied, Tags: nostr.Tags{{"e", patch.ID.Hex()}}}
+	ev := nostr.Event{Kind: nostr.KindStatusApplied, Tags: nostr.Tags{{"e", patch.ID.Hex()}}}
 	if _, err := policy.Evaluate(context.Background(), repoadmission.Input{Event: ev}); err != nil {
 		t.Fatalf("expected status referencing stored patch to be accepted: %v", err)
 	}

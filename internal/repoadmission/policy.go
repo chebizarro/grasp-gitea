@@ -15,7 +15,7 @@ import (
 	"github.com/sharegap/grasp-gitea/internal/config"
 	"github.com/sharegap/grasp-gitea/internal/nostrauthz"
 	"github.com/sharegap/grasp-gitea/internal/nostrstate"
-	"github.com/sharegap/grasp-gitea/internal/relay"
+
 	"github.com/sharegap/grasp-gitea/internal/store"
 )
 
@@ -37,14 +37,14 @@ type Rules struct {
 
 func IsCollaboration(kind nostr.Kind) bool {
 	switch kind {
-	case relay.KindPatch, relay.KindPROpen, relay.KindPRUpdate, relay.KindIssue, relay.KindStatusOpen, relay.KindStatusApplied, relay.KindStatusClosed, relay.KindStatusDraft, relay.KindNIP22Comment:
+	case nostr.KindPatch, nostr.KindGitPullRequest, nostr.KindGitPullRequestUpdate, nostr.KindIssue, nostr.KindStatusOpen, nostr.KindStatusApplied, nostr.KindStatusClosed, nostr.KindStatusDraft, nostr.KindComment:
 		return true
 	}
 	return false
 }
 func isAnchor(kind nostr.Kind) bool {
 	switch kind {
-	case relay.KindPatch, relay.KindPROpen, relay.KindPRUpdate, relay.KindIssue:
+	case nostr.KindPatch, nostr.KindGitPullRequest, nostr.KindGitPullRequestUpdate, nostr.KindIssue:
 		return true
 	}
 	return false
@@ -228,7 +228,7 @@ func (p Rules) Evaluate(ctx context.Context, in Input) (d Decision, err error) {
 	if !collaboration && !parity {
 		return d, rejected("blocked: only GRASP repository and collaboration events are accepted")
 	}
-	if !collaboration && ev.Kind == relay.KindUserGraspList {
+	if !collaboration && ev.Kind == nostr.KindUserGraspList {
 		return d, nil
 	}
 	if parity && IsMailboxIdentity(ev.Kind) {
@@ -351,7 +351,7 @@ func (p Rules) Evaluate(ctx context.Context, in Input) (d Decision, err error) {
 		}
 	}
 	if direct || len(d.Parents) > 0 {
-		if in.Origin != historical && (ev.Kind == relay.KindPROpen || ev.Kind == relay.KindPRUpdate) {
+		if in.Origin != historical && (ev.Kind == nostr.KindGitPullRequest || ev.Kind == nostr.KindGitPullRequestUpdate) {
 			if key(d.Coordinate) == "" {
 				return d, rejected("blocked: PR target has no resolved hosted repository")
 			}

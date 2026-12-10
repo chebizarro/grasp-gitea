@@ -25,7 +25,7 @@ import (
 	"github.com/sharegap/grasp-gitea/internal/hooks"
 	"github.com/sharegap/grasp-gitea/internal/metrics"
 	"github.com/sharegap/grasp-gitea/internal/nip05resolve"
-	"github.com/sharegap/grasp-gitea/internal/relay"
+
 	"github.com/sharegap/grasp-gitea/internal/store"
 	tenantservice "github.com/sharegap/grasp-gitea/internal/tenant"
 )
@@ -299,7 +299,7 @@ func makeSignedAnnouncementEventWithRelays(t *testing.T, repoID, cloneURL string
 		tags = append(tags, relaysTag)
 	}
 	ev := &nostr.Event{
-		Kind:      relay.KindRepositoryAnnouncement,
+		Kind:      nostr.KindRepositoryAnnouncement,
 		CreatedAt: nostr.Timestamp(time.Now().Unix()),
 		Tags:      tags,
 		Content:   "",
@@ -653,7 +653,7 @@ func TestNilAndWrongKindEventsRejected(t *testing.T) {
 
 	// Wrong kind (30618 instead of 30617).
 	wrongKind := &nostr.Event{
-		Kind: relay.KindRepositoryState,
+		Kind: nostr.KindRepositoryState,
 		Tags: nostr.Tags{{"d", "repo"}},
 	}
 	if err := svc.HandleAnnouncementEvent(ctx, wrongKind, "ws://relay"); err != nil {

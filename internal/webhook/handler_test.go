@@ -430,7 +430,7 @@ func TestWebhookDeliveryPersistsBefore200AndRetries(t *testing.T) {
 	if delivery.State != store.WebhookDeliveryDone {
 		t.Fatalf("retried delivery state = %q, want done (last error %q)", delivery.State, delivery.LastError)
 	}
-	if fake.firstOfKind(KindIssue) == nil {
+	if fake.firstOfKind(int(nostr.KindIssue)) == nil {
 		t.Fatal("retry did not publish bridge-signed fallback event")
 	}
 }
@@ -474,9 +474,9 @@ func TestPR_OpenedEmitsNIP34Schema(t *testing.T) {
 		t.Fatalf("status = %d, want 200", rr.Code)
 	}
 
-	prEv := fake.firstOfKind(KindPROpen)
+	prEv := fake.firstOfKind(int(nostr.KindGitPullRequest))
 	if prEv == nil {
-		t.Fatalf("no kind %d (PR open) event; got kinds %v", KindPROpen, fake.kinds())
+		t.Fatalf("no kind %d (PR open) event; got kinds %v", int(nostr.KindGitPullRequest), fake.kinds())
 	}
 	assertTagsWellFormed(t, prEv)
 	requireTag(t, prEv, "a", fmt.Sprintf("30617:%s:%s", testPubkeyHex, testRepoID))
@@ -489,8 +489,8 @@ func TestPR_OpenedEmitsNIP34Schema(t *testing.T) {
 	forbidTag(t, prEv, "title")
 	forbidTag(t, prEv, "head")
 	forbidTag(t, prEv, "base")
-	if fake.firstOfKind(KindPRUpdate) != nil {
-		t.Fatalf("opened PR must not emit kind %d", KindPRUpdate)
+	if fake.firstOfKind(int(nostr.KindGitPullRequestUpdate)) != nil {
+		t.Fatalf("opened PR must not emit kind %d", int(nostr.KindGitPullRequestUpdate))
 	}
 }
 
@@ -525,8 +525,8 @@ func TestPR_LinkedContributorEnqueuesUnsignedActorEvents(t *testing.T) {
 		t.Fatalf("queued events = %d, want PR open only: %#v", len(queued), queued)
 	}
 	pr := queued[0]
-	if pr.kind != KindPROpen || pr.authorPubkey != testActorPubkeyHex {
-		t.Fatalf("queued PR = kind %d author %q, want kind %d author %s", pr.kind, pr.authorPubkey, KindPROpen, testActorPubkeyHex)
+	if pr.kind != int(nostr.KindGitPullRequest) || pr.authorPubkey != testActorPubkeyHex {
+		t.Fatalf("queued PR = kind %d author %q, want kind %d author %s", pr.kind, pr.authorPubkey, int(nostr.KindGitPullRequest), testActorPubkeyHex)
 	}
 	if pr.event.PubKey.Hex() != testActorPubkeyHex || pr.event.Sig != [64]byte{} {
 		t.Fatalf("queued PR event should be unsigned and authored by actor, got pubkey=%q sig=%q", pr.event.PubKey, pr.event.Sig)
@@ -563,7 +563,7 @@ func TestIssue_LinkedContributorEnqueuesUnsignedActorEvents(t *testing.T) {
 	if len(queued) != 1 {
 		t.Fatalf("queued events = %d, want issue root", len(queued))
 	}
-	if queued[0].kind != KindIssue || queued[0].authorPubkey != testActorPubkeyHex || queued[0].event.PubKey.Hex() != testActorPubkeyHex || queued[0].event.Sig != [64]byte{} {
+	if queued[0].kind != int(nostr.KindIssue) || queued[0].authorPubkey != testActorPubkeyHex || queued[0].event.PubKey.Hex() != testActorPubkeyHex || queued[0].event.Sig != [64]byte{} {
 		t.Fatalf("unexpected queued issue: %#v", queued[0])
 	}
 	assertTagsWellFormed(t, &queued[0].event)
@@ -603,7 +603,7 @@ func TestPR_UnlinkedContributorPersistsPendingWhenSignerEnabled(t *testing.T) {
 		t.Fatalf("pending rows = %d, want 1", len(pending))
 	}
 	row := pending[0]
-	if row.Kind != KindPROpen || row.Scope != "repo:42:pr:9:opened" || row.DedupeKey == "" {
+	if row.Kind != int(nostr.KindGitPullRequest) || row.Scope != "repo:42:pr:9:opened" || row.DedupeKey == "" {
 		t.Fatalf("unexpected pending row: %#v", row)
 	}
 	if !strings.Contains(row.DedupeKey, "webhook:repo:42:pr:9:opened") {
@@ -635,7 +635,7 @@ func TestPR_UnlinkedContributorPersistsPendingWhenSignerEnabled(t *testing.T) {
 	if err != nil {
 		t.Fatalf("get finalized PR thread root: %v", err)
 	}
-	if root.NostrEventID != queued[0].event.ID.Hex() || root.Pubkey != testActorPubkeyHex || root.Kind != KindPROpen {
+	if root.NostrEventID != queued[0].event.ID.Hex() || root.Pubkey != testActorPubkeyHex || root.Kind != int(nostr.KindGitPullRequest) {
 		t.Fatalf("unexpected finalized PR thread root: %#v", root)
 	}
 	if _, err := st.GetReflectedEvent(context.Background(), root.NostrEventID); err != nil {
@@ -646,14 +646,14 @@ func TestPR_UnlinkedContributorPersistsPendingWhenSignerEnabled(t *testing.T) {
 func TestActorBackfillerEnqueuesPendingRowsAndDeletesThem(t *testing.T) {
 	_, _, st := newTestHandler(t, "")
 	ctx := context.Background()
-	unsigned := nostr.Event{Kind: nostr.Kind(KindIssue), CreatedAt: nostr.Timestamp(123), Tags: nostr.Tags{{"subject", "Backfill me"}}, Content: "body"}
+	unsigned := nostr.Event{Kind: nostr.Kind(int(nostr.KindIssue)), CreatedAt: nostr.Timestamp(123), Tags: nostr.Tags{{"subject", "Backfill me"}}, Content: "body"}
 	b, err := json.Marshal(unsigned)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if _, _, err := st.SavePendingActorEvent(ctx, store.PendingActorEvent{
 		GiteaUserID:       202,
-		Kind:              KindIssue,
+		Kind:              int(nostr.KindIssue),
 		UnsignedEventJSON: string(b),
 		Scope:             "repo:42:issue:3:opened",
 		DedupeKey:         "pending-issue-key",
@@ -675,7 +675,7 @@ func TestActorBackfillerEnqueuesPendingRowsAndDeletesThem(t *testing.T) {
 	if len(queued) != 1 {
 		t.Fatalf("queued = %#v, want one", queued)
 	}
-	if queued[0].kind != KindIssue || queued[0].authorPubkey != testActorPubkeyHex || queued[0].dedupeKey != "pending-issue-key" {
+	if queued[0].kind != int(nostr.KindIssue) || queued[0].authorPubkey != testActorPubkeyHex || queued[0].dedupeKey != "pending-issue-key" {
 		t.Fatalf("unexpected queued event: %#v", queued[0])
 	}
 	if queued[0].event.PubKey.Hex() != testActorPubkeyHex || queued[0].event.Sig != [64]byte{} || queued[0].event.ID == (nostr.ID{}) {
@@ -709,7 +709,7 @@ func TestPR_SignerDisabledKeepsLegacyBridgeSigning(t *testing.T) {
 	payload.PullRequest.State = "open"
 
 	post(t, h, "pull_request", payload, "")
-	if fake.firstOfKind(KindPROpen) == nil {
+	if fake.firstOfKind(int(nostr.KindGitPullRequest)) == nil {
 		t.Fatalf("signer disabled should use legacy bridge publisher; got %v", fake.kinds())
 	}
 	if queued := outbox.all(); len(queued) != 0 {
@@ -729,7 +729,7 @@ func TestPR_MergedEmitsAppliedStatus(t *testing.T) {
 	open.PullRequest.Head.SHA = "1111111111111111111111111111111111111111"
 	open.PullRequest.Base.Ref = "main"
 	post(t, h, "pull_request", open, "")
-	prEv := fake.firstOfKind(KindPROpen)
+	prEv := fake.firstOfKind(int(nostr.KindGitPullRequest))
 	if prEv == nil {
 		t.Fatalf("open PR missing; got %v", fake.kinds())
 	}
@@ -739,9 +739,9 @@ func TestPR_MergedEmitsAppliedStatus(t *testing.T) {
 	payload.PullRequest.Merged = true
 	payload.PullRequest.MergedCommitID = "2222222222222222222222222222222222222222"
 	post(t, h, "pull_request", payload, "")
-	status := fake.firstOfKind(KindStatusApplied)
+	status := fake.firstOfKind(int(nostr.KindStatusApplied))
 	if status == nil {
-		t.Fatalf("merged PR should emit kind %d (applied); got %v", KindStatusApplied, fake.kinds())
+		t.Fatalf("merged PR should emit kind %d (applied); got %v", int(nostr.KindStatusApplied), fake.kinds())
 	}
 	requireTag(t, status, "e", prEv.ID.Hex(), "", "root")
 	requireTag(t, status, "a", fmt.Sprintf("30617:%s:%s", testPubkeyHex, testRepoID))
@@ -776,7 +776,7 @@ func TestPR_SynchronizedEmitsTipUpdateAndCloseEmitsStatus(t *testing.T) {
 	post(t, h, "pull_request", open, "")
 
 	queued := outbox.all()
-	if len(queued) != 1 || queued[0].kind != KindPROpen {
+	if len(queued) != 1 || queued[0].kind != int(nostr.KindGitPullRequest) {
 		t.Fatalf("open queued = %#v, want one PR open", queued)
 	}
 	root := queued[0].event
@@ -792,8 +792,8 @@ func TestPR_SynchronizedEmitsTipUpdateAndCloseEmitsStatus(t *testing.T) {
 		t.Fatalf("after synchronized queued = %d, want open + update: %#v", len(queued), queued)
 	}
 	update := queued[1].event
-	if update.Kind != nostr.Kind(KindPRUpdate) {
-		t.Fatalf("synchronized emitted kind %d, want %d", update.Kind, KindPRUpdate)
+	if update.Kind != nostr.Kind(int(nostr.KindGitPullRequestUpdate)) {
+		t.Fatalf("synchronized emitted kind %d, want %d", update.Kind, int(nostr.KindGitPullRequestUpdate))
 	}
 	requireTag(t, &update, "a", fmt.Sprintf("30617:%s:%s", testPubkeyHex, testRepoID))
 	requireTag(t, &update, "p", testPubkeyHex)
@@ -815,8 +815,8 @@ func TestPR_SynchronizedEmitsTipUpdateAndCloseEmitsStatus(t *testing.T) {
 		t.Fatalf("after close queued = %d, want open + update + status: %#v", len(queued), queued)
 	}
 	status := queued[2].event
-	if status.Kind != nostr.Kind(KindStatusClosed) {
-		t.Fatalf("close emitted kind %d, want %d", status.Kind, KindStatusClosed)
+	if status.Kind != nostr.Kind(int(nostr.KindStatusClosed)) {
+		t.Fatalf("close emitted kind %d, want %d", status.Kind, int(nostr.KindStatusClosed))
 	}
 	requireTag(t, &status, "e", root.ID.Hex(), "", "root")
 	requireTag(t, &status, "a", fmt.Sprintf("30617:%s:%s", testPubkeyHex, testRepoID))
@@ -825,7 +825,7 @@ func TestPR_SynchronizedEmitsTipUpdateAndCloseEmitsStatus(t *testing.T) {
 	requireTag(t, &status, "r", euc)
 	updates := 0
 	for _, q := range queued {
-		if q.kind == KindPRUpdate {
+		if q.kind == int(nostr.KindGitPullRequestUpdate) {
 			updates++
 		}
 	}
@@ -855,7 +855,7 @@ func TestIssueCommentEmitsNIP22ThreadedComment(t *testing.T) {
 	issue.Issue.Body = "details"
 	post(t, h, "issues", issue, "")
 	queued := outbox.all()
-	if len(queued) != 1 || queued[0].kind != KindIssue {
+	if len(queued) != 1 || queued[0].kind != int(nostr.KindIssue) {
 		t.Fatalf("issue open queued = %#v", queued)
 	}
 	root := queued[0].event
@@ -879,18 +879,18 @@ func TestIssueCommentEmitsNIP22ThreadedComment(t *testing.T) {
 		t.Fatalf("queued = %d, want issue + comment: %#v", len(queued), queued)
 	}
 	cm := queued[1].event
-	if cm.Kind != nostr.Kind(KindComment) {
-		t.Fatalf("comment kind = %d, want %d", cm.Kind, KindComment)
+	if cm.Kind != nostr.Kind(int(nostr.KindComment)) {
+		t.Fatalf("comment kind = %d, want %d", cm.Kind, int(nostr.KindComment))
 	}
 	if cm.Content != "plain comment" {
 		t.Fatalf("comment content = %q", cm.Content)
 	}
 	requireTag(t, &cm, "a", fmt.Sprintf("30617:%s:%s", testPubkeyHex, testRepoID))
 	requireTag(t, &cm, "E", root.ID.Hex(), "", testActorPubkeyHex)
-	requireTag(t, &cm, "K", fmt.Sprint(KindIssue))
+	requireTag(t, &cm, "K", fmt.Sprint(int(nostr.KindIssue)))
 	requireTag(t, &cm, "P", testActorPubkeyHex)
 	requireTag(t, &cm, "e", root.ID.Hex(), "", testActorPubkeyHex)
-	requireTag(t, &cm, "k", fmt.Sprint(KindIssue))
+	requireTag(t, &cm, "k", fmt.Sprint(int(nostr.KindIssue)))
 	requireTag(t, &cm, "p", testActorPubkeyHex)
 	if len(fake.events) != 0 {
 		t.Fatalf("actor path should not bridge-sign, got %d events", len(fake.events))
@@ -908,9 +908,9 @@ func TestIssue_OpenedEmitsNIP34Schema(t *testing.T) {
 
 	post(t, h, "issues", payload, "")
 
-	issueEv := fake.firstOfKind(KindIssue)
+	issueEv := fake.firstOfKind(int(nostr.KindIssue))
 	if issueEv == nil {
-		t.Fatalf("no kind %d (issue) event; got %v", KindIssue, fake.kinds())
+		t.Fatalf("no kind %d (issue) event; got %v", int(nostr.KindIssue), fake.kinds())
 	}
 	assertTagsWellFormed(t, issueEv)
 	requireTag(t, issueEv, "a", fmt.Sprintf("30617:%s:%s", testPubkeyHex, testRepoID))
@@ -931,7 +931,7 @@ func TestIssueOpenedSkipsBridgeReflectedObject(t *testing.T) {
 		NostrEventID:    "nostr-issue-event",
 		GiteaRepoID:     testGiteaID,
 		GiteaIndex:      3,
-		Kind:            KindIssue,
+		Kind:            int(nostr.KindIssue),
 		EchoArmedAt:     now,
 		EchoFingerprint: echofp.Issue("Reflected issue", "already came from Nostr"),
 	}); err != nil {
@@ -950,7 +950,7 @@ func TestIssueOpenedSkipsBridgeReflectedObject(t *testing.T) {
 
 	now = now.Add(6 * time.Minute)
 	post(t, h, "issues", payload, "")
-	if got := fake.kinds(); len(got) != 1 || got[0] != KindIssue {
+	if got := fake.kinds(); len(got) != 1 || got[0] != int(nostr.KindIssue) {
 		t.Fatalf("expected webhook to publish after guard expiry, got %v", got)
 	}
 }
@@ -965,7 +965,7 @@ func TestIssueOpenedDifferentContentWithinWindowPublishes(t *testing.T) {
 		NostrEventID:    "nostr-issue-event",
 		GiteaRepoID:     testGiteaID,
 		GiteaIndex:      3,
-		Kind:            KindIssue,
+		Kind:            int(nostr.KindIssue),
 		EchoArmedAt:     now,
 		EchoFingerprint: echofp.Issue("Reflected issue", "already came from Nostr"),
 	}); err != nil {
@@ -977,7 +977,7 @@ func TestIssueOpenedDifferentContentWithinWindowPublishes(t *testing.T) {
 	payload.Issue.Body = "genuine user edit"
 	post(t, h, "issues", payload, "")
 
-	if got := fake.kinds(); len(got) != 1 || got[0] != KindIssue {
+	if got := fake.kinds(); len(got) != 1 || got[0] != int(nostr.KindIssue) {
 		t.Fatalf("fingerprint mismatch should publish, got %v", got)
 	}
 }
@@ -992,7 +992,7 @@ func TestPROpenedSkipsBridgeReflectedObject(t *testing.T) {
 		NostrEventID:    "nostr-pr-event",
 		GiteaRepoID:     testGiteaID,
 		GiteaIndex:      7,
-		Kind:            KindPROpen,
+		Kind:            int(nostr.KindGitPullRequest),
 		EchoArmedAt:     now,
 		EchoFingerprint: echofp.PROpen("Reflected PR", "already came from Nostr"),
 	}); err != nil {
@@ -1020,13 +1020,13 @@ func TestPRSynchronizedSkipsBridgeReflectedUpdateOnce(t *testing.T) {
 	now := time.Date(2026, 7, 3, 12, 0, 0, 0, time.UTC)
 	h.now = func() time.Time { return now }
 	h.echoGuardWindow = 5 * time.Minute
-	h.rememberThread(context.Background(), "pr", testGiteaID, 7, threadRef{EventID: "root-pr-event", Pubkey: testActorPubkeyHex, Kind: KindPROpen})
+	h.rememberThread(context.Background(), "pr", testGiteaID, 7, threadRef{EventID: "root-pr-event", Pubkey: testActorPubkeyHex, Kind: int(nostr.KindGitPullRequest)})
 	if _, err := st.RecordReflectedEvent(context.Background(), store.ReflectedEvent{
 		NostrEventID:    "nostr-pr-update-event",
 		GiteaRepoID:     testGiteaID,
 		GiteaIndex:      7,
 		HeadBranch:      "nostr-pr",
-		Kind:            KindPRUpdate,
+		Kind:            int(nostr.KindGitPullRequestUpdate),
 		EchoArmedAt:     now,
 		EchoFingerprint: echofp.PRUpdate("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"),
 	}); err != nil {
@@ -1052,12 +1052,12 @@ func TestIssueClosedSkipsBridgeReflectedStatusDuplicates(t *testing.T) {
 	now := time.Date(2026, 7, 3, 12, 0, 0, 0, time.UTC)
 	h.now = func() time.Time { return now }
 	h.echoGuardWindow = 5 * time.Minute
-	h.rememberThread(context.Background(), "issue", testGiteaID, 3, threadRef{EventID: "root-issue-event", Pubkey: testActorPubkeyHex, Kind: KindIssue})
+	h.rememberThread(context.Background(), "issue", testGiteaID, 3, threadRef{EventID: "root-issue-event", Pubkey: testActorPubkeyHex, Kind: int(nostr.KindIssue)})
 	if _, err := st.RecordReflectedEvent(context.Background(), store.ReflectedEvent{
 		NostrEventID:    "nostr-status-event",
 		GiteaRepoID:     testGiteaID,
 		GiteaIndex:      3,
-		Kind:            KindStatusClosed,
+		Kind:            int(nostr.KindStatusClosed),
 		EchoArmedAt:     now,
 		EchoFingerprint: echofp.IssueStatus("closed"),
 	}); err != nil {
@@ -1081,12 +1081,12 @@ func TestIssueCommentSkipsBridgeReflectedDuplicates(t *testing.T) {
 	now := time.Date(2026, 7, 3, 12, 0, 0, 0, time.UTC)
 	h.now = func() time.Time { return now }
 	h.echoGuardWindow = 5 * time.Minute
-	h.rememberThread(context.Background(), "issue", testGiteaID, 3, threadRef{EventID: "root-issue-event", Pubkey: testActorPubkeyHex, Kind: KindIssue})
+	h.rememberThread(context.Background(), "issue", testGiteaID, 3, threadRef{EventID: "root-issue-event", Pubkey: testActorPubkeyHex, Kind: int(nostr.KindIssue)})
 	if _, err := st.RecordReflectedEvent(context.Background(), store.ReflectedEvent{
 		NostrEventID:    "nostr-comment-event",
 		GiteaRepoID:     testGiteaID,
 		GiteaIndex:      3,
-		Kind:            KindComment,
+		Kind:            int(nostr.KindComment),
 		EchoArmedAt:     now,
 		EchoFingerprint: echofp.Comment("comment from Nostr"),
 	}); err != nil {
@@ -1114,9 +1114,9 @@ func TestIssue_LabeledEmitsNIP32Label(t *testing.T) {
 
 	post(t, h, "issues", payload, "")
 
-	labelEv := fake.firstOfKind(KindNIP32Label)
+	labelEv := fake.firstOfKind(int(nostr.KindLabel))
 	if labelEv == nil {
-		t.Fatalf("labeled issue should emit kind %d; got %v", KindNIP32Label, fake.kinds())
+		t.Fatalf("labeled issue should emit kind %d; got %v", int(nostr.KindLabel), fake.kinds())
 	}
 	assertTagsWellFormed(t, labelEv)
 	if l := labelEv.Tags.Find("l"); l == nil || len(l) < 2 || l[1] != "enhancement" {
@@ -1129,7 +1129,7 @@ func TestIssue_LabeledEmitsNIP32Label(t *testing.T) {
 	post(t, h, "issues", unlabeled, "")
 	var removal *nostr.Event
 	for _, ev := range fake.events {
-		if int(ev.Kind) == KindNIP32Label {
+		if int(ev.Kind) == int(nostr.KindLabel) {
 			if action := ev.Tags.Find("action"); action != nil && len(action) >= 2 && action[1] == "remove" {
 				removal = ev
 				break
@@ -1274,9 +1274,9 @@ func TestPatchPush_EmitsAppliedStatus(t *testing.T) {
 		t.Fatalf("expected FetchEvent(%q), got %v", testPatchEventID, fake.fetched)
 	}
 
-	ev := fake.firstOfKind(KindStatusApplied)
+	ev := fake.firstOfKind(int(nostr.KindStatusApplied))
 	if ev == nil {
-		t.Fatalf("expected kind %d (applied) status; got %v", KindStatusApplied, fake.kinds())
+		t.Fatalf("expected kind %d (applied) status; got %v", int(nostr.KindStatusApplied), fake.kinds())
 	}
 	assertTagsWellFormed(t, ev)
 	requireTag(t, ev, "e", testPatchEventID, "", "root")
@@ -1316,7 +1316,7 @@ func TestPatchPush_DifferingRelayTipRejected(t *testing.T) {
 	h, fake, st := newTestHandler(t, "")
 	seedMapping(t, st)
 	fake.fetchResult = &nostr.Event{
-		Kind: nostr.Kind(KindPatch),
+		Kind: nostr.Kind(int(nostr.KindPatch)),
 		Tags: nostr.Tags{{"c", "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}},
 	}
 	mapping, err := st.GetMappingByGiteaRepoID(context.Background(), testGiteaID)
@@ -1328,7 +1328,7 @@ func TestPatchPush_DifferingRelayTipRejected(t *testing.T) {
 	if !errors.Is(err, refsnostr.ErrDifferingTip) {
 		t.Fatalf("expected ErrDifferingTip, got %v", err)
 	}
-	if fake.firstOfKind(KindStatusApplied) != nil {
+	if fake.firstOfKind(int(nostr.KindStatusApplied)) != nil {
 		t.Fatalf("differing tip should not emit applied status")
 	}
 	pending, err := st.ListPendingNostrRefsOlderThan(context.Background(), time.Now().Add(time.Hour))
@@ -1343,11 +1343,11 @@ func TestPatchPush_DifferingRelayTipRejected(t *testing.T) {
 func TestPatchPush_AttributesPatchAuthor(t *testing.T) {
 	h, fake, st := newTestHandler(t, "")
 	seedMapping(t, st)
-	fake.fetchResult = &nostr.Event{Kind: nostr.Kind(KindPatch), PubKey: nostr.MustPubKeyFromHex(testPatchAuthorHex)}
+	fake.fetchResult = &nostr.Event{Kind: nostr.Kind(int(nostr.KindPatch)), PubKey: nostr.MustPubKeyFromHex(testPatchAuthorHex)}
 
 	post(t, h, "push", patchPush(testPatchEventID), "")
 
-	ev := fake.firstOfKind(KindStatusApplied)
+	ev := fake.firstOfKind(int(nostr.KindStatusApplied))
 	if ev == nil {
 		t.Fatalf("expected applied status; got %v", fake.kinds())
 	}
@@ -1371,7 +1371,7 @@ func TestPatchPush_InvalidEventIDSkipsStatus(t *testing.T) {
 
 	post(t, h, "push", patchPush("not-a-hex-id"), "")
 
-	if fake.firstOfKind(KindStatusApplied) != nil {
+	if fake.firstOfKind(int(nostr.KindStatusApplied)) != nil {
 		t.Errorf("malformed refs/nostr id must not emit an applied status")
 	}
 	if len(fake.fetched) != 0 {
@@ -1390,7 +1390,7 @@ func TestPatchPush_FetchErrorStillEmits(t *testing.T) {
 
 	post(t, h, "push", patchPush(testPatchEventID), "")
 
-	ev := fake.firstOfKind(KindStatusApplied)
+	ev := fake.firstOfKind(int(nostr.KindStatusApplied))
 	if ev == nil {
 		t.Fatalf("applied status should still be emitted on fetch error; got %v", fake.kinds())
 	}

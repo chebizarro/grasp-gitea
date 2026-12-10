@@ -18,7 +18,6 @@ import (
 	"fiatjaf.com/nostr"
 	"fiatjaf.com/nostr/nip19"
 
-	"github.com/sharegap/grasp-gitea/internal/relay"
 	"github.com/sharegap/grasp-gitea/internal/store"
 )
 
@@ -96,7 +95,7 @@ func TestAuthorizeStateEventAllowsManualMappingOwnerOnly(t *testing.T) {
 	}
 	svc := New(t.TempDir(), st, testLogger())
 
-	ownerState := signedTestEvent(t, ownerPriv, relay.KindRepositoryState, nostr.Tags{
+	ownerState := signedTestEvent(t, ownerPriv, nostr.KindRepositoryState, nostr.Tags{
 		{"d", repoID},
 		{"refs/heads/main", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},
 	})
@@ -109,7 +108,7 @@ func TestAuthorizeStateEventAllowsManualMappingOwnerOnly(t *testing.T) {
 	}
 
 	attackerPriv := nostr.Generate().Hex()
-	attackerState := signedTestEvent(t, attackerPriv, relay.KindRepositoryState, nostr.Tags{
+	attackerState := signedTestEvent(t, attackerPriv, nostr.KindRepositoryState, nostr.Tags{
 		{"d", repoID},
 		{"p", ownerPub},
 		{"refs/heads/main", "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"},
@@ -161,18 +160,6 @@ func TestValidHexPattern(t *testing.T) {
 		if got != tt.valid {
 			t.Errorf("validHex(%q) = %v, want %v", tt.sha, got, tt.valid)
 		}
-	}
-}
-
-func TestTagValue(t *testing.T) {
-	tags := nostr.Tags{
-		{"p", "somepubkey"},
-	}
-	if v := tagValue(tags, "p"); v != "somepubkey" {
-		t.Errorf("expected 'somepubkey', got %q", v)
-	}
-	if v := tagValue(tags, "missing"); v != "" {
-		t.Errorf("expected empty for missing tag, got %q", v)
 	}
 }
 
@@ -288,10 +275,10 @@ func (q *fakeRelayQueries) query(_ context.Context, _ string, filter nostr.Filte
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	q.queries = append(q.queries, filter)
-	if filterHasKind(filter, relay.KindRepositoryState) {
+	if filterHasKind(filter, nostr.KindRepositoryState) {
 		return append([]*nostr.Event{}, q.state...), nil
 	}
-	if filterHasKind(filter, relay.KindPROpen) || filterHasKind(filter, relay.KindPRUpdate) {
+	if filterHasKind(filter, nostr.KindGitPullRequest) || filterHasKind(filter, nostr.KindGitPullRequestUpdate) {
 		return append([]*nostr.Event{}, q.prs...), nil
 	}
 	return nil, nil
@@ -337,7 +324,7 @@ func TestSyncOnceFetchesMissingStateObjectsAndPRTips(t *testing.T) {
 
 	cloneURL := "https://git.example.com/alice/project.git"
 	relayURL := "wss://relay.example.com"
-	announcement := signedTestEvent(t, ownerPriv, relay.KindRepositoryAnnouncement, nostr.Tags{
+	announcement := signedTestEvent(t, ownerPriv, nostr.KindRepositoryAnnouncement, nostr.Tags{
 		{"d", repoID},
 		{"clone", cloneURL},
 		{"relays", relayURL},
@@ -348,13 +335,13 @@ func TestSyncOnceFetchesMissingStateObjectsAndPRTips(t *testing.T) {
 	}
 
 	stateSHA := "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
-	stateEvent := signedTestEvent(t, ownerPriv, relay.KindRepositoryState, nostr.Tags{
+	stateEvent := signedTestEvent(t, ownerPriv, nostr.KindRepositoryState, nostr.Tags{
 		{"d", repoID},
 		{"refs/heads/main", stateSHA},
 	})
 	prSHA := "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
-	prEvent := signedTestEvent(t, ownerPriv, relay.KindPROpen, nostr.Tags{
-		{"a", fmt.Sprintf("%d:%s:%s", relay.KindRepositoryAnnouncement, ownerPub, repoID)},
+	prEvent := signedTestEvent(t, ownerPriv, nostr.KindGitPullRequest, nostr.Tags{
+		{"a", fmt.Sprintf("%d:%s:%s", nostr.KindRepositoryAnnouncement, ownerPub, repoID)},
 		{"clone", cloneURL},
 		{"c", prSHA},
 	})
@@ -424,7 +411,7 @@ func TestSyncOnceIgnoresStateEventThatOnlyTagsOwner(t *testing.T) {
 		t.Fatalf("owner pubkey: %v", err)
 	}
 	ownerNpub := nip19.EncodeNpub(ownerPK)
-	announcement := signedTestEvent(t, ownerPriv, relay.KindRepositoryAnnouncement, nostr.Tags{
+	announcement := signedTestEvent(t, ownerPriv, nostr.KindRepositoryAnnouncement, nostr.Tags{
 		{"d", repoID},
 		{"clone", "https://git.example.com/alice/project.git"},
 		{"relays", "wss://relay.example.com"},
@@ -435,7 +422,7 @@ func TestSyncOnceIgnoresStateEventThatOnlyTagsOwner(t *testing.T) {
 	}
 
 	attackerPriv := nostr.Generate().Hex()
-	spoofedState := signedTestEvent(t, attackerPriv, relay.KindRepositoryState, nostr.Tags{
+	spoofedState := signedTestEvent(t, attackerPriv, nostr.KindRepositoryState, nostr.Tags{
 		{"d", repoID},
 		{"p", ownerPub},
 		{"refs/heads/main", "cccccccccccccccccccccccccccccccccccccccc"},
@@ -564,7 +551,7 @@ func TestApplyStateEventReconcilesSymbolicHEAD(t *testing.T) {
 	svc.git = git
 	repoPath := "/repos/alice/project.git"
 
-	state1 := signedTestEvent(t, priv, relay.KindRepositoryState, nostr.Tags{
+	state1 := signedTestEvent(t, priv, nostr.KindRepositoryState, nostr.Tags{
 		{"d", "project"},
 		{"HEAD", "ref: refs/heads/main"},
 		{"refs/heads/main", mainSHA},
@@ -578,7 +565,7 @@ func TestApplyStateEventReconcilesSymbolicHEAD(t *testing.T) {
 	}
 
 	// HEAD transition main -> develop.
-	state2 := signedTestEvent(t, priv, relay.KindRepositoryState, nostr.Tags{
+	state2 := signedTestEvent(t, priv, nostr.KindRepositoryState, nostr.Tags{
 		{"d", "project"},
 		{"HEAD", "ref: refs/heads/develop"},
 		{"refs/heads/main", mainSHA},
@@ -604,7 +591,7 @@ func TestApplyStateEventHEADIgnoredWhenUndeclaredOrMissing(t *testing.T) {
 	repoPath := "/repos/alice/project.git"
 
 	// HEAD names a branch the state does not declare.
-	undeclared := signedTestEvent(t, priv, relay.KindRepositoryState, nostr.Tags{
+	undeclared := signedTestEvent(t, priv, nostr.KindRepositoryState, nostr.Tags{
 		{"d", "project"},
 		{"HEAD", "ref: refs/heads/ghost"},
 		{"refs/heads/main", mainSHA},
@@ -618,7 +605,7 @@ func TestApplyStateEventHEADIgnoredWhenUndeclaredOrMissing(t *testing.T) {
 
 	// HEAD branch object missing locally.
 	missingSHA := "cccccccccccccccccccccccccccccccccccccccc"
-	missingObj := signedTestEvent(t, priv, relay.KindRepositoryState, nostr.Tags{
+	missingObj := signedTestEvent(t, priv, nostr.KindRepositoryState, nostr.Tags{
 		{"d", "project"},
 		{"HEAD", "ref: refs/heads/develop"},
 		{"refs/heads/develop", missingSHA},
@@ -651,7 +638,7 @@ func TestApplyStateEventDeletesRefsOmittedFromState(t *testing.T) {
 	svc := New(t.TempDir(), &stubStore{}, testLogger())
 	svc.git = git
 
-	state := signedTestEvent(t, priv, relay.KindRepositoryState, nostr.Tags{
+	state := signedTestEvent(t, priv, nostr.KindRepositoryState, nostr.Tags{
 		{"d", "project"},
 		{"refs/heads/main", keepSHA},
 		{"refs/tags/v1.0.0", keepSHA},
@@ -705,7 +692,7 @@ func TestSyncOnceAcceptsMaintainerSignedState(t *testing.T) {
 	}
 
 	cloneURL := "https://git.example.com/alice/project.git"
-	announcement := signedTestEvent(t, ownerPriv, relay.KindRepositoryAnnouncement, nostr.Tags{
+	announcement := signedTestEvent(t, ownerPriv, nostr.KindRepositoryAnnouncement, nostr.Tags{
 		{"d", repoID},
 		{"clone", cloneURL},
 		{"relays", "wss://relay.example.com"},
@@ -717,7 +704,7 @@ func TestSyncOnceAcceptsMaintainerSignedState(t *testing.T) {
 	}
 
 	stateSHA := "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
-	maintainerState := signedTestEvent(t, maintainerPriv, relay.KindRepositoryState, nostr.Tags{
+	maintainerState := signedTestEvent(t, maintainerPriv, nostr.KindRepositoryState, nostr.Tags{
 		{"d", repoID},
 		{"refs/heads/main", stateSHA},
 	})

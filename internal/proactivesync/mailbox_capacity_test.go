@@ -61,10 +61,10 @@ func TestSharedMailboxRefsAreBatchedBeforePeerCap(t *testing.T) {
 	add := func(id nostr.ID, kind nostr.Kind, author nostr.PubKey, tags nostr.Tags) {
 		index[id.Hex()] = acceptedTarget{event: nostr.Event{ID: id, Kind: kind, PubKey: author, Tags: tags}}
 	}
-	add(nostr.ID{3}, relay.KindRepositoryAnnouncement, owner, nostr.Tags{{"d", "repo"}})
+	add(nostr.ID{3}, nostr.KindRepositoryAnnouncement, owner, nostr.Tags{{"d", "repo"}})
 	for i, id := range []nostr.ID{a, b} {
 		author := nostr.Generate().Public()
-		add(id, relay.KindIssue, author, nostr.Tags{{"a", coord}})
+		add(id, nostr.KindIssue, author, nostr.Tags{{"a", coord}})
 		add(nostr.ID{4, byte(i)}, repoadmission.KindMailboxRelays, author, nostr.Tags{{"r", peer, "read"}})
 	}
 	targets, _, ready := planMailboxScopes(index, &MailboxOptions{UserIndex: []string{"wss://index.example/"}}, nil, time.Now(), allowMailboxRepo)

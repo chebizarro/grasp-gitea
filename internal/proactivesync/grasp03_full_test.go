@@ -135,9 +135,9 @@ func testGRASP03InboxTopology(t *testing.T, retirement string) {
 			t.Fatalf("reject kind %d: accepted=%v err=%v", ev.Kind, ok, err)
 		}
 	}
-	initialAnnouncement := signed(owner, relay.KindRepositoryAnnouncement, 100, nostr.Tag{"d", "repo"}, nostr.Tag{"maintainers", maintainer.Public().Hex()}, nostr.Tag{"relays", "ws://relay.example/repository"})
+	initialAnnouncement := signed(owner, nostr.KindRepositoryAnnouncement, 100, nostr.Tag{"d", "repo"}, nostr.Tag{"maintainers", maintainer.Public().Hex()}, nostr.Tag{"relays", "ws://relay.example/repository"})
 	if !archive {
-		initialAnnouncement = signed(owner, relay.KindRepositoryAnnouncement, 100, nostr.Tag{"d", "repo"}, nostr.Tag{"maintainers", maintainer.Public().Hex()})
+		initialAnnouncement = signed(owner, nostr.KindRepositoryAnnouncement, 100, nostr.Tag{"d", "repo"}, nostr.Tag{"maintainers", maintainer.Public().Hex()})
 	}
 	submit(initialAnnouncement)
 	if archive {
@@ -146,11 +146,11 @@ func testGRASP03InboxTopology(t *testing.T, retirement string) {
 			t.Fatalf("wanted archive-only mailbox root: %+v %v", row, err)
 		}
 	}
-	root := signed(rootAuthor, relay.KindIssue, 101, nostr.Tag{"a", coord})
+	root := signed(rootAuthor, nostr.KindIssue, 101, nostr.Tag{"a", coord})
 	submit(root)
-	parent := signed(participant, relay.KindNIP22Comment, 102, nostr.Tag{"E", root.ID.Hex()})
+	parent := signed(participant, nostr.KindComment, 102, nostr.Tag{"E", root.ID.Hex()})
 	submit(parent)
-	submit(signed(indirect, relay.KindNIP22Comment, 103, nostr.Tag{"e", parent.ID.Hex()}))
+	submit(signed(indirect, nostr.KindComment, 103, nostr.Tag{"e", parent.ID.Hex()}))
 	// Merely having a retained event related to the repository is not thread eligibility.
 	submit(signed(outsider, 7, 104, nostr.Tag{"a", coord}))
 	deny(signed(outsider, repoadmission.KindMailboxProfile, 105))
@@ -335,7 +335,7 @@ func testGRASP03InboxTopology(t *testing.T, retirement string) {
 	if retirement == "park" {
 		tags = append(tags, nostr.Tag{"listed", "1"})
 	}
-	submit(signed(owner, relay.KindRepositoryAnnouncement, 112, tags...))
+	submit(signed(owner, nostr.KindRepositoryAnnouncement, 112, tags...))
 	remaining := nextReq("index", func(f nostr.Filter) bool {
 		return f.LimitZero && slices.Contains(f.Authors, rootAuthor.Public()) && !slices.Contains(f.Authors, maintainer.Public())
 	})
@@ -349,7 +349,7 @@ func testGRASP03InboxTopology(t *testing.T, retirement string) {
 		policyChanged()
 	case "park":
 		archiveDisabled.Store(true)
-		deny(signed(owner, relay.KindRepositoryAnnouncement, 115, nostr.Tag{"d", "repo"}))
+		deny(signed(owner, nostr.KindRepositoryAnnouncement, 115, nostr.Tag{"d", "repo"}))
 	}
 	deny(signed(rootAuthor, repoadmission.KindMailboxProfile, 114))
 	deny(signed(owner, repoadmission.KindMailboxProfile, 116))

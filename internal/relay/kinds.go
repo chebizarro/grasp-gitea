@@ -1,24 +1,9 @@
 package relay
 
-import (
-	"fiatjaf.com/nostr"
-	cascadia "git.sharegap.net/cascadia/cascadia-nips/generated/go"
-)
+import cascadia "git.sharegap.net/cascadia/cascadia-nips/generated/go"
 
 const (
-	KindRepositoryAnnouncement = nostr.KindRepositoryAnnouncement
-	KindRepositoryState        = nostr.KindRepositoryState
-	KindPatch                  = nostr.KindPatch
-	KindPROpen                 = nostr.KindGitPullRequest
-	KindPRUpdate               = nostr.KindGitPullRequestUpdate
-	KindIssue                  = nostr.KindIssue
-	KindStatusOpen             = nostr.KindStatusOpen
-	KindStatusApplied          = nostr.KindStatusApplied
-	KindStatusClosed           = nostr.KindStatusClosed
-	KindStatusDraft            = nostr.KindStatusDraft
-	KindNIP22Comment           = nostr.KindComment
-	KindNIP32Label             = nostr.KindLabel
-	KindLoomWorkerAd           = cascadia.CAS_WORKER_AD
+	KindLoomWorkerAd = cascadia.CAS_WORKER_AD
 	// These legacy Loom/Hive wire values have no equivalent named upstream
 	// constant. Their registry migration targets are not wire aliases.
 	KindLoomJobRequest     = 5100

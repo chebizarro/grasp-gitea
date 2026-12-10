@@ -17,7 +17,7 @@ import (
 
 	"github.com/sharegap/grasp-gitea/internal/gitea"
 	"github.com/sharegap/grasp-gitea/internal/nostrverify"
-	"github.com/sharegap/grasp-gitea/internal/relay"
+
 	"github.com/sharegap/grasp-gitea/internal/store"
 )
 
@@ -241,7 +241,7 @@ func EventIsAcceptedPRWithTip(ev *nostr.Event, eventID, tipSHA string) bool {
 	if ev == nil || ev.ID.Hex() != eventID || nostrverify.ValidateEventIDAndSignature(ev) != nil {
 		return false
 	}
-	if ev.Kind != relay.KindPROpen && ev.Kind != relay.KindPRUpdate {
+	if ev.Kind != nostr.KindGitPullRequest && ev.Kind != nostr.KindGitPullRequestUpdate {
 		return false
 	}
 	return ev.Tags.FindWithValue("c", tipSHA) != nil

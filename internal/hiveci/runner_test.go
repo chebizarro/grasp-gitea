@@ -23,7 +23,7 @@ import (
 	"github.com/sharegap/grasp-gitea/internal/config"
 	"github.com/sharegap/grasp-gitea/internal/loom"
 	"github.com/sharegap/grasp-gitea/internal/policy"
-	"github.com/sharegap/grasp-gitea/internal/relay"
+
 	"github.com/sharegap/grasp-gitea/internal/store"
 	"github.com/sharegap/grasp-gitea/internal/telemetry"
 )
@@ -76,7 +76,7 @@ func TestRunnerRetriesTerminalStatusWithoutReexecutingAct(t *testing.T) {
 	sink := loom.NewDurableStatusSink(&failOnceApplyStore{SQLiteStore: st}, nil, time.Hour, 10, nil)
 	r := New(Config{Enabled: true, ActPath: actPath, TriggerRepos: []string{"*"}}, st, repo.repositoriesDir, nil)
 	r.SetStatusSink(sink, "hive-ci")
-	ev := signedHiveEvent(t, ownerPriv, relay.KindRepositoryState, nostr.Tags{
+	ev := signedHiveEvent(t, ownerPriv, nostr.KindRepositoryState, nostr.Tags{
 		{"d", mapping.RepoID}, {"p", mapping.Pubkey}, {"refs/heads/main", repo.commit},
 	}, "")
 	if err := r.HandleEvent(ctx, ev); err == nil || !strings.Contains(err.Error(), "transient status store failure") {
@@ -106,7 +106,7 @@ func TestRunnerRetriesAmbiguousCommittedTerminalWithoutReexecution(t *testing.T)
 	sink := loom.NewDurableStatusSink(&failOnceApplyStore{SQLiteStore: st, failAfterCommit: true}, nil, time.Hour, 10, nil)
 	r := New(Config{Enabled: true, ActPath: actPath, TriggerRepos: []string{"*"}}, st, repo.repositoriesDir, nil)
 	r.SetStatusSink(sink, "hive-ci")
-	ev := signedHiveEvent(t, ownerPriv, relay.KindRepositoryState, nostr.Tags{
+	ev := signedHiveEvent(t, ownerPriv, nostr.KindRepositoryState, nostr.Tags{
 		{"d", mapping.RepoID}, {"p", mapping.Pubkey}, {"refs/heads/main", repo.commit},
 	}, "")
 	if err := r.HandleEvent(ctx, ev); err == nil {
@@ -142,7 +142,7 @@ func TestRunnerContinuesOtherWorkflowsAfterTerminalPersistenceFailure(t *testing
 	sink := loom.NewDurableStatusSink(&failOnceApplyStore{SQLiteStore: st}, nil, time.Hour, 10, nil)
 	r := New(Config{Enabled: true, ActPath: actPath, TriggerRepos: []string{"*"}}, st, repo.repositoriesDir, nil)
 	r.SetStatusSink(sink, "hive-ci")
-	ev := signedHiveEvent(t, ownerPriv, relay.KindRepositoryState, nostr.Tags{
+	ev := signedHiveEvent(t, ownerPriv, nostr.KindRepositoryState, nostr.Tags{
 		{"d", mapping.RepoID}, {"p", mapping.Pubkey}, {"refs/heads/main", commit},
 	}, "")
 	if err := r.HandleEvent(ctx, ev); err == nil {
@@ -167,7 +167,7 @@ func TestRunnerRestartRecoversUnknownOutcomeWithoutReexecution(t *testing.T) {
 	sink := loom.NewDurableStatusSink(&failOnceApplyStore{SQLiteStore: st}, nil, time.Hour, 10, nil)
 	first := New(Config{Enabled: true, ActPath: actPath, TriggerRepos: []string{"*"}}, st, repo.repositoriesDir, nil)
 	first.SetStatusSink(sink, "original-prefix")
-	ev := signedHiveEvent(t, ownerPriv, relay.KindRepositoryState, nostr.Tags{
+	ev := signedHiveEvent(t, ownerPriv, nostr.KindRepositoryState, nostr.Tags{
 		{"d", mapping.RepoID}, {"p", mapping.Pubkey}, {"refs/heads/main", repo.commit},
 	}, "")
 	if err := first.HandleEvent(ctx, ev); err == nil {
@@ -236,7 +236,7 @@ func TestRunnerRunsActForRepositoryStateAndRecordsCommitStatus(t *testing.T) {
 	statusSink := &recordingStatusSink{}
 	r.SetStatusSink(statusSink, "hive-ci")
 
-	ev := signedHiveEvent(t, ownerPriv, relay.KindRepositoryState, nostr.Tags{
+	ev := signedHiveEvent(t, ownerPriv, nostr.KindRepositoryState, nostr.Tags{
 		{"d", mapping.RepoID},
 		{"p", mapping.Pubkey},
 		{"refs/heads/main", repo.commit},
@@ -272,7 +272,7 @@ func TestRunnerRecordsFailureStatusWhenActFails(t *testing.T) {
 	statusSink := &recordingStatusSink{}
 	r.SetStatusSink(statusSink, "hive-ci")
 
-	ev := signedHiveEvent(t, ownerPriv, relay.KindPROpen, nostr.Tags{
+	ev := signedHiveEvent(t, ownerPriv, nostr.KindGitPullRequest, nostr.Tags{
 		{"a", "30617:" + mapping.Pubkey + ":" + mapping.RepoID},
 		{"c", repo.commit},
 		{"branch-name", "feature"},
@@ -292,7 +292,7 @@ func TestRunnerWithoutStatusSinkDoesNotExecuteLocalWorkflow(t *testing.T) {
 	repo := setupHiveRepo(t, mapping, ".gitea/workflows/ci.yml")
 	actPath, argsPath := fakeAct(t, 0)
 	r := New(Config{Enabled: true, ActPath: actPath, TriggerRepos: []string{"*"}}, st, repo.repositoriesDir, nil)
-	ev := signedHiveEvent(t, ownerPriv, relay.KindRepositoryState, nostr.Tags{
+	ev := signedHiveEvent(t, ownerPriv, nostr.KindRepositoryState, nostr.Tags{
 		{"d", mapping.RepoID}, {"p", mapping.Pubkey}, {"refs/heads/main", repo.commit},
 	}, "")
 	if err := r.HandleEvent(context.Background(), ev); err == nil || !strings.Contains(err.Error(), "status sink not configured") {
@@ -312,7 +312,7 @@ func TestRunnerPersistsTerminalStatusAfterInputCancellation(t *testing.T) {
 	defer cancel()
 	statusSink := &recordingStatusSink{cancelOnClaim: cancel}
 	r.SetStatusSink(statusSink, "hive-ci")
-	ev := signedHiveEvent(t, ownerPriv, relay.KindRepositoryState, nostr.Tags{
+	ev := signedHiveEvent(t, ownerPriv, nostr.KindRepositoryState, nostr.Tags{
 		{"d", mapping.RepoID}, {"p", mapping.Pubkey}, {"refs/heads/main", repo.commit},
 	}, "")
 	if err := r.HandleEvent(ctx, ev); err != nil {
@@ -360,7 +360,7 @@ func TestSinglePushProducesExactlyOneRemoteWorkflowDispatch(t *testing.T) {
 		Remote:     true,
 	})
 	traceparent, tracestate := telemetry.TraceTags(trace.ContextWithRemoteSpanContext(context.Background(), upstream))
-	authorized := signedHiveEvent(t, ownerPriv, relay.KindRepositoryState, nostr.Tags{
+	authorized := signedHiveEvent(t, ownerPriv, nostr.KindRepositoryState, nostr.Tags{
 		{"d", mapping.RepoID}, {"p", mapping.Pubkey}, {"refs/heads/main", repo.commit},
 		{"traceparent", traceparent}, {"tracestate", tracestate},
 	}, "")
@@ -382,7 +382,7 @@ func TestSinglePushProducesExactlyOneRemoteWorkflowDispatch(t *testing.T) {
 	}
 
 	attacker := nostr.Generate()
-	unauthorized := signedHiveEvent(t, attacker.Hex(), relay.KindRepositoryState, nostr.Tags{
+	unauthorized := signedHiveEvent(t, attacker.Hex(), nostr.KindRepositoryState, nostr.Tags{
 		{"d", mapping.RepoID}, {"p", mapping.Pubkey}, {"refs/heads/main", repo.commit},
 	}, "")
 	if err := r.HandleEvent(ctx, unauthorized); err != nil {
@@ -401,7 +401,7 @@ func TestRunnerRemoteOnlyNeverFallsBackToLocal(t *testing.T) {
 	r := New(Config{Enabled: true, ActPath: actPath, TriggerRepos: []string{"*"}},
 		st, repo.repositoriesDir, slog.New(slog.NewTextHandler(io.Discard, nil)))
 	r.SetRemoteDispatcher(&recordingRemoteDispatcher{enabled: false}, "remote")
-	ev := signedHiveEvent(t, ownerPriv, relay.KindRepositoryState, nostr.Tags{
+	ev := signedHiveEvent(t, ownerPriv, nostr.KindRepositoryState, nostr.Tags{
 		{"d", mapping.RepoID}, {"p", mapping.Pubkey}, {"refs/heads/main", repo.commit},
 	}, "")
 	if err := r.HandleEvent(ctx, ev); err != nil {
@@ -464,7 +464,7 @@ func newHiveTestStore(t *testing.T) (*store.SQLiteStore, store.Mapping, string) 
 		SourceEvent:   "seed",
 		HookInstalled: true,
 	}
-	announcement := signedHiveEvent(t, ownerPriv, relay.KindRepositoryAnnouncement,
+	announcement := signedHiveEvent(t, ownerPriv, nostr.KindRepositoryAnnouncement,
 		nostr.Tags{{"d", mapping.RepoID}}, "")
 	announcementJSON, err := json.Marshal(announcement)
 	if err != nil {

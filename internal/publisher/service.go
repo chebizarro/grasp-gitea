@@ -24,7 +24,7 @@ import (
 	"github.com/sharegap/grasp-gitea/internal/metrics"
 	"github.com/sharegap/grasp-gitea/internal/nostrstate"
 	"github.com/sharegap/grasp-gitea/internal/policy"
-	"github.com/sharegap/grasp-gitea/internal/relay"
+
 	"github.com/sharegap/grasp-gitea/internal/store"
 	"github.com/sharegap/grasp-gitea/internal/telemetry"
 )
@@ -339,7 +339,7 @@ func (s *Service) enqueueOwnerSignedState(ctx context.Context, mapping *store.Ma
 
 	dedupeKey := fmt.Sprintf("repo-state:%d:%s:%s", mapping.GiteaRepoID, mapping.RepoID, digest)
 	scope := fmt.Sprintf("repo:%s/%s", mapping.Owner, mapping.RepoName)
-	if err := s.ownerStateOutbox.Enqueue(ctx, int(relay.KindRepositoryState), mapping.Pubkey, scope, ev, dedupeKey); err != nil {
+	if err := s.ownerStateOutbox.Enqueue(ctx, int(nostr.KindRepositoryState), mapping.Pubkey, scope, ev, dedupeKey); err != nil {
 		return false, err
 	}
 	return true, nil
@@ -445,7 +445,7 @@ func (s *Service) buildStateEvent(ownerPubkey string, repoID string, head string
 	if ownerPubkey != "" {
 		eventTags = append(eventTags,
 			nostr.Tag{"p", ownerPubkey},
-			nostr.Tag{"a", fmt.Sprintf("%d:%s:%s", relay.KindRepositoryAnnouncement, ownerPubkey, repoID)},
+			nostr.Tag{"a", fmt.Sprintf("%d:%s:%s", nostr.KindRepositoryAnnouncement, ownerPubkey, repoID)},
 		)
 	}
 
@@ -466,7 +466,7 @@ func (s *Service) buildStateEvent(ownerPubkey string, repoID string, head string
 	return &nostr.Event{
 		PubKey:    ownerPK,
 		CreatedAt: nostr.Now(),
-		Kind:      relay.KindRepositoryState,
+		Kind:      nostr.KindRepositoryState,
 		Tags:      eventTags,
 	}, nil
 }

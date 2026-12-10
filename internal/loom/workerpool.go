@@ -102,7 +102,7 @@ func (p *WorkerPool) HandleEvent(ev *nostr.Event, now time.Time) error {
 		return nil
 	}
 	copyEvent := *ev
-	copyEvent.Tags = cloneTags(ev.Tags)
+	copyEvent.Tags = ev.Tags.CloneDeep()
 	p.ads[author] = copyEvent
 	return nil
 }

@@ -88,18 +88,18 @@ func TestSubscriptionFiltersIncludeCollaborationKinds(t *testing.T) {
 		got[kind] = true
 	}
 	for _, want := range []nostr.Kind{
-		KindRepositoryAnnouncement,
-		KindRepositoryState,
-		KindUserGraspList,
-		KindNIP22Comment,
-		KindPatch,
-		KindPROpen,
-		KindPRUpdate,
-		KindIssue,
-		KindStatusOpen,
-		KindStatusApplied,
-		KindStatusClosed,
-		KindStatusDraft,
+		nostr.KindRepositoryAnnouncement,
+		nostr.KindRepositoryState,
+		nostr.KindUserGraspList,
+		nostr.KindComment,
+		nostr.KindPatch,
+		nostr.KindGitPullRequest,
+		nostr.KindGitPullRequestUpdate,
+		nostr.KindIssue,
+		nostr.KindStatusOpen,
+		nostr.KindStatusApplied,
+		nostr.KindStatusClosed,
+		nostr.KindStatusDraft,
 	} {
 		if !got[want] {
 			t.Fatalf("subscription filter missing kind %d", want)

@@ -98,7 +98,7 @@ func (s *Service) HandleEvent(ctx context.Context, ev *nostr.Event, _ string) er
 		return nil
 	}
 	copyEvent := *ev
-	copyEvent.Tags = cloneTags(ev.Tags)
+	copyEvent.Tags = ev.Tags.CloneDeep()
 	select {
 	case s.queue <- copyEvent:
 		return nil
@@ -371,12 +371,4 @@ func tagValue(tags nostr.Tags, key string) string {
 		return ""
 	}
 	return strings.TrimSpace(tag[1])
-}
-
-func cloneTags(tags nostr.Tags) nostr.Tags {
-	out := make(nostr.Tags, len(tags))
-	for i := range tags {
-		out[i] = append(nostr.Tag(nil), tags[i]...)
-	}
-	return out
 }

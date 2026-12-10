@@ -260,7 +260,14 @@ func (w *Worker) process(ctx context.Context, row store.OutboundEvent) (retErr e
 	ev.Kind = nostr.Kind(row.Kind)
 	ev.PubKey = authorPK
 	if ev.Kind == nostr.KindRepositoryState {
-		ctx = telemetry.ContextWithTraceTags(ctx, eventTagValue(ev.Tags, "traceparent"), eventTagValue(ev.Tags, "tracestate"))
+		var traceparent, tracestate string
+		if tag := ev.Tags.Find("traceparent"); tag != nil {
+			traceparent = tag[1]
+		}
+		if tag := ev.Tags.Find("tracestate"); tag != nil {
+			tracestate = tag[1]
+		}
+		ctx = telemetry.ContextWithTraceTags(ctx, traceparent, tracestate)
 		spanCtx, span := telemetry.Start(ctx, "grasp.nip34.state.relay_publish",
 			attribute.Int64("outbox.id", row.ID),
 			attribute.String("nostr.author", row.AuthorPubkey),
@@ -308,14 +315,6 @@ func (w *Worker) process(ctx context.Context, row store.OutboundEvent) (retErr e
 	}
 	metrics.IncOutboxPublished()
 	return nil
-}
-
-func eventTagValue(tags nostr.Tags, key string) string {
-	tag := tags.Find(key)
-	if tag == nil {
-		return ""
-	}
-	return tag[1]
 }
 
 func replaceTraceContext(ctx context.Context, ev *nostr.Event) {
