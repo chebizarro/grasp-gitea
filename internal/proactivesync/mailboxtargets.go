@@ -121,7 +121,7 @@ func deriveMailboxTopology(index map[string]acceptedTarget, now time.Time, eligi
 				m.author(author).owned[coord] = true
 			}
 		case repoadmission.KindMailboxRelays:
-			if previous, ok := m.lists[ev.PubKey]; !ok || ev.CreatedAt > previous.CreatedAt || ev.CreatedAt == previous.CreatedAt && id < previous.ID.Hex() {
+			if previous, ok := m.lists[ev.PubKey]; !ok || nostr.IsOlder(previous, ev) {
 				m.lists[ev.PubKey] = ev
 			}
 		default:

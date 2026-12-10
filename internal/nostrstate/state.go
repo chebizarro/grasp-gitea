@@ -71,16 +71,6 @@ func FetchLatestRepositoryStateForRepo(ctx context.Context, relayURL string, own
 	return latest, &state, maintainers, nil
 }
 
-// supersedes reports whether replaceable event a wins over b under canonical
-// NIP-01 ordering: newer created_at wins; on equal timestamps the
-// lexically-lowest event id wins.
-func supersedes(a, b *nostr.Event) bool {
-	if a.CreatedAt != b.CreatedAt {
-		return a.CreatedAt > b.CreatedAt
-	}
-	return a.ID.Hex() < b.ID.Hex()
-}
-
 // selectLatestState picks the authoritative repository-state event among the
 // candidates: it must be kind 30618, signed by a member of the recursive
 // maintainer set, and win canonical NIP-01 replaceable-event ordering.
@@ -94,7 +84,7 @@ func selectLatestState(events []nostr.Event, maintainerSet map[string]struct{}) 
 		if _, ok := maintainerSet[ev.PubKey.Hex()]; !ok {
 			continue
 		}
-		if latest == nil || supersedes(&ev, latest) {
+		if latest == nil || nostr.IsOlder(*latest, ev) {
 			copy := ev
 			latest = &copy
 		}
@@ -167,7 +157,7 @@ func extractMaintainers(events []nostr.Event, ownerPubkey string, repoID string)
 		}
 		// Replaceable events: keep only the winning announcement per pubkey
 		// under canonical NIP-01 ordering.
-		if existing, ok := announcementsByPubkey[ev.PubKey.Hex()]; ok && !supersedes(&ev, &existing) {
+		if existing, ok := announcementsByPubkey[ev.PubKey.Hex()]; ok && !nostr.IsOlder(existing, ev) {
 			continue
 		}
 		announcementsByPubkey[ev.PubKey.Hex()] = ev
