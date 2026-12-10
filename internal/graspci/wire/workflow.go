@@ -5,6 +5,7 @@ package wire
 
 import (
 	"fmt"
+	"strconv"
 	"strings"
 
 	"fiatjaf.com/nostr"
@@ -146,8 +147,8 @@ func ParseWorkflow(ev *nostr.Event, now nostr.Timestamp) (Workflow, error) {
 			if marker == "" {
 				continue
 			}
-			if strings.HasPrefix(q[1], "39846:") {
-				if out.Status != "in_progress" || !relayURL(Field(q, 2)) || !pubkey(Field(q, 3)) || !strings.HasPrefix(q[1], "39846:"+q[3]+":") || !lowerHex(strings.TrimPrefix(q[1], "39846:"+q[3]+":"), 32) || seenJobs[marker] {
+			if strings.HasPrefix(q[1], strconv.Itoa(int(JobProgress))+":") {
+				if out.Status != "in_progress" || !relayURL(Field(q, 2)) || !pubkey(Field(q, 3)) || !strings.HasPrefix(q[1], strconv.Itoa(int(JobProgress))+":"+q[3]+":") || !lowerHex(strings.TrimPrefix(q[1], strconv.Itoa(int(JobProgress))+":"+q[3]+":"), 32) || seenJobs[marker] {
 					return out, fmt.Errorf("invalid job progress quote")
 				}
 			} else {

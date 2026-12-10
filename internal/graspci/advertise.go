@@ -95,7 +95,7 @@ func (p Publisher) WithdrawRepository(ctx context.Context, now time.Time, reposi
 			return nostr.Event{}, nil
 		}
 	}
-	tags := nostr.Tags{{"a", "39844:" + p.PublicKey.Hex() + ":" + repository}, {"k", "39844"}}
+	tags := nostr.Tags{{"a", strconv.Itoa(int(wire.RepositoryStatus)) + ":" + p.PublicKey.Hex() + ":" + repository}, {"k", strconv.Itoa(int(wire.RepositoryStatus))}}
 	if oldID != "" {
 		tags = append(tags, nostr.Tag{"e", oldID})
 	}

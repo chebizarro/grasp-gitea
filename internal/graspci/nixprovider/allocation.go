@@ -101,7 +101,7 @@ func BuildAllocation(now nostr.Timestamp, selected Candidate, r AllocationReques
 	if expiry <= now {
 		return result, fmt.Errorf("allocation start deadline elapsed")
 	}
-	tags = append(tags, nostr.Tag{"p", adEvent.PubKey.Hex(), "", "job-provider"}, nostr.Tag{"q", "39845:" + adEvent.PubKey.Hex() + ":" + ad.Offering, selected.Relay, "", "allocation-key", adEvent.ID.Hex()}, nostr.Tag{"q", "39842:" + r.Coordinator.Hex() + ":" + r.Run, resultRelays[0]}, nostr.Tag{"job", r.JobID})
+	tags = append(tags, nostr.Tag{"p", adEvent.PubKey.Hex(), "", "job-provider"}, nostr.Tag{"q", strconv.Itoa(int(wire.ProviderOffering)) + ":" + adEvent.PubKey.Hex() + ":" + ad.Offering, selected.Relay, "", "allocation-key", adEvent.ID.Hex()}, nostr.Tag{"q", strconv.Itoa(int(wire.WorkflowProgress)) + ":" + r.Coordinator.Hex() + ":" + r.Run, resultRelays[0]}, nostr.Tag{"job", r.JobID})
 	hasBuild := j.Build != "" || len(j.Steps) > 0 && j.Steps[0].Build != ""
 	switch {
 	case j.Build != "":

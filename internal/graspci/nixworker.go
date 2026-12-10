@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -562,7 +563,7 @@ func (w *NixWorker) driveRun(ctx context.Context, id string) error {
 					return errors.New("allocated job has no signed allocation")
 				}
 				row := history[len(history)-1]
-				quotes = append(quotes, nostr.Tag{"q", "39846:" + row.Provider + ":" + row.ID, row.ResultRelays[0], row.Provider, j.ID})
+				quotes = append(quotes, nostr.Tag{"q", strconv.Itoa(int(wire.JobProgress)) + ":" + row.Provider + ":" + row.ID, row.ResultRelays[0], row.Provider, j.ID})
 				until := row.CompletionDeadline
 				if state == "cancelling" {
 					until = row.CleanupDeadline

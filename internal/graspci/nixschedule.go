@@ -3,6 +3,7 @@ package graspci
 import (
 	"fmt"
 	"slices"
+	"strconv"
 	"time"
 
 	"fiatjaf.com/nostr"
@@ -138,7 +139,7 @@ func nixInputTag(name string, g NixPrerequisite, selection workflow.InputSelecti
 		return nostr.Tag{"input", o.EventID.Hex(), relayURL, g.Provider, name}, nil
 	case wire.JobProgress:
 		if step != "" {
-			return nostr.Tag{"input", "39846:" + g.Provider + ":" + o.Binding.AllocID, relayURL, g.Provider, name, o.EventID.Hex()}, nil
+			return nostr.Tag{"input", strconv.Itoa(int(wire.JobProgress)) + ":" + g.Provider + ":" + o.Binding.AllocID, relayURL, g.Provider, name, o.EventID.Hex()}, nil
 		}
 	}
 	return nil, fmt.Errorf("input %q has no qualifying event kind", name)

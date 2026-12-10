@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net/url"
 	"slices"
+	"strconv"
 	"strings"
 
 	"fiatjaf.com/nostr"
@@ -49,10 +50,10 @@ func JobRoutes(ev nostr.Event) (coordinators []string, allocations []nostr.ID) {
 
 func workflowAddress(q nostr.Tag) (string, string, bool) {
 	address := Field(q, 1)
-	if !strings.HasPrefix(address, "39842:") || !relayURL(Field(q, 2)) {
+	if !strings.HasPrefix(address, strconv.Itoa(int(WorkflowProgress))+":") || !relayURL(Field(q, 2)) {
 		return "", "", false
 	}
-	coordinator, run, ok := strings.Cut(strings.TrimPrefix(address, "39842:"), ":")
+	coordinator, run, ok := strings.Cut(strings.TrimPrefix(address, strconv.Itoa(int(WorkflowProgress))+":"), ":")
 	return coordinator, run, ok && pubkey(coordinator) && lowerHex(run, 32)
 }
 
@@ -109,11 +110,11 @@ func ParseAllocationBinding(ev, ad *nostr.Event, now nostr.Timestamp) (Allocatio
 	for _, q := range f["q"] {
 		if Field(q, 4) == "allocation-key" {
 			offerings++
-			if Field(q, 1) != "39845:"+b.Provider+":"+a.Offering || !relayURL(Field(q, 2)) || Field(q, 3) != "" || Field(q, 5) != ad.ID.Hex() {
+			if Field(q, 1) != strconv.Itoa(int(ProviderOffering))+":"+b.Provider+":"+a.Offering || !relayURL(Field(q, 2)) || Field(q, 3) != "" || Field(q, 5) != ad.ID.Hex() {
 				return b, fmt.Errorf("incorrect exact offering quote")
 			}
 			b.OfferingID = q[5]
-		} else if strings.HasPrefix(Field(q, 1), "39842:") {
+		} else if strings.HasPrefix(Field(q, 1), strconv.Itoa(int(WorkflowProgress))+":") {
 			runs++
 			coordinator, _, ok := workflowAddress(q)
 			if !ok || coordinator != ev.PubKey.Hex() {
@@ -300,7 +301,7 @@ func ParseJobBinding(ev, allocation *nostr.Event, now nostr.Timestamp) (JobBindi
 	out.Workflow, out.WorkflowSHA256 = f["w"][0][1], f["w"][0][2]
 	var runQuote, allocationQuote nostr.Tag
 	for _, q := range f["q"] {
-		if strings.HasPrefix(Field(q, 1), "39842:") {
+		if strings.HasPrefix(Field(q, 1), strconv.Itoa(int(WorkflowProgress))+":") {
 			if runQuote != nil {
 				return out, fmt.Errorf("duplicate workflow quote")
 			}
