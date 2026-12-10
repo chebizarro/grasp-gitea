@@ -318,7 +318,11 @@ func openCIOutboxDialer(cfg config.Config, localURL string, remote *relay.Client
 	// admission and positive OK still apply without a network hairpin. Never
 	// trust arbitrary announcement URLs or bypass private peer routing.
 	if !cfg.GRASP08Enabled && cfg.GraspRelayURL != "" {
-		dialer.publicAlias, _ = relay.NormalizeEndpoint(cfg.GraspRelayURL)
+		alias, aliasErr := relay.NormalizeEndpoint(cfg.GraspRelayURL)
+		if aliasErr != nil {
+			return dialer, aliasErr
+		}
+		dialer.publicAlias = alias
 	}
 	return dialer, err
 }
