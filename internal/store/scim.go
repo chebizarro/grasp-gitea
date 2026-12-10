@@ -180,20 +180,10 @@ func (s *PostgresStore) GetSCIMUserHost(c context.Context, id string) (string, e
 	return h, e
 }
 func (s *SQLiteStore) UpdateSCIMUser(c context.Context, v SCIMUser, x int64) (bool, error) {
-	r, e := s.db.ExecContext(c, `UPDATE scim_users SET user_name=?,external_id=?,pubkey=?,active=?,profile_json=?,version=?,updated_at=? WHERE host=? AND id=? AND version=?`, v.UserName, v.ExternalID, v.Pubkey, boolInt(v.Active), v.ProfileJSON, v.Version, tt(v.UpdatedAt), v.Host, v.ID, x)
-	if e != nil {
-		return false, e
-	}
-	n, e := r.RowsAffected()
-	return n == 1, e
+	return ciChanged(s.db.ExecContext(c, `UPDATE scim_users SET user_name=?,external_id=?,pubkey=?,active=?,profile_json=?,version=?,updated_at=? WHERE host=? AND id=? AND version=?`, v.UserName, v.ExternalID, v.Pubkey, boolInt(v.Active), v.ProfileJSON, v.Version, tt(v.UpdatedAt), v.Host, v.ID, x))
 }
 func (s *PostgresStore) UpdateSCIMUser(c context.Context, v SCIMUser, x int64) (bool, error) {
-	r, e := s.db.ExecContext(c, `UPDATE scim_users SET user_name=$1,external_id=$2,pubkey=$3,active=$4,profile_json=$5,version=$6,updated_at=$7 WHERE host=$8 AND id=$9 AND version=$10`, v.UserName, v.ExternalID, v.Pubkey, boolInt(v.Active), v.ProfileJSON, v.Version, tt(v.UpdatedAt), v.Host, v.ID, x)
-	if e != nil {
-		return false, e
-	}
-	n, e := r.RowsAffected()
-	return n == 1, e
+	return ciChanged(s.db.ExecContext(c, `UPDATE scim_users SET user_name=$1,external_id=$2,pubkey=$3,active=$4,profile_json=$5,version=$6,updated_at=$7 WHERE host=$8 AND id=$9 AND version=$10`, v.UserName, v.ExternalID, v.Pubkey, boolInt(v.Active), v.ProfileJSON, v.Version, tt(v.UpdatedAt), v.Host, v.ID, x))
 }
 func scanSCIMUsers(r *sql.Rows) ([]SCIMUser, error) {
 	defer r.Close()
@@ -257,20 +247,10 @@ func (s *PostgresStore) GetSCIMGroupHost(c context.Context, id string) (string, 
 	return h, e
 }
 func (s *SQLiteStore) UpdateSCIMGroup(c context.Context, v SCIMGroup, x int64) (bool, error) {
-	r, e := s.db.ExecContext(c, `UPDATE scim_groups SET display_name=?,active=?,version=?,updated_at=? WHERE host=? AND id=? AND version=?`, v.DisplayName, boolInt(v.Active), v.Version, tt(v.UpdatedAt), v.Host, v.ID, x)
-	if e != nil {
-		return false, e
-	}
-	n, e := r.RowsAffected()
-	return n == 1, e
+	return ciChanged(s.db.ExecContext(c, `UPDATE scim_groups SET display_name=?,active=?,version=?,updated_at=? WHERE host=? AND id=? AND version=?`, v.DisplayName, boolInt(v.Active), v.Version, tt(v.UpdatedAt), v.Host, v.ID, x))
 }
 func (s *PostgresStore) UpdateSCIMGroup(c context.Context, v SCIMGroup, x int64) (bool, error) {
-	r, e := s.db.ExecContext(c, `UPDATE scim_groups SET display_name=$1,active=$2,version=$3,updated_at=$4 WHERE host=$5 AND id=$6 AND version=$7`, v.DisplayName, boolInt(v.Active), v.Version, tt(v.UpdatedAt), v.Host, v.ID, x)
-	if e != nil {
-		return false, e
-	}
-	n, e := r.RowsAffected()
-	return n == 1, e
+	return ciChanged(s.db.ExecContext(c, `UPDATE scim_groups SET display_name=$1,active=$2,version=$3,updated_at=$4 WHERE host=$5 AND id=$6 AND version=$7`, v.DisplayName, boolInt(v.Active), v.Version, tt(v.UpdatedAt), v.Host, v.ID, x))
 }
 func scanSCIMGroups(r *sql.Rows) ([]SCIMGroup, error) {
 	defer r.Close()

@@ -181,20 +181,10 @@ func (s *PostgresStore) ListManagedTenants(c context.Context) ([]ManagedTenant, 
 	return scanTenants(r)
 }
 func (s *SQLiteStore) UpdateManagedTenant(c context.Context, t ManagedTenant, v int64) (bool, error) {
-	r, e := s.db.ExecContext(c, `UPDATE managed_tenants SET policy=?,placement_enabled=?,placement_pending=?,state=?,org_name=?,provisioning_marker=?,gitea_org_id=?,reader_team_id=?,version=?,reconciled_version=?,last_reconciled_at=?,last_error=?,created_at=?,updated_at=? WHERE host=? AND version=? AND org_name=? AND provisioning_marker=? AND (gitea_org_id=0 OR gitea_org_id=?) AND (reader_team_id=0 OR reader_team_id=?)`, t.Policy, boolInt(t.PlacementEnabled), boolInt(t.PlacementPending), t.State, t.OrgName, t.ProvisioningMarker, t.GiteaOrgID, t.ReaderTeamID, t.Version, t.ReconciledVersion, tt(t.LastReconciledAt), t.LastError, tt(t.CreatedAt), tt(t.UpdatedAt), t.Host, v, t.OrgName, t.ProvisioningMarker, t.GiteaOrgID, t.ReaderTeamID)
-	if e != nil {
-		return false, e
-	}
-	n, e := r.RowsAffected()
-	return n == 1, e
+	return ciChanged(s.db.ExecContext(c, `UPDATE managed_tenants SET policy=?,placement_enabled=?,placement_pending=?,state=?,org_name=?,provisioning_marker=?,gitea_org_id=?,reader_team_id=?,version=?,reconciled_version=?,last_reconciled_at=?,last_error=?,created_at=?,updated_at=? WHERE host=? AND version=? AND org_name=? AND provisioning_marker=? AND (gitea_org_id=0 OR gitea_org_id=?) AND (reader_team_id=0 OR reader_team_id=?)`, t.Policy, boolInt(t.PlacementEnabled), boolInt(t.PlacementPending), t.State, t.OrgName, t.ProvisioningMarker, t.GiteaOrgID, t.ReaderTeamID, t.Version, t.ReconciledVersion, tt(t.LastReconciledAt), t.LastError, tt(t.CreatedAt), tt(t.UpdatedAt), t.Host, v, t.OrgName, t.ProvisioningMarker, t.GiteaOrgID, t.ReaderTeamID))
 }
 func (s *PostgresStore) UpdateManagedTenant(c context.Context, t ManagedTenant, v int64) (bool, error) {
-	r, e := s.db.ExecContext(c, `UPDATE managed_tenants SET policy=$1,placement_enabled=$2,placement_pending=$3,state=$4,org_name=$5,provisioning_marker=$6,gitea_org_id=$7,reader_team_id=$8,version=$9,reconciled_version=$10,last_reconciled_at=$11,last_error=$12,created_at=$13,updated_at=$14 WHERE host=$15 AND version=$16 AND org_name=$17 AND provisioning_marker=$18 AND (gitea_org_id=0 OR gitea_org_id=$19) AND (reader_team_id=0 OR reader_team_id=$20)`, t.Policy, boolInt(t.PlacementEnabled), boolInt(t.PlacementPending), t.State, t.OrgName, t.ProvisioningMarker, t.GiteaOrgID, t.ReaderTeamID, t.Version, t.ReconciledVersion, tt(t.LastReconciledAt), t.LastError, tt(t.CreatedAt), tt(t.UpdatedAt), t.Host, v, t.OrgName, t.ProvisioningMarker, t.GiteaOrgID, t.ReaderTeamID)
-	if e != nil {
-		return false, e
-	}
-	n, e := r.RowsAffected()
-	return n == 1, e
+	return ciChanged(s.db.ExecContext(c, `UPDATE managed_tenants SET policy=$1,placement_enabled=$2,placement_pending=$3,state=$4,org_name=$5,provisioning_marker=$6,gitea_org_id=$7,reader_team_id=$8,version=$9,reconciled_version=$10,last_reconciled_at=$11,last_error=$12,created_at=$13,updated_at=$14 WHERE host=$15 AND version=$16 AND org_name=$17 AND provisioning_marker=$18 AND (gitea_org_id=0 OR gitea_org_id=$19) AND (reader_team_id=0 OR reader_team_id=$20)`, t.Policy, boolInt(t.PlacementEnabled), boolInt(t.PlacementPending), t.State, t.OrgName, t.ProvisioningMarker, t.GiteaOrgID, t.ReaderTeamID, t.Version, t.ReconciledVersion, tt(t.LastReconciledAt), t.LastError, tt(t.CreatedAt), tt(t.UpdatedAt), t.Host, v, t.OrgName, t.ProvisioningMarker, t.GiteaOrgID, t.ReaderTeamID))
 }
 func membershipArgs(m TenantMembership) []any {
 	g, o := 0, 0
@@ -221,20 +211,10 @@ func boolInt(v bool) int {
 	return 0
 }
 func (s *SQLiteStore) UpdateTenantMembershipAccess(c context.Context, host, pubkey, state string, granted, orphaned bool, at, checked time.Time, tenantVersion int64) (bool, error) {
-	r, e := s.db.ExecContext(c, `UPDATE tenant_memberships SET access_state=?,granted=?,tenant_orphaned=?,reconciled_at=? WHERE host=? AND pubkey=? AND checked_at=? AND EXISTS(SELECT 1 FROM managed_tenants WHERE host=? AND version=?) AND (?=0 OR EXISTS(SELECT 1 FROM domain_affiliations WHERE pubkey=? AND checked_at=?))`, state, boolInt(granted), boolInt(orphaned), tt(at), host, pubkey, tt(checked), host, tenantVersion, boolInt(granted), pubkey, tt(checked))
-	if e != nil {
-		return false, e
-	}
-	n, e := r.RowsAffected()
-	return n == 1, e
+	return ciChanged(s.db.ExecContext(c, `UPDATE tenant_memberships SET access_state=?,granted=?,tenant_orphaned=?,reconciled_at=? WHERE host=? AND pubkey=? AND checked_at=? AND EXISTS(SELECT 1 FROM managed_tenants WHERE host=? AND version=?) AND (?=0 OR EXISTS(SELECT 1 FROM domain_affiliations WHERE pubkey=? AND checked_at=?))`, state, boolInt(granted), boolInt(orphaned), tt(at), host, pubkey, tt(checked), host, tenantVersion, boolInt(granted), pubkey, tt(checked)))
 }
 func (s *PostgresStore) UpdateTenantMembershipAccess(c context.Context, host, pubkey, state string, granted, orphaned bool, at, checked time.Time, tenantVersion int64) (bool, error) {
-	r, e := s.db.ExecContext(c, `UPDATE tenant_memberships SET access_state=$1,granted=$2,tenant_orphaned=$3,reconciled_at=$4 WHERE host=$5 AND pubkey=$6 AND checked_at=$7 AND EXISTS(SELECT 1 FROM managed_tenants WHERE host=$8 AND version=$9) AND ($10=0 OR EXISTS(SELECT 1 FROM domain_affiliations WHERE pubkey=$11 AND checked_at=$12))`, state, boolInt(granted), boolInt(orphaned), tt(at), host, pubkey, tt(checked), host, tenantVersion, boolInt(granted), pubkey, tt(checked))
-	if e != nil {
-		return false, e
-	}
-	n, e := r.RowsAffected()
-	return n == 1, e
+	return ciChanged(s.db.ExecContext(c, `UPDATE tenant_memberships SET access_state=$1,granted=$2,tenant_orphaned=$3,reconciled_at=$4 WHERE host=$5 AND pubkey=$6 AND checked_at=$7 AND EXISTS(SELECT 1 FROM managed_tenants WHERE host=$8 AND version=$9) AND ($10=0 OR EXISTS(SELECT 1 FROM domain_affiliations WHERE pubkey=$11 AND checked_at=$12))`, state, boolInt(granted), boolInt(orphaned), tt(at), host, pubkey, tt(checked), host, tenantVersion, boolInt(granted), pubkey, tt(checked)))
 }
 
 func scanMemberships(r *sql.Rows) ([]TenantMembership, error) {
