@@ -695,46 +695,30 @@ func validateRefAgainstState(refName string, newSHA string, state *nip34.Reposit
 	if state == nil {
 		return false, "no valid NIP-34 state event found; publish kind 30618 before pushing"
 	}
-	if strings.HasPrefix(refName, "refs/heads/") {
-		branch := strings.TrimPrefix(refName, "refs/heads/")
-		expected, ok := state.Branches[branch]
-		if isDeletion(newSHA) {
-			// Repository state represents deletion by omitting the ref: a
-			// deletion push is authorized exactly when the latest signed state
-			// no longer declares the branch.
-			if ok {
-				return false, fmt.Sprintf("push rejected: NIP-34 state still declares branch %s; publish updated state before deleting", branch)
-			}
-			return true, ""
-		}
+	ref, ok := strings.CutPrefix(refName, "refs/heads/")
+	refs, noun := state.Branches, "branch"
+	if !ok {
+		ref, ok = strings.CutPrefix(refName, "refs/tags/")
 		if !ok {
-			return false, fmt.Sprintf("push rejected: branch %s is not present in NIP-34 state", branch)
+			return false, fmt.Sprintf("push rejected: ref %s is not allowed", refName)
 		}
-		if expected != newSHA {
-			return false, "push rejected: SHA mismatch with NIP-34 state"
+		refs, noun = state.Tags, "tag"
+	}
+	expected, ok := refs[ref]
+	if isDeletion(newSHA) {
+		// Signed state authorizes deletion by omitting the ref.
+		if ok {
+			return false, fmt.Sprintf("push rejected: NIP-34 state still declares %s %s; publish updated state before deleting", noun, ref)
 		}
 		return true, ""
 	}
-
-	if strings.HasPrefix(refName, "refs/tags/") {
-		tag := strings.TrimPrefix(refName, "refs/tags/")
-		expected, ok := state.Tags[tag]
-		if isDeletion(newSHA) {
-			if ok {
-				return false, fmt.Sprintf("push rejected: NIP-34 state still declares tag %s; publish updated state before deleting", tag)
-			}
-			return true, ""
-		}
-		if !ok {
-			return false, fmt.Sprintf("push rejected: tag %s is not present in NIP-34 state", tag)
-		}
-		if expected != newSHA {
-			return false, "push rejected: SHA mismatch with NIP-34 state"
-		}
-		return true, ""
+	if !ok {
+		return false, fmt.Sprintf("push rejected: %s %s is not present in NIP-34 state", noun, ref)
 	}
-
-	return false, fmt.Sprintf("push rejected: ref %s is not allowed", refName)
+	if expected != newSHA {
+		return false, "push rejected: SHA mismatch with NIP-34 state"
+	}
+	return true, ""
 }
 
 func envOrDefault(key string, fallback string) string {
