@@ -680,6 +680,10 @@ jobs:
 			stopWorker()
 			<-finished
 			finished = nil
+			runnable, err := ledger.NixRunnable(ctx, 32)
+			if err != nil || !slices.Contains(runnable, run) {
+				t.Fatalf("shutdown did not release the cancelled worker's lease: %v, %v", runnable, err)
+			}
 			if key := lastRunKey.Load(); key == nil || key.secret != (nostr.SecretKey{}) {
 				t.Fatal("old owner retained its scope key across lease release")
 			}

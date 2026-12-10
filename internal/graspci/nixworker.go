@@ -344,7 +344,7 @@ func (w *NixWorker) driveRun(ctx context.Context, id string) error {
 		cancel()
 		wg.Wait()
 		if ctx.Err() != nil {
-			release, stop := context.WithTimeout(context.Background(), 2*time.Second)
+			release, stop := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
 			defer stop()
 			if err := w.Ledger.ReleaseNixLease(release, lease); err != nil && w.Report != nil {
 				w.Report(err)
