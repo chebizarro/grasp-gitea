@@ -461,12 +461,6 @@ func (c Config) AllowlistEnabled() bool {
 	return len(c.PubkeyAllowlist) > 0
 }
 
-// MirrorPublishEnabled reports whether the bridge is configured to republish
-// NIP-34 events on mirror sync callbacks.
-func (c Config) MirrorPublishEnabled() bool {
-	return c.SignetBunkerURL != "" || c.BridgeNsec != ""
-}
-
 func (c Config) Production() bool {
 	env := strings.ToLower(strings.TrimSpace(c.Environment))
 	return env == "prod" || env == "production"

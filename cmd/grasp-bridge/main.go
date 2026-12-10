@@ -84,15 +84,6 @@ func relaySubscriptionURLs(configured []string, embeddedURL string, publicEmbedd
 	return mergeRelayURLs(filtered, embeddedURL)
 }
 
-func relayEndpointsDiffer(current, next config.Config) bool {
-	return !slices.Equal(current.RelayURLs, next.RelayURLs) ||
-		!slices.Equal(current.LoomRelayURLs, next.LoomRelayURLs) ||
-		current.GraspRelayURL != next.GraspRelayURL ||
-		current.HookRelayURL != next.HookRelayURL ||
-		current.EmbeddedRelay != next.EmbeddedRelay ||
-		current.EmbeddedRelayPort != next.EmbeddedRelayPort
-}
-
 type giteaAdminCredentialTarget interface {
 	ValidateAdminToken(context.Context, string, string) error
 	SetAdminToken(string) error
