@@ -26,7 +26,7 @@ func (s *Service) ConfigureArchiveBudget(ctx context.Context) error {
 		return err
 	}
 	for _, m := range mappings {
-		coord := "30617:" + m.Pubkey + ":" + m.RepoID
+		coord := nostrauthz.RepositoryCoordinate{OwnerPubkey: m.Pubkey, RepoID: m.RepoID}.String()
 		d, err := s.store.ArchiveDisposition(ctx, coord)
 		if err != nil {
 			return err

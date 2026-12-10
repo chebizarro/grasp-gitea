@@ -25,6 +25,7 @@ import (
 	"github.com/sharegap/grasp-gitea/internal/hooks"
 	"github.com/sharegap/grasp-gitea/internal/metrics"
 	"github.com/sharegap/grasp-gitea/internal/nip05resolve"
+	"github.com/sharegap/grasp-gitea/internal/nostrauthz"
 	"github.com/sharegap/grasp-gitea/internal/nostrprofile"
 	"github.com/sharegap/grasp-gitea/internal/nostrverify"
 	"github.com/sharegap/grasp-gitea/internal/policy"
@@ -199,7 +200,7 @@ func (s *Service) HandleAdmittedParityAnnouncement(ctx context.Context, ev *nost
 			if err := nostrverify.ValidateEventIDAndSignature(ev); err != nil {
 				return err
 			}
-			if err := s.ChargeArchive(ctx, "30617:"+ev.PubKey.Hex()+":"+ev.Tags.GetD(), "", "", true); err != nil {
+			if err := s.ChargeArchive(ctx, nostrauthz.RepositoryCoordinate{OwnerPubkey: ev.PubKey.Hex(), RepoID: ev.Tags.GetD()}.String(), "", "", true); err != nil {
 				return err
 			}
 		}
@@ -375,7 +376,7 @@ func (s *Service) provisionFromAnnouncement(ctx context.Context, npub string, pu
 	if s.cfg.GRASP05Enabled {
 		repoName = strings.ToLower(repoName)
 	}
-	coordinate := "30617:" + pubkey + ":" + repoID
+	coordinate := nostrauthz.RepositoryCoordinate{OwnerPubkey: pubkey, RepoID: repoID}.String()
 	if archivePlacement {
 		createRepo = func(ctx context.Context, owner, name string) (gitea.Repository, error) {
 			return s.createParityRepository(ctx, owner, name, coordinate)
@@ -618,7 +619,7 @@ func (s *Service) ReconcileHooks(ctx context.Context) error {
 			}
 			permission := "write"
 			if s.cfg.GRASP05Enabled && s.cfg.GRASPArchiveReadOnly {
-				d, err := s.store.ArchiveDisposition(ctx, "30617:"+m.Pubkey+":"+m.RepoID)
+				d, err := s.store.ArchiveDisposition(ctx, nostrauthz.RepositoryCoordinate{OwnerPubkey: m.Pubkey, RepoID: m.RepoID}.String())
 				if err != nil {
 					reconcileErrors = append(reconcileErrors, err)
 					continue
