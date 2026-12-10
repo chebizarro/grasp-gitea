@@ -9,10 +9,11 @@ import (
 	"encoding/json"
 	"fmt"
 	"log/slog"
+	"maps"
 	"os/exec"
 	"path/filepath"
 	"regexp"
-	"sort"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -181,12 +182,12 @@ func (s *Service) EnqueueProposedState(ctx context.Context, giteaRepoID int64, p
 	if err != nil {
 		return "", fmt.Errorf("snapshot current refs: %w", err)
 	}
-	currentDigest := computeDigest(currentHead, currentBranches, currentTags)
+	currentDigest := nostrstate.RepositoryStateDigest(currentHead, currentBranches, currentTags)
 	if proposed.ExpectedCurrentDigest != currentDigest {
 		return "", fmt.Errorf("current repository state changed: digest=%s", currentDigest)
 	}
 
-	digest := computeDigest(proposed.Head, proposed.Branches, proposed.Tags)
+	digest := nostrstate.RepositoryStateDigest(proposed.Head, proposed.Branches, proposed.Tags)
 	stateEvent, err := s.buildStateEvent(mapping.Pubkey, mapping.RepoID, proposed.Head, proposed.Branches, proposed.Tags)
 	if err != nil {
 		return "", fmt.Errorf("build proposed state event: %w", err)
@@ -294,7 +295,7 @@ func (s *Service) RepublishForGiteaRepo(ctx context.Context, giteaRepoID int64) 
 		return fmt.Errorf("snapshot refs for %s/%s: %w", mapping.Owner, mapping.RepoName, err)
 	}
 
-	digest := computeDigest(head, branches, tags)
+	digest := nostrstate.RepositoryStateDigest(head, branches, tags)
 	if digest == mapping.LastStateDigest {
 		s.logger.Debug("state unchanged, skipping publish", "owner", mapping.Owner, "repo", mapping.RepoID, "digest", digest)
 		return nil
@@ -452,12 +453,12 @@ func (s *Service) buildStateEvent(ownerPubkey string, repoID string, head string
 		)
 	}
 
-	branchNames := sortedKeys(branches)
+	branchNames := slices.Sorted(maps.Keys(branches))
 	for _, name := range branchNames {
 		eventTags = append(eventTags, nostr.Tag{"refs/heads/" + name, branches[name]})
 	}
 
-	tagNames := sortedKeys(tags)
+	tagNames := slices.Sorted(maps.Keys(tags))
 	for _, name := range tagNames {
 		eventTags = append(eventTags, nostr.Tag{"refs/tags/" + name, tags[name]})
 	}
@@ -719,18 +720,4 @@ func snapshotRefs(ctx context.Context, repoPath string) (head string, branches m
 	}
 
 	return head, branches, tags, nil
-}
-
-// computeDigest produces a deterministic hash from the repo's current refs.
-func computeDigest(head string, branches map[string]string, tags map[string]string) string {
-	return nostrstate.RepositoryStateDigest(head, branches, tags)
-}
-
-func sortedKeys(m map[string]string) []string {
-	keys := make([]string, 0, len(m))
-	for k := range m {
-		keys = append(keys, k)
-	}
-	sort.Strings(keys)
-	return keys
 }

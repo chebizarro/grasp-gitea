@@ -13,6 +13,7 @@ import (
 	"fiatjaf.com/nostr"
 	"fiatjaf.com/nostr/nip19"
 
+	"github.com/sharegap/grasp-gitea/internal/nostrstate"
 	"github.com/sharegap/grasp-gitea/internal/relay"
 )
 
@@ -41,7 +42,7 @@ func tagIndex(ev *nostr.Event, key string) int {
 	return -1
 }
 
-func TestComputeDigestDeterministic(t *testing.T) {
+func TestRepositoryStateDigestDeterministic(t *testing.T) {
 	branches := map[string]string{
 		"main":    "abc123",
 		"develop": "def456",
@@ -51,8 +52,8 @@ func TestComputeDigestDeterministic(t *testing.T) {
 		"v2.0": "222bbb",
 	}
 
-	d1 := computeDigest("main", branches, tags)
-	d2 := computeDigest("main", branches, tags)
+	d1 := nostrstate.RepositoryStateDigest("main", branches, tags)
+	d2 := nostrstate.RepositoryStateDigest("main", branches, tags)
 	if d1 != d2 {
 		t.Fatalf("digest not deterministic: %s != %s", d1, d2)
 	}
@@ -61,29 +62,29 @@ func TestComputeDigestDeterministic(t *testing.T) {
 	}
 }
 
-func TestComputeDigestChangesOnDifferentInput(t *testing.T) {
+func TestRepositoryStateDigestChangesOnDifferentInput(t *testing.T) {
 	b1 := map[string]string{"main": "abc123"}
 	b2 := map[string]string{"main": "abc124"}
 
-	d1 := computeDigest("main", b1, nil)
-	d2 := computeDigest("main", b2, nil)
+	d1 := nostrstate.RepositoryStateDigest("main", b1, nil)
+	d2 := nostrstate.RepositoryStateDigest("main", b2, nil)
 	if d1 == d2 {
 		t.Fatal("different branches should produce different digests")
 	}
 }
 
-func TestComputeDigestChangesOnDifferentHead(t *testing.T) {
+func TestRepositoryStateDigestChangesOnDifferentHead(t *testing.T) {
 	branches := map[string]string{"main": "abc123", "develop": "def456"}
 
-	d1 := computeDigest("main", branches, nil)
-	d2 := computeDigest("develop", branches, nil)
+	d1 := nostrstate.RepositoryStateDigest("main", branches, nil)
+	d2 := nostrstate.RepositoryStateDigest("develop", branches, nil)
 	if d1 == d2 {
 		t.Fatal("different HEAD should produce different digests")
 	}
 }
 
-func TestComputeDigestEmptyRepo(t *testing.T) {
-	d := computeDigest("", nil, nil)
+func TestRepositoryStateDigestEmptyRepo(t *testing.T) {
+	d := nostrstate.RepositoryStateDigest("", nil, nil)
 	if d == "" {
 		t.Fatal("digest should not be empty even for empty repo")
 	}
@@ -109,28 +110,6 @@ func TestValidateProposedState(t *testing.T) {
 		if err := validateProposedState(proposed); err == nil {
 			t.Fatalf("invalid proposed state %d accepted", i)
 		}
-	}
-}
-
-func TestSortedKeys(t *testing.T) {
-	m := map[string]string{
-		"c": "3",
-		"a": "1",
-		"b": "2",
-	}
-	keys := sortedKeys(m)
-	if len(keys) != 3 {
-		t.Fatalf("expected 3 keys, got %d", len(keys))
-	}
-	if keys[0] != "a" || keys[1] != "b" || keys[2] != "c" {
-		t.Fatalf("keys not sorted: %v", keys)
-	}
-}
-
-func TestSortedKeysEmpty(t *testing.T) {
-	keys := sortedKeys(nil)
-	if len(keys) != 0 {
-		t.Fatalf("expected 0 keys, got %d", len(keys))
 	}
 }
 
