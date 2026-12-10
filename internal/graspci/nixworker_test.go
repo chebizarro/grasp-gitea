@@ -72,7 +72,7 @@ func TestNixRenewalDetectsRemoteForcedCancellation(t *testing.T) {
 }
 
 func TestNixSchedulerScriptedProvider(t *testing.T) {
-	for _, scenario := range []string{"three secret jobs", "lease takeover", "maintainer revoked", "preflight refusal", "binding before send"} {
+	for _, scenario := range []string{"three secret jobs", "lease takeover", "maintainer revoked", "preflight refusal", "binding before send", "retry limit"} {
 		t.Run(scenario, func(t *testing.T) { testNixSchedulerScriptedProvider(t, scenario) })
 	}
 }
@@ -183,7 +183,7 @@ func testNixSchedulerScriptedProvider(t *testing.T, scenario string) {
 					}
 				}
 				conclusion := "success"
-				if tagValue(a, "job") == "build" && builds.Add(1) == 1 && scenario != "binding before send" {
+				if tagValue(a, "job") == "build" && (builds.Add(1) == 1 || scenario == "retry limit") && scenario != "binding before send" {
 					conclusion = "failure"
 				}
 				tags = append(tags, nostr.Tag{"q", a.ID.Hex(), endpoint, coord.Public().Hex(), "job-allocation"}, nostr.Tag{"conclusion", conclusion}, nostr.Tag{"started_at", fmt.Sprint(a.CreatedAt)})
@@ -195,18 +195,10 @@ func testNixSchedulerScriptedProvider(t *testing.T, scenario string) {
 					t.Error(err)
 					return
 				}
-				if scenario != "three secret jobs" && tagValue(a, "job") == "test" {
-					select {
-					case held <- result:
-					case <-ctx.Done():
-						return
-					}
-					continue
-				}
 				if tagValue(a, "job") == "watch" {
 					watchOnce.Do(func() { close(watchStarted) })
 				}
-				if tagValue(a, "job") == "test" {
+				if tagValue(a, "job") == "test" && (scenario == "three secret jobs" || scenario == "lease takeover") {
 					var pt nostr.Tags
 					for _, tag := range result.Tags {
 						if tag[0] != "conclusion" && tag[0] != "output" {
@@ -220,11 +212,21 @@ func testNixSchedulerScriptedProvider(t *testing.T, scenario string) {
 						return
 					}
 					broadcast(progress)
+					if scenario == "three secret jobs" {
+						select {
+						case <-ctx.Done():
+							return
+						case <-watchStarted:
+						}
+					}
+				}
+				if scenario != "three secret jobs" && tagValue(a, "job") == "test" {
 					select {
+					case held <- result:
 					case <-ctx.Done():
 						return
-					case <-watchStarted:
 					}
+					continue
 				}
 				if hold.CompareAndSwap(true, false) {
 					select {
@@ -522,6 +524,9 @@ jobs:
 		return
 	}
 	expected := []string{"build", "build", "test"}
+	if scenario == "retry limit" {
+		expected[2] = "build"
+	}
 	if scenario == "three secret jobs" {
 		expected = append(expected, "watch", "finish")
 	}
@@ -535,9 +540,13 @@ jobs:
 			if tagValue(a, "job") != expect {
 				t.Fatalf("expected %s, got %s", expect, tagValue(a, "job"))
 			}
-			if index == 0 {
+			if index == 0 || (scenario == "retry limit" && index == 1) {
 				rotated := ad
 				rotated.CreatedAt = now
+				if index == 1 {
+					rotated.Tags = slices.Clone(ad.Tags)
+					rotated.Tags[0] = nostr.Tag{"d", "vm-third-attempt"}
+				}
 				if err := rotated.Sign(provider); err != nil {
 					t.Fatal(err)
 				}
@@ -580,6 +589,36 @@ jobs:
 			}
 		}
 	}
+	if scenario == "retry limit" {
+		for {
+			wake := worker.changedChannel()
+			r, _, err := ledger.Run(ctx, run)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if r.State == "concluded" {
+				break
+			}
+			select {
+			case <-wake:
+			case <-ctx.Done():
+				t.Fatal("retry limit did not conclude the run")
+			}
+		}
+		rows, err := ledger.NixAllocations(ctx, run)
+		if err != nil || len(rows) != 3 {
+			t.Fatalf("wanted exactly three executions: %d, %v", len(rows), err)
+		}
+		for _, row := range rows {
+			proof, err := ledger.NixProof(ctx, row.AcceptedResult)
+			var ev nostr.Event
+			if err != nil || json.Unmarshal(proof.Raw, &ev) != nil || row.JobID != "build" || tagValue(ev, "conclusion") != "failure" {
+				t.Fatalf("expected accepted build failure for attempt %s: %v", row.ID, err)
+			}
+		}
+		return
+	}
+
 	if scenario != "three secret jobs" {
 		var result nostr.Event
 		select {
@@ -610,9 +649,41 @@ jobs:
 			if allowed, err := worker.authorizeAllocation(ctx, NixPlanBinding{}, job, secretAllocation); err != nil || !allowed {
 				t.Fatalf("initial owner did not authorize the current secret provider: %v %v", allowed, err)
 			}
+			for {
+				wake := worker.changedChannel()
+				raw, _, err := ledger.LatestNixProgress(ctx, run, secretAllocation.ID)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if len(raw) != 0 {
+					break
+				}
+				select {
+				case <-wake:
+				case <-ctx.Done():
+					t.Fatal("provider progress was not retained")
+				}
+			}
+			// A signed terminal result cannot rewrite the retained start time.
+			bad := result
+			bad.Tags = slices.DeleteFunc(slices.Clone(result.Tags), func(tag nostr.Tag) bool {
+				return tag[0] == "started_at"
+			})
+			if err := bad.Sign(provider); err != nil {
+				t.Fatal(err)
+			}
+			owner := store.CINixLateOwner{RunID: run, AllocationID: secretAllocation.ID}
+			if err := worker.acceptLate(ctx, owner, bad, endpoint); err == nil || err.Error() != "nonmonotonic provider revision" {
+				t.Fatalf("late ingress did not enforce retained progress: %v", err)
+			}
+
 			stopWorker()
 			<-finished
 			finished = nil
+			runnable, err := ledger.NixRunnable(ctx, 32)
+			if err != nil || !slices.Contains(runnable, run) {
+				t.Fatalf("shutdown did not release the cancelled worker's lease: %v, %v", runnable, err)
+			}
 			if key := lastRunKey.Load(); key == nil || key.secret != (nostr.SecretKey{}) {
 				t.Fatal("old owner retained its scope key across lease release")
 			}

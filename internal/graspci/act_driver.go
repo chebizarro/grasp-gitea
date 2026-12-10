@@ -125,7 +125,7 @@ func (w *ActWorker) recoverAct(ctx context.Context, r store.ParityCIRunSnapshot,
 			return err
 		}
 		j, err := wire.ParseJobBinding(&ev, nil, nostr.Now())
-		if err != nil || !ev.VerifySignature() || j.Coordinator != w.Publisher.Key.Hex() || j.RunID != r.RunID || j.Job != receipt.Job || j.Repository != r.Coordinate || j.Commit != r.Commit || j.Workflow != r.WorkflowPath || j.WorkflowSHA256 != r.WorkflowSHA256 || j.AllocID != "" {
+		if err != nil || j.Coordinator != w.Publisher.Key.Hex() || j.RunID != r.RunID || j.Job != receipt.Job || j.Repository != r.Coordinate || j.Commit != r.Commit || j.Workflow != r.WorkflowPath || j.WorkflowSHA256 != r.WorkflowSHA256 || j.AllocID != "" {
 			return errors.New("invalid retained act job receipt")
 		}
 		var conclusion string

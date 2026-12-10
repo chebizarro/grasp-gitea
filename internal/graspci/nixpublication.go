@@ -120,19 +120,8 @@ func (p NixWorkflowPublisher) Diagnostic(b NixPlanBinding, run, job, conclusion 
 	if p.Sign == nil || len(b.ResultRelays) == 0 || run == "" || job == "" || !slices.Contains([]string{"startup_failure", "skipped", "cancelled"}, conclusion) || conditionSkipped && conclusion != "skipped" {
 		return nil, errors.New("invalid Nix not-started diagnostic")
 	}
-	tags := append(slices.Clone(b.Common), nostr.Tag{"q", "39842:" + p.Key.Hex() + ":" + run, b.ResultRelays[0]}, nostr.Tag{"job", job}, nostr.Tag{"conclusion", conclusion})
-	if conditionSkipped {
-		tags = append(tags, nostr.Tag{"skip-reason", "condition"})
-	}
-	now := p.now()
-	ev := nostr.Event{Kind: wire.JobResult, CreatedAt: now, Tags: tags}
-	if err := p.Sign(&ev); err != nil {
-		return nil, err
-	}
-	if ev.PubKey != p.Key {
-		return nil, errors.New("wrong Nix workflow signer")
-	}
-	if _, err := wire.ParseJobBinding(&ev, nil, now); err != nil {
+	ev, _, err := signJobResult(b.Common, p.Key, p.Key, run, b.ResultRelays[0], job, conclusion, conditionSkipped, nil, "", p.now(), p.Sign, "wrong Nix workflow signer")
+	if err != nil {
 		return nil, err
 	}
 	return nixPublications(ev, b.ResultRelays)

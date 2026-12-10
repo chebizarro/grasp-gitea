@@ -54,23 +54,9 @@ func (d NixAttemptDriver) Drive(ctx context.Context, lease store.ParityCILease, 
 	if _, _, err := current(ctx); err != nil {
 		return err
 	}
-	raw, endpoint, err := d.Ledger.LatestNixProgress(ctx, row.RunID, row.ID)
+	previous, err := loadNixProgress(ctx, d.Ledger, row, d.Validator, a)
 	if err != nil {
 		return err
-	}
-	var previous *nixprovider.Observation
-	if len(raw) > 0 {
-		var event nostr.Event
-		if err := json.Unmarshal(raw, &event); err != nil {
-			return err
-		}
-		// This is the previously committed revision. Its expiry prevents fresh
-		// admission, not checking start and step identity against later evidence.
-		p, err := d.Validator.Validate(ctx, a, event, endpoint, event.CreatedAt, nil)
-		if err != nil {
-			return err
-		}
-		previous = &p
 	}
 	var envelope nostr.Event
 	if err := json.Unmarshal(a.Raw, &envelope); err != nil {
@@ -246,6 +232,23 @@ func (d NixAttemptDriver) Cancel(ctx context.Context, lease store.ParityCILease,
 		return false, err
 	}
 	return d.Ledger.QueueNixCancellation(ctx, latest, row.ID, raw)
+}
+
+func loadNixProgress(ctx context.Context, ledger *store.ParityCILedger, row store.CINixAllocation, validator nixprovider.Validator, allocation nixprovider.SignedAllocation) (*nixprovider.Observation, error) {
+	raw, endpoint, err := ledger.LatestNixProgress(ctx, row.RunID, row.ID)
+	if err != nil || len(raw) == 0 {
+		return nil, err
+	}
+	var event nostr.Event
+	if err := json.Unmarshal(raw, &event); err != nil {
+		return nil, err
+	}
+	// Expiry prevents fresh admission, not checking identity against later evidence.
+	p, err := validator.Validate(ctx, allocation, event, endpoint, event.CreatedAt, nil)
+	if err != nil {
+		return nil, err
+	}
+	return &p, nil
 }
 
 func signedNixAllocation(row store.CINixAllocation) (nixprovider.SignedAllocation, error) {

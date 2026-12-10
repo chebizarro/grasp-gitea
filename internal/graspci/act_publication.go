@@ -67,23 +67,13 @@ func signActResult(common nostr.Tags, coordinator, signer nostr.PubKey, runID, p
 			return invalid()
 		}
 	}
-	tags := append(slices.Clone(common), nostr.Tag{"q", "39842:" + coordinator.Hex() + ":" + runID, progressRelay}, nostr.Tag{"job", observed.Job}, nostr.Tag{"conclusion", observed.Conclusion})
-	if observed.Conclusion == "skipped" && observed.SkipReason == "condition" {
-		tags = append(tags, nostr.Tag{"skip-reason", "condition"})
-	}
 	var content string
+	var extra nostr.Tags
 	if observed.Conclusion == "startup_failure" {
-		tags = append(tags, nostr.Tag{"exec-termination", "not_started"})
+		extra = nostr.Tags{{"exec-termination", "not_started"}}
 		content = "act restart refused: the adapter does not preserve frozen job evidence; no job was started"
 	}
-	e := nostr.Event{Kind: wire.JobResult, CreatedAt: now, Tags: tags, Content: content}
-	if err := sign(&e); err != nil {
-		return nostr.Event{}, err
-	}
-	if e.PubKey != signer || !e.CheckID() || !e.VerifySignature() {
-		return invalid()
-	}
-	binding, err := wire.ParseJobBinding(&e, nil, now)
+	e, binding, err := signJobResult(common, coordinator, signer, runID, progressRelay, observed.Job, observed.Conclusion, observed.Conclusion == "skipped" && observed.SkipReason == "condition", extra, content, now, sign, "incomplete act execution binding")
 	if err != nil {
 		return nostr.Event{}, err
 	}
@@ -91,4 +81,20 @@ func signActResult(common nostr.Tags, coordinator, signer nostr.PubKey, runID, p
 		return invalid()
 	}
 	return e, nil
+}
+
+func signJobResult(common nostr.Tags, coordinator, signer nostr.PubKey, run, relay, job, conclusion string, conditionSkipped bool, extra nostr.Tags, content string, now nostr.Timestamp, sign func(*nostr.Event) error, wrongSigner string) (nostr.Event, wire.JobBinding, error) {
+	tags := append(slices.Clone(common), nostr.Tag{"q", "39842:" + coordinator.Hex() + ":" + run, relay}, nostr.Tag{"job", job}, nostr.Tag{"conclusion", conclusion})
+	if conditionSkipped {
+		tags = append(tags, nostr.Tag{"skip-reason", "condition"})
+	}
+	e := nostr.Event{Kind: wire.JobResult, CreatedAt: now, Tags: append(tags, extra...), Content: content}
+	if err := sign(&e); err != nil {
+		return nostr.Event{}, wire.JobBinding{}, err
+	}
+	if e.PubKey != signer {
+		return nostr.Event{}, wire.JobBinding{}, errors.New(wrongSigner)
+	}
+	binding, err := wire.ParseJobBinding(&e, nil, now)
+	return e, binding, err
 }

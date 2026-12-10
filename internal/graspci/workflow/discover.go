@@ -148,6 +148,7 @@ func Discover(ctx context.Context, gitDir, commit string) ([]File, error) {
 			return nil, fmt.Errorf("%w: workflow source requires regular %s", ErrInvalidWorkflow, name)
 		}
 	}
+	// Parser and graph errors describe invalid source, not operational failures; expose only ErrInvalidWorkflow.
 	var files []File
 	workflows := make(map[string]*Workflow, len(entries))
 	slices.SortFunc(entries, func(a, b treeEntry) int { return strings.Compare(a.name, b.name) })
