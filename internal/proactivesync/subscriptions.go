@@ -902,19 +902,6 @@ func (d *liveDeferrals) next(ctx context.Context, sub *relay.Subscription) (rela
 	}
 }
 
-func (p *subscriptionPlanner) retainedPass(ctx context.Context, session *relay.Session, filter nostr.Filter, caps relay.Capabilities, peerHistory chan struct{}, process relay.ProcessEvent, save func(context.Context, relay.Frontier) error) error {
-	if err := permit(ctx, peerHistory); err != nil {
-		return err
-	}
-	defer func() { <-peerHistory }()
-	gate := p.historyGate(repoRoute)
-	if err := permit(ctx, gate); err != nil {
-		return err
-	}
-	defer func() { <-gate }()
-	return session.CatchUp(ctx, filter, caps, p.admission.WalkVisible, process, save)
-}
-
 func (p *subscriptionPlanner) process(ctx context.Context, endpoint string, event nostr.Event) error {
 	p.cacheMu.Lock()
 	cached := p.accepted[event.ID]

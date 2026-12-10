@@ -143,18 +143,18 @@ func (p *subscriptionPlanner) scopeReady(id scopeIdentity, state coverageState) 
 
 func (p *subscriptionPlanner) routeRetainedPass(ctx context.Context, session *relay.Session, f nostr.Filter, caps relay.Capabilities, peerHistory chan struct{}, process relay.ProcessEvent, save func(context.Context, relay.Frontier) error, key string) error {
 	class := routeClass(key)
-	if class == repoRoute {
-		return p.retainedPass(ctx, session, f, caps, peerHistory, process, save)
-	}
-	gate := p.historyGate(class)
 	if err := permit(ctx, peerHistory); err != nil {
 		return err
 	}
 	defer func() { <-peerHistory }()
+	gate := p.historyGate(class)
 	if err := permit(ctx, gate); err != nil {
 		return err
 	}
 	defer func() { <-gate }()
+	if class == repoRoute {
+		return session.CatchUp(ctx, f, caps, p.admission.WalkVisible, process, save)
+	}
 	if strings.HasPrefix(key, historyScope) || strings.HasPrefix(key, liveMailboxScope) {
 		return session.CatchUpReferences(ctx, f, caps, p.admission.WalkVisible, process, save)
 	}
