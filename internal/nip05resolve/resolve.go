@@ -70,11 +70,9 @@ func (r *Resolver) ResolveOrgName(ctx context.Context, pubkey string, relayURLs 
 	}
 
 	// Try each relay in order until one succeeds with a real NIP-05 name.
-	var lastErr error
 	for _, relayURL := range relayURLs {
 		name, nip05, err := resolveFromRelay(ctx, pubkey, relayURL)
 		if err != nil {
-			lastErr = err
 			continue
 		}
 		if name != "" {
@@ -84,7 +82,6 @@ func (r *Resolver) ResolveOrgName(ctx context.Context, pubkey string, relayURLs 
 	}
 
 	// All relays failed or returned no NIP-05. Use hex prefix fallback.
-	_ = lastErr // logged by caller if needed
 	fallback := hexFallback(pubkey)
 	r.cacheResult(pubkey, fallback, "")
 	return fallback
@@ -197,9 +194,6 @@ func resolveFromRelay(ctx context.Context, pubkey string, relayURL string) (stri
 	}
 
 	name := qualifiedName(localPart, domain, pubkey)
-	if name == "" {
-		return "", "", nil
-	}
 	return name, profile.NIP05, nil
 }
 
