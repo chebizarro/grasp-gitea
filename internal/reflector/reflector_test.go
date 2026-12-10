@@ -457,7 +457,7 @@ func TestParityGitFirstPRReconcilesGiteaEmptyMetadata(t *testing.T) {
 		case req.Method == http.MethodGet && req.URL.Path == "/api/v1/repositories/"+strconv.FormatInt(mapping.GiteaRepoID, 10):
 			_ = json.NewEncoder(w).Encode(map[string]any{"id": mapping.GiteaRepoID, "empty": empty.Load(), "owner": map[string]string{"username": mapping.Owner}, "name": mapping.RepoName})
 		case req.Method == http.MethodGet && req.URL.Path == physical:
-			if req.Header.Get("Authorization") != "" || verifyBareCommit(req.Context(), repo.repoPath, "refs/heads/main") != nil {
+			if req.Header.Get("Authorization") != "" || bareRun(req.Context(), repo.repoPath, "rev-parse", "--verify", "refs/heads/main^{commit}") != nil {
 				t.Error("unsafe or empty metadata refresh")
 				w.WriteHeader(http.StatusBadRequest)
 				return
@@ -472,7 +472,7 @@ func TestParityGitFirstPRReconcilesGiteaEmptyMetadata(t *testing.T) {
 			var payload struct{ Base, Head string }
 			if err := json.NewDecoder(req.Body).Decode(&payload); err != nil || payload.Base != "main" ||
 				!strings.HasPrefix(payload.Head, "grasp-reflected/") ||
-				verifyBareCommit(req.Context(), repo.repoPath, "refs/heads/"+payload.Head) != nil {
+				bareRun(req.Context(), repo.repoPath, "rev-parse", "--verify", "refs/heads/"+payload.Head+"^{commit}") != nil {
 				t.Errorf("invalid PR target: %+v (%v)", payload, err)
 				w.WriteHeader(http.StatusBadRequest)
 				return
@@ -490,7 +490,7 @@ func TestParityGitFirstPRReconcilesGiteaEmptyMetadata(t *testing.T) {
 	}, "")
 	ref := "refs/nostr/" + pr.ID.Hex()
 	reflectorGit(t, repo.workDir, "push", server.URL+canonical, repo.tip+":"+ref)
-	if err := verifyBareCommit(ctx, repo.repoPath, ref); err != nil {
+	if err := bareRun(ctx, repo.repoPath, "rev-parse", "--verify", ref+"^{commit}"); err != nil {
 		t.Fatal(err)
 	}
 	r := New(st, gitea.NewClient(server.URL, "token"), repo.repositoriesDir, nil)
@@ -733,7 +733,7 @@ func TestReflectorPRUpdateMovesExistingHeadBranchAndRecordsEchoGuard(t *testing.
 	r.validateGitCloneURL = func(context.Context, string) error { return nil }
 	rootID := "reflected-pr-root"
 	headBranch := "feature/tip"
-	if err := gitFetch(ctx, repo.repoPath, repo.workDir, "+"+repo.tip+":refs/heads/"+headBranch); err != nil {
+	if err := bareRun(ctx, repo.repoPath, "fetch", repo.workDir, "+"+repo.tip+":refs/heads/"+headBranch); err != nil {
 		t.Fatalf("seed PR head branch: %v", err)
 	}
 	if _, err := st.RecordReflectedEvent(ctx, store.ReflectedEvent{
@@ -796,7 +796,7 @@ func TestReflectorPRUpdateUnknownRootIsIgnored(t *testing.T) {
 	r := New(st, gitea.NewClient(ts.URL, "tok"), repo.repositoriesDir, slog.New(slog.NewTextHandler(io.Discard, nil)))
 	r.validateGitCloneURL = func(context.Context, string) error { return nil }
 	headBranch := "feature/tip"
-	if err := gitFetch(ctx, repo.repoPath, repo.workDir, "+"+repo.tip+":refs/heads/"+headBranch); err != nil {
+	if err := bareRun(ctx, repo.repoPath, "fetch", repo.workDir, "+"+repo.tip+":refs/heads/"+headBranch); err != nil {
 		t.Fatalf("seed PR head branch: %v", err)
 	}
 	actorPriv := nostr.Generate().Hex()
