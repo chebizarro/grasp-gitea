@@ -107,7 +107,7 @@ func (s *Service) HandleStateEvent(ctx context.Context, ev *nostr.Event) error {
 	if err := nostrverify.ValidateEventIDAndSignature(ev); err != nil {
 		return err
 	}
-	if tagValue(ev.Tags, "d") == "" {
+	if ev.Tags.GetD() == "" {
 		return fmt.Errorf("state event missing d tag")
 	}
 
@@ -143,7 +143,7 @@ func (s *Service) AuthorizeStateEvent(ctx context.Context, ev *nostr.Event) erro
 	if err := nostrverify.ValidateEventIDAndSignature(ev); err != nil {
 		return err
 	}
-	if tagValue(ev.Tags, "d") == "" {
+	if ev.Tags.GetD() == "" {
 		return fmt.Errorf("state event missing d tag")
 	}
 	_, err := s.resolveStateMapping(ctx, ev)
@@ -183,7 +183,7 @@ func (s *Service) resolveStateMapping(ctx context.Context, ev *nostr.Event) (sto
 	if s.orgResolver == nil {
 		return store.Mapping{}, errStateMappingNotFound
 	}
-	repoID := tagValue(ev.Tags, "d")
+	repoID := ev.Tags.GetD()
 	signer := ev.PubKey.Hex()
 	hints := stateOwnerHints(ev, repoID)
 
@@ -304,7 +304,7 @@ func (s *Service) authorityEvents(ctx context.Context, mapping store.Mapping) ([
 			continue
 		}
 		for _, event := range events {
-			if event == nil || event.Kind != nostr.KindRepositoryAnnouncement || tagValue(event.Tags, "d") != mapping.RepoID {
+			if event == nil || event.Kind != nostr.KindRepositoryAnnouncement || event.Tags.GetD() != mapping.RepoID {
 				continue
 			}
 			if event.PubKey.Hex() == mapping.Pubkey && nostrverify.ValidateEventIDAndSignature(event) == nil {
@@ -773,7 +773,7 @@ func cachedAnnouncement(mapping store.Mapping) (*nostr.Event, error) {
 	if ev.PubKey.Hex() != mapping.Pubkey {
 		return nil, fmt.Errorf("cached announcement pubkey %s does not match mapping pubkey %s", ev.PubKey.Hex(), mapping.Pubkey)
 	}
-	if tagValue(ev.Tags, "d") != mapping.RepoID {
+	if ev.Tags.GetD() != mapping.RepoID {
 		return nil, fmt.Errorf("cached announcement d tag does not match repo id %s", mapping.RepoID)
 	}
 	return &ev, nil
@@ -838,7 +838,7 @@ func stateEventMatchesMapping(ev *nostr.Event, mapping store.Mapping) bool {
 	}
 	// Signer authorization happens against the recursive maintainer set in
 	// fetchLatestStateEvent; here we only bind the repository identifier.
-	return tagValue(ev.Tags, "d") == mapping.RepoID
+	return ev.Tags.GetD() == mapping.RepoID
 }
 
 func prEventMatchesRepo(ev *nostr.Event, coord string) bool {
@@ -862,7 +862,7 @@ func repoPathForMapping(repositoriesDir string, mapping store.Mapping) string {
 
 func tagValue(tags nostr.Tags, key string) string {
 	v := tags.Find(key)
-	if v == nil || len(v) < 2 {
+	if v == nil {
 		return ""
 	}
 	return v[1]
@@ -870,10 +870,8 @@ func tagValue(tags nostr.Tags, key string) string {
 
 func tagValues(tags nostr.Tags, key string) []string {
 	var out []string
-	for _, tag := range tags {
-		if len(tag) >= 2 && tag[0] == key {
-			out = append(out, tag[1])
-		}
+	for tag := range tags.FindAll(key) {
+		out = append(out, tag[1])
 	}
 	return uniqueNonEmpty(out)
 }

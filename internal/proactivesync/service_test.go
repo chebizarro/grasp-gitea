@@ -189,11 +189,10 @@ func TestValidHexPattern(t *testing.T) {
 
 func TestTagValue(t *testing.T) {
 	tags := nostr.Tags{
-		{"d", "myrepo"},
 		{"p", "somepubkey"},
 	}
-	if v := tagValue(tags, "d"); v != "myrepo" {
-		t.Errorf("expected 'myrepo', got %q", v)
+	if v := tagValue(tags, "p"); v != "somepubkey" {
+		t.Errorf("expected 'somepubkey', got %q", v)
 	}
 	if v := tagValue(tags, "missing"); v != "" {
 		t.Errorf("expected empty for missing tag, got %q", v)
