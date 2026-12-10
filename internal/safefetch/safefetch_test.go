@@ -15,6 +15,46 @@ func (r fakeResolver) LookupNetIP(_ context.Context, _, host string) ([]netip.Ad
 	return r[host], nil
 }
 
+func TestValidateIP(t *testing.T) {
+	for _, tt := range []struct {
+		literal string
+		allowed bool
+	}{
+		{"", false}, // invalid zero address
+		{"127.0.0.1", false},
+		{"::1", false},
+		{"0.0.0.0", false},
+		{"::", false},
+		{"169.254.1.1", false},
+		{"fe80::1%eth0", false},
+		{"224.0.0.1", false},
+		{"ff02::1", false},
+		{"ff01::1", false},
+		{"ff0e::1", false},
+		{"10.0.0.1", false},
+		{"172.16.0.1", false},
+		{"192.168.0.1", false},
+		{"fd00::1", false},
+		{"::ffff:127.0.0.1", false},
+		{"::ffff:192.168.0.1", false},
+		{"::ffff:8.8.8.8", true},
+		{"255.255.255.255", false},
+		{"100.100.100.200", false},
+		{"8.8.8.8", true},
+		{"2001:4860:4860::8888", true},
+	} {
+		t.Run(tt.literal, func(t *testing.T) {
+			var addr netip.Addr
+			if tt.literal != "" {
+				addr = netip.MustParseAddr(tt.literal)
+			}
+			if err := validateIP(addr); (err == nil) != tt.allowed {
+				t.Fatalf("validateIP(%v) = %v, allowed want %v", addr, err, tt.allowed)
+			}
+		})
+	}
+}
+
 func TestValidateHTTPSURLPolicy(t *testing.T) {
 	resolver := fakeResolver{
 		"public.example":   {netip.MustParseAddr("93.184.216.34")},

@@ -301,11 +301,10 @@ func ValidatePublicHost(host string) error {
 
 func validateIP(addr netip.Addr) error {
 	addr = addr.Unmap()
-	if !addr.IsValid() || !addr.IsGlobalUnicast() {
+	if !addr.IsGlobalUnicast() {
 		return fmt.Errorf("non-global-unicast address is not allowed")
 	}
-	if addr.IsPrivate() || addr.IsLoopback() || addr.IsUnspecified() ||
-		addr.IsLinkLocalUnicast() || addr.IsLinkLocalMulticast() || addr.IsMulticast() {
+	if addr.IsPrivate() {
 		return fmt.Errorf("private, loopback, link-local, multicast, or unspecified address is not allowed")
 	}
 	for _, prefix := range deniedPrefixes {
