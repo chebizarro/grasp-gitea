@@ -171,7 +171,7 @@ func (c *Client) UpdateUserProfileFields(ctx context.Context, username string, f
 // user (Basic login:PAT) against POST /api/v1/user/avatar. Admin edit cannot
 // set a user avatar, so the caller supplies a short-lived write:user PAT.
 func (c *Client) SetUserAvatarBasic(ctx context.Context, username, pat string, image []byte) error {
-	body := map[string]any{"image": base64.StdEncoding.EncodeToString(image)}
+	body := map[string]string{"image": base64.StdEncoding.EncodeToString(image)}
 	_, err := c.doAsUser(ctx, http.MethodPost, "/api/v1/user/avatar", username, pat, body)
 	return err
 }
@@ -236,7 +236,7 @@ func (c *Client) SetOrgAvatarFromURL(ctx context.Context, org string, imageURL s
 
 	encoded := base64.StdEncoding.EncodeToString(imgData)
 
-	body := map[string]any{"image": encoded}
+	body := map[string]string{"image": encoded}
 	_, err = c.doJSON(ctx, http.MethodPost, "/api/v1/orgs/"+url.PathEscape(org)+"/avatar", body)
 	return err
 }

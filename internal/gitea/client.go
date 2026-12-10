@@ -268,7 +268,7 @@ func (c *Client) DeleteUserAccessToken(ctx context.Context, username, tokenRef s
 // use. Use this for an unlinked external identity so an existing tenant cannot
 // be silently adopted.
 func (c *Client) CreateOrg(ctx context.Context, org string) error {
-	payload := map[string]any{
+	payload := map[string]string{
 		"username":   org,
 		"visibility": "public",
 	}
@@ -290,7 +290,7 @@ func (c *Client) EnsureOrg(ctx context.Context, org string) error {
 		return err
 	}
 
-	payload := map[string]any{
+	payload := map[string]string{
 		"username":   org,
 		"visibility": "public",
 	}
@@ -307,7 +307,7 @@ func (c *Client) EnsureOrg(ctx context.Context, org string) error {
 // CreateManagedOrganization strictly creates a private tenant organization.
 // It never recovers a conflict by adopting the existing name.
 func (c *Client) CreateManagedOrganization(ctx context.Context, name, marker string) (Organization, error) {
-	resp, err := c.doJSON(ctx, http.MethodPost, "/api/v1/orgs", map[string]any{"username": name, "visibility": "private", "description": marker})
+	resp, err := c.doJSON(ctx, http.MethodPost, "/api/v1/orgs", map[string]string{"username": name, "visibility": "private", "description": marker})
 	if err != nil {
 		return Organization{}, fmt.Errorf("create managed organization %q: %w", name, err)
 	}
@@ -538,7 +538,7 @@ func (c *Client) ArchiveRepo(ctx context.Context, org string, repo string) error
 }
 
 func (c *Client) SetRepoArchived(ctx context.Context, org, repo string, archived bool) error {
-	_, err := c.doJSON(ctx, http.MethodPatch, "/api/v1/repos/"+url.PathEscape(org)+"/"+url.PathEscape(repo), map[string]any{"archived": archived})
+	_, err := c.doJSON(ctx, http.MethodPatch, "/api/v1/repos/"+url.PathEscape(org)+"/"+url.PathEscape(repo), map[string]bool{"archived": archived})
 	return err
 }
 
@@ -699,7 +699,7 @@ func (c *Client) GetUser(ctx context.Context, login string) (User, error) {
 
 // CreateIssue creates a Gitea issue in owner/repo.
 func (c *Client) CreateIssue(ctx context.Context, owner string, repo string, title string, body string) (Issue, error) {
-	payload := map[string]any{
+	payload := map[string]string{
 		"title": title,
 		"body":  body,
 	}
@@ -712,7 +712,7 @@ func (c *Client) CreateIssue(ctx context.Context, owner string, repo string, tit
 
 // CreatePullRequest creates a Gitea pull request in owner/repo.
 func (c *Client) CreatePullRequest(ctx context.Context, owner string, repo string, head string, base string, title string, body string) (PullRequest, error) {
-	payload := map[string]any{
+	payload := map[string]string{
 		"head":  head,
 		"base":  base,
 		"title": title,
@@ -772,7 +772,7 @@ func (c *Client) RecoverNativePull(ctx context.Context, owner, repo string, id i
 
 // CreateIssueComment creates a comment on a Gitea issue or pull request index.
 func (c *Client) CreateIssueComment(ctx context.Context, owner string, repo string, index int64, body string) (IssueComment, error) {
-	payload := map[string]any{"body": body}
+	payload := map[string]string{"body": body}
 	resp, err := c.doJSON(ctx, http.MethodPost, "/api/v1/repos/"+url.PathEscape(owner)+"/"+url.PathEscape(repo)+"/issues/"+fmt.Sprint(index)+"/comments", payload)
 	if err != nil {
 		return IssueComment{}, err
@@ -782,7 +782,7 @@ func (c *Client) CreateIssueComment(ctx context.Context, owner string, repo stri
 
 // SetIssueState updates a Gitea issue or pull request state ("open" or "closed").
 func (c *Client) SetIssueState(ctx context.Context, owner string, repo string, index int64, state string) (Issue, error) {
-	payload := map[string]any{"state": state}
+	payload := map[string]string{"state": state}
 	resp, err := c.doJSON(ctx, http.MethodPatch, "/api/v1/repos/"+url.PathEscape(owner)+"/"+url.PathEscape(repo)+"/issues/"+fmt.Sprint(index), payload)
 	if err != nil {
 		return Issue{}, err
