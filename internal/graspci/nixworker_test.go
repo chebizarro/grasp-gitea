@@ -195,18 +195,10 @@ func testNixSchedulerScriptedProvider(t *testing.T, scenario string) {
 					t.Error(err)
 					return
 				}
-				if scenario != "three secret jobs" && tagValue(a, "job") == "test" {
-					select {
-					case held <- result:
-					case <-ctx.Done():
-						return
-					}
-					continue
-				}
 				if tagValue(a, "job") == "watch" {
 					watchOnce.Do(func() { close(watchStarted) })
 				}
-				if tagValue(a, "job") == "test" {
+				if tagValue(a, "job") == "test" && (scenario == "three secret jobs" || scenario == "lease takeover") {
 					var pt nostr.Tags
 					for _, tag := range result.Tags {
 						if tag[0] != "conclusion" && tag[0] != "output" {
@@ -220,11 +212,21 @@ func testNixSchedulerScriptedProvider(t *testing.T, scenario string) {
 						return
 					}
 					broadcast(progress)
+					if scenario == "three secret jobs" {
+						select {
+						case <-ctx.Done():
+							return
+						case <-watchStarted:
+						}
+					}
+				}
+				if scenario != "three secret jobs" && tagValue(a, "job") == "test" {
 					select {
+					case held <- result:
 					case <-ctx.Done():
 						return
-					case <-watchStarted:
 					}
+					continue
 				}
 				if hold.CompareAndSwap(true, false) {
 					select {
@@ -647,6 +649,34 @@ jobs:
 			if allowed, err := worker.authorizeAllocation(ctx, NixPlanBinding{}, job, secretAllocation); err != nil || !allowed {
 				t.Fatalf("initial owner did not authorize the current secret provider: %v %v", allowed, err)
 			}
+			for {
+				wake := worker.changedChannel()
+				raw, _, err := ledger.LatestNixProgress(ctx, run, secretAllocation.ID)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if len(raw) != 0 {
+					break
+				}
+				select {
+				case <-wake:
+				case <-ctx.Done():
+					t.Fatal("provider progress was not retained")
+				}
+			}
+			// A signed terminal result cannot rewrite the retained start time.
+			bad := result
+			bad.Tags = slices.DeleteFunc(slices.Clone(result.Tags), func(tag nostr.Tag) bool {
+				return tag[0] == "started_at"
+			})
+			if err := bad.Sign(provider); err != nil {
+				t.Fatal(err)
+			}
+			owner := store.CINixLateOwner{RunID: run, AllocationID: secretAllocation.ID}
+			if err := worker.acceptLate(ctx, owner, bad, endpoint); err == nil || err.Error() != "nonmonotonic provider revision" {
+				t.Fatalf("late ingress did not enforce retained progress: %v", err)
+			}
+
 			stopWorker()
 			<-finished
 			finished = nil
