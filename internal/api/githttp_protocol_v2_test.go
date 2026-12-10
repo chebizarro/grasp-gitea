@@ -1,7 +1,7 @@
 // Copyright 2026 Sharegap contributors. All rights reserved.
 // Use of this source code is governed by a BSD-style license.
 
-// Git wire protocol v2 opt-in conformance (phase1-7g2).
+// Git wire protocol v2 opt-in conformance.
 //
 // A client that sends "Git-Protocol: version=2" on the npub git smart-HTTP
 // surface gets the protocol v2 capability advertisement and can drive v2

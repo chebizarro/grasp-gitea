@@ -477,7 +477,7 @@ func TestServerSnapshotDeadline(t *testing.T) {
 	c.expect("NEG-MSG", "next", "")
 }
 
-// Finding 1: one client cannot take every relay-wide session by opening
+// One client cannot take every relay-wide session by opening
 // more connections.
 func TestServerPerClientSessionCap(t *testing.T) {
 	limits := testLimits()
@@ -502,7 +502,7 @@ func TestServerPerClientSessionCap(t *testing.T) {
 	b.expect("NEG-MSG", "2", "")
 }
 
-// Finding 2: every NEG-OPEN counts against the per-connection rate,
+// Every NEG-OPEN counts against the per-connection rate,
 // including ones refused before reading anything.
 func TestServerOpenRateLimit(t *testing.T) {
 	limits := DefaultLimits()
@@ -522,7 +522,7 @@ func TestServerOpenRateLimit(t *testing.T) {
 	}
 }
 
-// Finding 2: concurrent set reads are bounded relay-wide.
+// Concurrent set reads are bounded relay-wide.
 func TestServerSnapshotReadSemaphore(t *testing.T) {
 	limits := testLimits()
 	limits.MaxConcurrentSnapshots = 1
@@ -549,7 +549,7 @@ func TestServerSnapshotReadSemaphore(t *testing.T) {
 	}
 }
 
-// Finding 2: one client cannot take every set-read slot by opening more
+// One client cannot take every set-read slot by opening more
 // connections; another client still gets one.
 func TestServerSnapshotReadsPerClient(t *testing.T) {
 	limits := testLimits()
@@ -579,7 +579,7 @@ func TestServerSnapshotReadsPerClient(t *testing.T) {
 	a3.expect("NEG-MSG", "x", "")
 }
 
-// Finding 7: a panic in the worker ends only that connection, and its leases
+// A panic in the worker ends only that connection, and its leases
 // (including the one held for the open in progress) are released.
 func TestServerWorkerPanicEndsOnlyThatConnection(t *testing.T) {
 	limits := testLimits()

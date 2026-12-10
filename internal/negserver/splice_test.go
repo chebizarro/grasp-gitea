@@ -242,7 +242,7 @@ func TestSpliceHoldIsBounded(t *testing.T) {
 	}
 }
 
-// Finding 3: an oversized NEG-* message is refused with NEG-ERR if it ends,
+// An oversized NEG-* message is refused with NEG-ERR if it ends,
 // but one that keeps going (or declares more) than discardFactor times the
 // limit closes the connection, as khatru closes for any oversized message.
 func TestSpliceEndlessNegentropyMessageCloses(t *testing.T) {
@@ -295,7 +295,7 @@ func (w *wsTestConn) exchange(frame ...any) []any {
 	return got
 }
 
-// Findings 1, 4 and 5 through a real khatru connection: clients are counted
+// Through a real khatru connection, clients are counted
 // by the key the bridge supplies, relay policy set after construction still
 // applies, and the ingress refuses or stops advertising when khatru's own
 // handler or the OnConnect hook changes.

@@ -1,7 +1,7 @@
 // Copyright 2026 Sharegap contributors. All rights reserved.
 // Use of this source code is governed by a BSD-style license.
 
-// Natural git API conformance suite (phase1-0vv).
+// Natural git API conformance suite.
 //
 // These tests prove the npub git smart-HTTP surface conforms to the
 // "natural" git API consumed by nostr discovery clients (the reference
