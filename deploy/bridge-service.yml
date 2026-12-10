@@ -1,0 +1,16 @@
+services:
+  grasp-bridge:
+    build:
+      context: ..
+    restart: unless-stopped
+    environment:
+      GITEA_URL: http://gitea:3000
+      GITEA_ADMIN_TOKEN: ${GITEA_ADMIN_TOKEN}
+      CLONE_PREFIX: ${CLONE_PREFIX}
+      EMBEDDED_RELAY_PORT: "3334"
+      EMBEDDED_RELAY_DB: /data/relay-db
+      LISTEN: :8090
+      DB_PATH: /data/mappings.db
+    volumes:
+      - grasp-bridge-data:/data
+      - gitea-data:/gitea-data
