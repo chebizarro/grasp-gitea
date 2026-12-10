@@ -685,31 +685,11 @@ func ensureSQLiteColumn(db interface {
 	Query(string, ...any) (*sql.Rows, error)
 	Exec(string, ...any) (sql.Result, error)
 }, table, column, definition string) error {
-	rows, err := db.Query(`PRAGMA table_info(` + table + `)`)
+	columns, err := sqliteColumns(db, table)
 	if err != nil {
 		return err
 	}
-	found := false
-	for rows.Next() {
-		var cid, notNull, primaryKey int
-		var name, columnType string
-		var defaultValue any
-		if err := rows.Scan(&cid, &name, &columnType, &notNull, &defaultValue, &primaryKey); err != nil {
-			_ = rows.Close()
-			return err
-		}
-		if name == column {
-			found = true
-		}
-	}
-	if err := rows.Err(); err != nil {
-		_ = rows.Close()
-		return err
-	}
-	if err := rows.Close(); err != nil {
-		return err
-	}
-	if found {
+	if columns[column] {
 		return nil
 	}
 	_, err = db.Exec(`ALTER TABLE ` + table + ` ADD COLUMN ` + column + ` ` + definition)
@@ -786,7 +766,9 @@ func migrateSQLiteIdentityLinks(db *sql.DB) error {
 	return nil
 }
 
-func sqliteColumns(db *sql.DB, table string) (map[string]bool, error) {
+func sqliteColumns(db interface {
+	Query(string, ...any) (*sql.Rows, error)
+}, table string) (map[string]bool, error) {
 	rows, err := db.Query(`PRAGMA table_info(` + table + `)`)
 	if err != nil {
 		return nil, err
