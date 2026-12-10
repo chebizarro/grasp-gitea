@@ -199,7 +199,7 @@ func (s *Server) Handler() http.Handler {
 		mux.HandleFunc("/repository-state/push-access", method(http.MethodGet, s.requireAuth(s.repositoryPushAccess)))
 	}
 	mux.HandleFunc("/provision", method(http.MethodPost, s.requireAuth(s.manualProvision)))
-	mux.HandleFunc("/admin/policy", s.requireAuth(s.policyDocument))
+	mux.HandleFunc("/admin/policy", s.requireAuth(method(http.MethodGet, s.policyDocument)))
 	mux.HandleFunc("/admin/policy/", s.requireAuth(s.policyGroup))
 	mux.HandleFunc("/admin/tenants/", s.requireAuth(s.tenantAction))
 	if s.scimHandler != nil {
@@ -241,12 +241,7 @@ func (s *Server) Handler() http.Handler {
 	})
 }
 
-func (s *Server) policyDocument(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodGet {
-		w.Header().Set("Allow", http.MethodGet)
-		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
-		return
-	}
+func (s *Server) policyDocument(w http.ResponseWriter, _ *http.Request) {
 	if s.policyStore == nil {
 		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "policy store is not configured"})
 		return
