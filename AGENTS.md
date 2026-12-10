@@ -20,14 +20,12 @@ checkout had no Dolt remote on 2026-12-05.
 
 ## Landing the Plane (Session Completion)
 
-**When ending a work session**, you MUST complete ALL steps below. Work is NOT complete until `git push` succeeds.
-
-**MANDATORY WORKFLOW:**
+**Mandatory end-of-session workflow:**
 
 1. **File issues for remaining work** - Create issues for anything that needs follow-up
 2. **Run quality gates** (if code changed) - Tests, linters, builds
 3. **Update issue status** - Close finished work, update in-progress items
-4. **PUSH TO REMOTE** - This is MANDATORY:
+4. **Push to remote yourself** - Do not stop or hand off before `git push` succeeds. If it fails, resolve the failure and retry until it succeeds:
    ```bash
    git pull --rebase
    bd dolt remote list   # if a remote is listed, also run: bd dolt pull
@@ -39,12 +37,6 @@ checkout had no Dolt remote on 2026-12-05.
 5. **Clean up** - Clear stashes, prune remote branches
 6. **Verify** - All changes committed AND pushed
 7. **Hand off** - Provide context for next session
-
-**CRITICAL RULES:**
-- Work is NOT complete until `git push` succeeds
-- NEVER stop before pushing - that leaves work stranded locally
-- NEVER say "ready to push when you are" - YOU must push
-- If push fails, resolve and retry until it succeeds
 
 ## Nostr Protocol Guidelines
 
