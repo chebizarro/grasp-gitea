@@ -29,7 +29,7 @@ import (
 	"github.com/sharegap/grasp-gitea/internal/nostrprofile"
 	"github.com/sharegap/grasp-gitea/internal/nostrverify"
 	"github.com/sharegap/grasp-gitea/internal/policy"
-	"github.com/sharegap/grasp-gitea/internal/relay"
+
 	"github.com/sharegap/grasp-gitea/internal/store"
 )
 
@@ -225,7 +225,7 @@ func (s *Service) handleAnnouncement(ctx context.Context, ev *nostr.Event, relay
 		metrics.IncAnnouncementRejected()
 		return errors.New("nil event")
 	}
-	if ev.Kind != relay.KindRepositoryAnnouncement {
+	if ev.Kind != nostr.KindRepositoryAnnouncement {
 		return nil
 	}
 
@@ -574,7 +574,7 @@ func (s *Service) provisionFromAnnouncement(ctx context.Context, npub string, pu
 // CacheAnnouncementEvent persists the raw owner-signed announcement event
 // so the publisher can republish it later (e.g. after mirror syncs).
 func (s *Service) CacheAnnouncementEvent(ctx context.Context, ev *nostr.Event) error {
-	if ev == nil || ev.Kind != relay.KindRepositoryAnnouncement {
+	if ev == nil || ev.Kind != nostr.KindRepositoryAnnouncement {
 		return nil
 	}
 	npub := nip19.EncodeNpub(ev.PubKey)

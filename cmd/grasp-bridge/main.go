@@ -295,7 +295,7 @@ func handleAcceptedParityCI(ctx context.Context, intake *graspci.Coordinator, it
 }
 
 func handleAcceptedGraspList(ctx context.Context, item repoadmission.FeedItem, handle relay.Handler) error {
-	if !item.Visible || item.Event.Kind != relay.KindUserGraspList {
+	if !item.Visible || item.Event.Kind != nostr.KindUserGraspList {
 		return nil
 	}
 	return handle(ctx, &item.Event, item.SourceRelay)
@@ -1140,7 +1140,7 @@ func main() {
 				return nil
 			}
 			switch item.Event.Kind {
-			case relay.KindRepositoryAnnouncement:
+			case nostr.KindRepositoryAnnouncement:
 				if !provisionerSvc.IsListedAnnouncement(item.Event) {
 					return nil
 				}
@@ -1155,7 +1155,7 @@ func main() {
 					admission.NotifySyncPrerequisiteChange()
 				}
 				return nil
-			case relay.KindRepositoryState:
+			case nostr.KindRepositoryState:
 				if hydrator != nil {
 					return nil // the Git feed worker hydrates before applying the view
 				}
@@ -1183,20 +1183,20 @@ func main() {
 		useAdmission := admission != nil && snapshot != nil && snapshot.EmbeddedRelay
 		// Legacy external labels were reflected but never admitted by GRASP-01.
 		// Keep that exception off the public relay and its accepted feed.
-		legacyLabel := !cfg.GRASP02Enabled && !cfg.GRASPCIEnabled && ev.Kind == relay.KindNIP32Label
+		legacyLabel := !cfg.GRASP02Enabled && !cfg.GRASPCIEnabled && ev.Kind == nostr.KindLabel
 		var ingestionErr error
 		if !useAdmission {
 			if err := provisionerSvc.HandleAnnouncementEvent(ctx, ev, sourceRelay); err != nil {
 				return err
 			}
-		} else if sourceRelay != embeddedRelayURL && !legacyLabel && (ev.Kind != relay.KindUserGraspList || cfg.GRASP02Enabled || cfg.GRASPCIEnabled) {
+		} else if sourceRelay != embeddedRelayURL && !legacyLabel && (ev.Kind != nostr.KindUserGraspList || cfg.GRASP02Enabled || cfg.GRASPCIEnabled) {
 			if err := admission.IngestSync(ctx, *ev, sourceRelay); errors.Is(err, repoadmission.ErrRejected) {
 				logger.Debug("external event not admitted by embedded relay", "event", ev.ID, "error", err)
 			} else if err != nil {
 				ingestionErr = fmt.Errorf("embedded admission for %s: %w", ev.ID, err)
 			}
 		}
-		if ev.Kind == relay.KindUserGraspList {
+		if ev.Kind == nostr.KindUserGraspList {
 			if err := handleSubscriberGraspList(ctx, ev, sourceRelay, useAdmission && (cfg.GRASP02Enabled || cfg.GRASPCIEnabled), publisherSvc.HandleUserGraspListEvent); err != nil {
 				return errors.Join(ingestionErr, err)
 			}
@@ -1210,7 +1210,7 @@ func main() {
 		if useAdmission {
 			return ingestionErr // Hive-CI only receives finalized events from its feed.
 		}
-		if ev.Kind == relay.KindRepositoryState {
+		if ev.Kind == nostr.KindRepositoryState {
 			// Derive a stable repo key from the event to serialise
 			// CI + proactive-sync per repo.
 			dTag := ""

@@ -30,7 +30,7 @@ import (
 	"github.com/sharegap/grasp-gitea/internal/nostrauthz"
 	"github.com/sharegap/grasp-gitea/internal/nostrverify"
 	"github.com/sharegap/grasp-gitea/internal/policy"
-	"github.com/sharegap/grasp-gitea/internal/relay"
+
 	"github.com/sharegap/grasp-gitea/internal/store"
 	"github.com/sharegap/grasp-gitea/internal/telemetry"
 )
@@ -207,7 +207,7 @@ func (r *Runner) handleEvent(ctx context.Context, ev *nostr.Event, coordinate *n
 	}
 	ctx = telemetry.ContextWithTraceTags(ctx, tagValue(ev.Tags, "traceparent"), tagValue(ev.Tags, "tracestate"))
 	switch ev.Kind {
-	case relay.KindRepositoryState, relay.KindPatch, relay.KindPROpen, relay.KindPRUpdate:
+	case nostr.KindRepositoryState, nostr.KindPatch, nostr.KindGitPullRequest, nostr.KindGitPullRequestUpdate:
 	default:
 		return nil
 	}
@@ -225,7 +225,7 @@ func (r *Runner) handleEvent(ctx context.Context, ev *nostr.Event, coordinate *n
 			return fmt.Errorf("HiveCI mapping does not match admitted repository %s", coordinate)
 		}
 	} else {
-		if ev.Kind == relay.KindRepositoryState {
+		if ev.Kind == nostr.KindRepositoryState {
 			repoID := tagValue(ev.Tags, "d")
 			if repoID == "" {
 				return nil
@@ -238,7 +238,7 @@ func (r *Runner) handleEvent(ctx context.Context, ev *nostr.Event, coordinate *n
 			return err
 		}
 	}
-	if ev.Kind == relay.KindRepositoryState {
+	if ev.Kind == nostr.KindRepositoryState {
 		for _, tip := range branchTips(ev.Tags) {
 			if err := r.runForCommit(ctx, mapping, ev, "push", tip.Branch, tip.Commit); err != nil {
 				return err
@@ -522,7 +522,7 @@ func workflowAuthorAuthorized(mapping store.Mapping, author string) bool {
 	if err := json.Unmarshal([]byte(mapping.AnnouncementEventJSON), &announcement); err != nil {
 		return false
 	}
-	coord := fmt.Sprintf("%d:%s:%s", relay.KindRepositoryAnnouncement, mapping.Pubkey, mapping.RepoID)
+	coord := fmt.Sprintf("%d:%s:%s", nostr.KindRepositoryAnnouncement, mapping.Pubkey, mapping.RepoID)
 	ok, err := nostrauthz.NewResolver([]nostr.Event{announcement}).IsAuthorized(author, coord)
 	return err == nil && ok
 }

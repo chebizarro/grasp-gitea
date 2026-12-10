@@ -13,13 +13,12 @@ import (
 	"fiatjaf.com/nostr"
 	"fiatjaf.com/nostr/nip19"
 
-	"github.com/sharegap/grasp-gitea/internal/relay"
 	appstore "github.com/sharegap/grasp-gitea/internal/store"
 )
 
 func TestUserGraspListKindConstant(t *testing.T) {
-	if relay.KindUserGraspList != 10317 {
-		t.Fatalf("KindUserGraspList: expected 10317, got %d", relay.KindUserGraspList)
+	if nostr.KindUserGraspList != 10317 {
+		t.Fatalf("KindUserGraspList: expected 10317, got %d", nostr.KindUserGraspList)
 	}
 }
 
@@ -75,7 +74,7 @@ func TestHandleUserGraspListEventCachesAndRebroadcastsOwnerSignedEvent(t *testin
 	if cached.LastRepublishedID != first.ID.Hex() {
 		t.Fatalf("LastRepublishedID = %q, want %q", cached.LastRepublishedID, first.ID)
 	}
-	published := tr.savedEventsByKind(relay.KindUserGraspList)
+	published := tr.savedEventsByKind(nostr.KindUserGraspList)
 	if len(published) != 1 {
 		t.Fatalf("published %d user GRASP lists, want 1", len(published))
 	}
@@ -92,7 +91,7 @@ func TestHandleUserGraspListEventCachesAndRebroadcastsOwnerSignedEvent(t *testin
 	if cached.EventID != newer.ID.Hex() || cached.CreatedAt != int64(newer.CreatedAt) || cached.LastRepublishedID != newer.ID.Hex() {
 		t.Fatalf("cached newer event mismatch: %+v", cached)
 	}
-	published = tr.savedEventsByKind(relay.KindUserGraspList)
+	published = tr.savedEventsByKind(nostr.KindUserGraspList)
 	if len(published) != 2 {
 		t.Fatalf("published %d user GRASP lists after newer event, want 2", len(published))
 	}
@@ -109,7 +108,7 @@ func TestHandleUserGraspListEventCachesAndRebroadcastsOwnerSignedEvent(t *testin
 	if cached.EventID != newer.ID.Hex() {
 		t.Fatalf("older event replaced cache: got %q, want %q", cached.EventID, newer.ID.Hex())
 	}
-	if got := len(tr.savedEventsByKind(relay.KindUserGraspList)); got != 2 {
+	if got := len(tr.savedEventsByKind(nostr.KindUserGraspList)); got != 2 {
 		t.Fatalf("older event republished; saved count = %d, want 2", got)
 	}
 }
@@ -137,7 +136,7 @@ func TestHandleUserGraspListEventIgnoresNonOwnerPubkey(t *testing.T) {
 	if _, err := st.GetUserGraspList(ctx, unknownPub); err != sql.ErrNoRows {
 		t.Fatalf("unknown pubkey cache lookup err = %v, want sql.ErrNoRows", err)
 	}
-	if got := len(tr.savedEventsByKind(relay.KindUserGraspList)); got != 0 {
+	if got := len(tr.savedEventsByKind(nostr.KindUserGraspList)); got != 0 {
 		t.Fatalf("unknown pubkey was republished; saved count = %d, want 0", got)
 	}
 }
@@ -182,7 +181,7 @@ func TestHandleUserGraspListEventRejectsInvalidSignature(t *testing.T) {
 	if _, err := st.GetUserGraspList(ctx, ownerPub); err != sql.ErrNoRows {
 		t.Fatalf("invalid event cache lookup err = %v, want sql.ErrNoRows", err)
 	}
-	if got := len(tr.savedEventsByKind(relay.KindUserGraspList)); got != 0 {
+	if got := len(tr.savedEventsByKind(nostr.KindUserGraspList)); got != 0 {
 		t.Fatalf("invalid event was republished; saved count = %d, want 0", got)
 	}
 }
@@ -196,7 +195,7 @@ func signedUserGraspList(t *testing.T, priv string, createdAt int64, graspURL st
 	ev := &nostr.Event{
 		PubKey:    nostr.MustPubKeyFromHex(pub),
 		CreatedAt: nostr.Timestamp(createdAt),
-		Kind:      relay.KindUserGraspList,
+		Kind:      nostr.KindUserGraspList,
 		Tags:      nostr.Tags{{"g", graspURL}},
 		Content:   "owner signed user GRASP list",
 	}

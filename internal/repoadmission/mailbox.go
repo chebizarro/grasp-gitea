@@ -8,7 +8,6 @@ import (
 
 	"fiatjaf.com/nostr"
 	"github.com/sharegap/grasp-gitea/internal/nostrauthz"
-	"github.com/sharegap/grasp-gitea/internal/relay"
 )
 
 const (
@@ -21,7 +20,7 @@ func IsMailboxIdentity(kind nostr.Kind) bool {
 }
 
 func IsMailboxRoot(kind nostr.Kind) bool {
-	return kind == relay.KindIssue || kind == relay.KindPatch || kind == relay.KindPROpen
+	return kind == nostr.KindIssue || kind == nostr.KindPatch || kind == nostr.KindGitPullRequest
 }
 
 func MailboxRepositoryAuthors(announcement nostr.Event) []nostr.PubKey {
@@ -93,7 +92,7 @@ func (p Rules) admitMailboxIdentity(ctx context.Context, in Input) error {
 		return rejected("blocked: proactive identity index unavailable")
 	}
 	eligible := false
-	err := p.WalkVisible(ctx, nostr.Filter{Kinds: []nostr.Kind{relay.KindRepositoryAnnouncement}}, func(ev nostr.Event) bool {
+	err := p.WalkVisible(ctx, nostr.Filter{Kinds: []nostr.Kind{nostr.KindRepositoryAnnouncement}}, func(ev nostr.Event) bool {
 		c := coordinate(ev.PubKey, ev.Tags.GetD())
 		eligible = p.MailboxRepositoryEligible(ctx, c) && slices.Contains(MailboxRepositoryAuthors(ev), in.Event.PubKey)
 		return !eligible
@@ -115,7 +114,7 @@ func (p Rules) admitMailboxIdentity(ctx context.Context, in Input) error {
 }
 
 func IsMailboxThreadCandidate(kind nostr.Kind) bool {
-	return !IsMailboxIdentity(kind) && kind != relay.KindRepositoryAnnouncement && kind != relay.KindRepositoryState && kind != relay.KindUserGraspList
+	return !IsMailboxIdentity(kind) && kind != nostr.KindRepositoryAnnouncement && kind != nostr.KindRepositoryState && kind != nostr.KindUserGraspList
 }
 
 func (p Rules) mailboxAddressParent(ctx context.Context, ref string) (nostr.Event, bool) {

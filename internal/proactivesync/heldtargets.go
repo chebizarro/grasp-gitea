@@ -30,7 +30,7 @@ func addHeldScopes(active map[string]filtersByKey, deferred *scopeDeferral, held
 			continue
 		}
 		ev := target.announcement
-		if ev.Kind != relay.KindRepositoryAnnouncement || ev.Tags.GetD() == "" {
+		if ev.Kind != nostr.KindRepositoryAnnouncement || ev.Tags.GetD() == "" {
 			continue
 		}
 		authors := []nostr.PubKey{ev.PubKey}
@@ -58,7 +58,7 @@ func addHeldScopes(active map[string]filtersByKey, deferred *scopeDeferral, held
 		authors = slices.Compact(authors)
 		for _, endpoint := range slices.Sorted(maps.Keys(peers)) {
 			for chunk := range slices.Chunk(authors, filterChunk) {
-				f := nostr.Filter{Kinds: []nostr.Kind{relay.KindRepositoryState}, Authors: chunk, Tags: nostr.TagMap{"d": {ev.Tags.GetD()}}}
+				f := nostr.Filter{Kinds: []nostr.Kind{nostr.KindRepositoryState}, Authors: chunk, Tags: nostr.TagMap{"d": {ev.Tags.GetD()}}}
 				hash := fingerprint(f)
 				filters := active[endpoint]
 				if _, ok := filters[hash]; ok {

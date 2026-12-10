@@ -13,7 +13,7 @@ import (
 
 	"fiatjaf.com/nostr"
 	"github.com/sharegap/grasp-gitea/internal/loom"
-	"github.com/sharegap/grasp-gitea/internal/relay"
+
 	"github.com/sharegap/grasp-gitea/internal/store"
 )
 
@@ -79,7 +79,7 @@ func TestCISharedClaimAndRecovery(t *testing.T) {
 			r1, s1 := makeRunner(first)
 			r2, s2 := makeRunner(second)
 			tags := nostr.Tags{{"d", mapping.RepoID}, {"p", mapping.Pubkey}, {"refs/heads/main", repo.commit}}
-			ev := signedHiveEvent(t, priv, relay.KindRepositoryState, tags, "")
+			ev := signedHiveEvent(t, priv, nostr.KindRepositoryState, tags, "")
 			ready := make(chan struct{}, 2)
 			start := make(chan struct{})
 			results := make(chan error, 2)
@@ -105,7 +105,7 @@ func TestCISharedClaimAndRecovery(t *testing.T) {
 				t.Fatalf("expected pending then success only from winner: %v, %v", s1.statuses, s2.statuses)
 			}
 
-			ev = signedHiveEvent(t, priv, relay.KindRepositoryState, tags, "replacement fixture")
+			ev = signedHiveEvent(t, priv, nostr.KindRepositoryState, tags, "replacement fixture")
 			ref := localStatusRef(mapping, ev, "push", repo.commit, workflow)
 			coordinate := mapping.Pubkey + ":" + mapping.RepoID
 			recovery := loom.Status{Ref: ref, State: store.LoomStatusError, Source: store.LoomSourceLocalRecovery, Description: "outcome unavailable"}
@@ -172,7 +172,7 @@ func TestSharedPendingFailureReportsTerminalWithoutLaunching(t *testing.T) {
 			st, mapping, priv := newHiveTestStore(t)
 			repo := setupHiveRepo(t, mapping, ".gitea/workflows/ci.yml")
 			act, count := countingAct(t)
-			ev := signedHiveEvent(t, priv, relay.KindRepositoryState, nostr.Tags{
+			ev := signedHiveEvent(t, priv, nostr.KindRepositoryState, nostr.Tags{
 				{"d", mapping.RepoID}, {"p", mapping.Pubkey}, {"refs/heads/main", repo.commit},
 			}, "")
 			r := New(Config{Enabled: true, ActPath: act, TriggerRepos: []string{"*"}}, st, repo.repositoriesDir, nil)

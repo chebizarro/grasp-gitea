@@ -29,7 +29,7 @@ import (
 	"github.com/sharegap/grasp-gitea/internal/nostrstate"
 	"github.com/sharegap/grasp-gitea/internal/nostrverify"
 	"github.com/sharegap/grasp-gitea/internal/refsnostr"
-	"github.com/sharegap/grasp-gitea/internal/relay"
+
 	"github.com/sharegap/grasp-gitea/internal/safefetch"
 	"github.com/sharegap/grasp-gitea/internal/store"
 )
@@ -148,9 +148,9 @@ func (r *Reflector) handle(ctx context.Context, ev *nostr.Event, relayURL string
 	}
 
 	if reflected, err := r.store.GetReflectedEvent(ctx, ev.ID.Hex()); err == nil {
-		if reflected.GiteaIndex > 0 && (reflected.Kind == int(relay.KindIssue) || reflected.Kind == int(relay.KindPROpen)) {
+		if reflected.GiteaIndex > 0 && (reflected.Kind == int(nostr.KindIssue) || reflected.Kind == int(nostr.KindGitPullRequest)) {
 			objectType := "issue"
-			if reflected.Kind == int(relay.KindPROpen) {
+			if reflected.Kind == int(nostr.KindGitPullRequest) {
 				objectType = "pr"
 			}
 			if _, rootErr := r.store.GetThreadRootByEventID(ctx, ev.ID.Hex()); errors.Is(rootErr, sql.ErrNoRows) {
@@ -193,17 +193,17 @@ func (r *Reflector) handle(ctx context.Context, ev *nostr.Event, relayURL string
 
 	success := false
 	switch ev.Kind {
-	case relay.KindIssue:
+	case nostr.KindIssue:
 		success, err = r.reflectIssue(ctx, mapping, ev)
-	case relay.KindNIP22Comment:
+	case nostr.KindComment:
 		success, err = r.reflectComment(ctx, mapping, ev)
-	case relay.KindStatusOpen, relay.KindStatusApplied, relay.KindStatusClosed, relay.KindStatusDraft:
+	case nostr.KindStatusOpen, nostr.KindStatusApplied, nostr.KindStatusClosed, nostr.KindStatusDraft:
 		success, err = r.reflectIssueStatus(ctx, mapping, ev, relayURL)
-	case relay.KindNIP32Label:
+	case nostr.KindLabel:
 		success, err = r.reflectLabel(ctx, mapping, ev)
-	case relay.KindPatch, relay.KindPROpen:
+	case nostr.KindPatch, nostr.KindGitPullRequest:
 		success, err = r.reflectPatch(ctx, mapping, ev)
-	case relay.KindPRUpdate:
+	case nostr.KindGitPullRequestUpdate:
 		success, err = r.reflectPRUpdate(ctx, mapping, ev)
 	}
 	if errors.Is(err, nostrauthz.ErrUnauthorized) {
@@ -224,7 +224,7 @@ func (r *Reflector) handle(ctx context.Context, ev *nostr.Event, relayURL string
 func (r *Reflector) mappingForEvent(ctx context.Context, ev *nostr.Event) (store.Mapping, bool, error) {
 	coord, coordErr := nostrauthz.ParseRepositoryCoordinate(tagValue(ev.Tags, "a"))
 	if coordErr != nil {
-		if ev.Kind != relay.KindNIP22Comment && ev.Kind != relay.KindNIP32Label {
+		if ev.Kind != nostr.KindComment && ev.Kind != nostr.KindLabel {
 			return store.Mapping{}, false, nil
 		}
 		rootID := rootEventID(ev.Tags)
@@ -288,7 +288,7 @@ func (r *Reflector) reflectIssue(ctx context.Context, mapping store.Mapping, ev 
 		GiteaIndex:   index,
 		NostrEventID: ev.ID.Hex(),
 		Pubkey:       ev.PubKey.Hex(),
-		Kind:         int(relay.KindIssue),
+		Kind:         int(nostr.KindIssue),
 	}); err != nil {
 		return false, fmt.Errorf("persist reflected issue thread root: %w", err)
 	}
@@ -343,7 +343,7 @@ func (r *Reflector) reflectIssueStatus(ctx context.Context, mapping store.Mappin
 	if err != nil {
 		return false, fmt.Errorf("lookup reflected status root: %w", err)
 	}
-	if root.GiteaRepoID != mapping.GiteaRepoID || root.GiteaIndex == 0 || root.Kind != int(relay.KindIssue) {
+	if root.GiteaRepoID != mapping.GiteaRepoID || root.GiteaIndex == 0 || root.Kind != int(nostr.KindIssue) {
 		return false, nil
 	}
 
@@ -356,7 +356,7 @@ func (r *Reflector) reflectIssueStatus(ctx context.Context, mapping store.Mappin
 	}
 
 	state := "open"
-	if ev.Kind == relay.KindStatusClosed || ev.Kind == relay.KindStatusApplied {
+	if ev.Kind == nostr.KindStatusClosed || ev.Kind == nostr.KindStatusApplied {
 		state = "closed"
 	}
 	if _, err := r.gitea.SetIssueState(ctx, mapping.Owner, mapping.RepoName, root.GiteaIndex, state); err != nil {
@@ -377,7 +377,7 @@ func (r *Reflector) reflectIssueStatus(ctx context.Context, mapping store.Mappin
 
 func (r *Reflector) issueStatusAuthorized(ctx context.Context, mapping store.Mapping, ev *nostr.Event, rootID, relayURL string) (bool, error) {
 	thread, err := r.store.GetThreadRootByEventID(ctx, rootID)
-	if err == nil && thread.GiteaRepoID == mapping.GiteaRepoID && thread.Kind == int(relay.KindIssue) && thread.Pubkey == ev.PubKey.Hex() {
+	if err == nil && thread.GiteaRepoID == mapping.GiteaRepoID && thread.Kind == int(nostr.KindIssue) && thread.Pubkey == ev.PubKey.Hex() {
 		return true, nil
 	}
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
@@ -395,7 +395,7 @@ func (r *Reflector) issueStatusAuthorized(ctx context.Context, mapping store.Map
 	if err := json.Unmarshal([]byte(mapping.AnnouncementEventJSON), &ownerAnnouncement); err != nil {
 		return false, fmt.Errorf("%w: decode cached owner announcement: %w", nostrauthz.ErrAuthorityUnavailable, err)
 	}
-	coord := fmt.Sprintf("%d:%s:%s", relay.KindRepositoryAnnouncement, mapping.Pubkey, mapping.RepoID)
+	coord := fmt.Sprintf("%d:%s:%s", nostr.KindRepositoryAnnouncement, mapping.Pubkey, mapping.RepoID)
 	pool := []nostr.Event{ownerAnnouncement}
 	authorized, err := nostrauthz.NewResolver(pool).IsAuthorized(ev.PubKey.Hex(), coord)
 	if err != nil {
@@ -464,7 +464,7 @@ func (r *Reflector) reflectLabel(ctx context.Context, mapping store.Mapping, ev 
 		NostrEventID:    ev.ID.Hex(),
 		GiteaRepoID:     mapping.GiteaRepoID,
 		GiteaIndex:      index,
-		Kind:            int(relay.KindNIP32Label),
+		Kind:            int(nostr.KindLabel),
 		EchoFingerprint: echofp.Label(label, remove),
 	}); err != nil {
 		return false, fmt.Errorf("record reflected label: %w", err)
@@ -545,7 +545,7 @@ func (r *Reflector) reflectPatch(ctx context.Context, mapping store.Mapping, ev 
 			}
 			if validSHA.MatchString(tip) {
 				err = setLocalPRHead(ctx, repoPath, branch, tip, false)
-			} else if ev.Kind != relay.KindPatch || !looksLikeFormatPatch(ev.Content) {
+			} else if ev.Kind != nostr.KindPatch || !looksLikeFormatPatch(ev.Content) {
 				return errLocalPRCommit
 			} else {
 				err = applyPatchContentBranch(ctx, repoPath, base, branch, ev.Content)
@@ -560,7 +560,7 @@ func (r *Reflector) reflectPatch(ctx context.Context, mapping store.Mapping, ev 
 			r.logger.Warn("reflector: skipping native pull request", "event", ev.ID.Hex(), "repo_id", mapping.GiteaRepoID, "error", err)
 			return r.recordPatchOnly(ctx, mapping, ev, tip)
 		}
-		if errors.Is(err, errLocalPRCommit) && ev.Kind == relay.KindPatch {
+		if errors.Is(err, errLocalPRCommit) && ev.Kind == nostr.KindPatch {
 			return r.recordPatchOnly(ctx, mapping, ev, tip)
 		}
 		if err != nil || !applied {
@@ -644,7 +644,7 @@ func (r *Reflector) createReflectedPR(ctx context.Context, mapping store.Mapping
 		GiteaRepoID:     mapping.GiteaRepoID,
 		GiteaIndex:      index,
 		HeadBranch:      branch,
-		Kind:            int(relay.KindPROpen),
+		Kind:            int(nostr.KindGitPullRequest),
 		EchoFingerprint: echofp.PROpen(title, body),
 	}); err != nil {
 		return false, fmt.Errorf("record reflected patch PR: %w", err)
@@ -655,7 +655,7 @@ func (r *Reflector) createReflectedPR(ctx context.Context, mapping store.Mapping
 		GiteaIndex:   index,
 		NostrEventID: ev.ID.Hex(),
 		Pubkey:       ev.PubKey.Hex(),
-		Kind:         int(relay.KindPROpen),
+		Kind:         int(nostr.KindGitPullRequest),
 	}); err != nil {
 		return false, fmt.Errorf("persist reflected PR thread root: %w", err)
 	}
@@ -677,7 +677,7 @@ func (r *Reflector) reflectPRUpdate(ctx context.Context, mapping store.Mapping, 
 	if err != nil {
 		return false, fmt.Errorf("lookup reflected PR update root: %w", err)
 	}
-	if root.GiteaRepoID != mapping.GiteaRepoID || root.GiteaIndex == 0 || root.Kind != int(relay.KindPROpen) || root.HeadBranch == "" {
+	if root.GiteaRepoID != mapping.GiteaRepoID || root.GiteaIndex == 0 || root.Kind != int(nostr.KindGitPullRequest) || root.HeadBranch == "" {
 		r.logger.Info("reflector: PR update root does not reference a reflected PR for this repo", "event", ev.ID.Hex(), "root", rootID, "root_repo", root.GiteaRepoID, "root_index", root.GiteaIndex, "root_kind", root.Kind, "head_branch", root.HeadBranch)
 		return false, nil
 	}
@@ -698,7 +698,7 @@ func (r *Reflector) reflectPRUpdate(ctx context.Context, mapping store.Mapping, 
 		if err != nil || !applied {
 			return false, err
 		}
-		_, err = r.store.RecordReflectedEvent(ctx, store.ReflectedEvent{NostrEventID: ev.ID.Hex(), GiteaRepoID: mapping.GiteaRepoID, GiteaIndex: root.GiteaIndex, HeadBranch: root.HeadBranch, Kind: int(relay.KindPRUpdate), EchoFingerprint: echofp.PRUpdate(tip)})
+		_, err = r.store.RecordReflectedEvent(ctx, store.ReflectedEvent{NostrEventID: ev.ID.Hex(), GiteaRepoID: mapping.GiteaRepoID, GiteaIndex: root.GiteaIndex, HeadBranch: root.HeadBranch, Kind: int(nostr.KindGitPullRequestUpdate), EchoFingerprint: echofp.PRUpdate(tip)})
 		return err == nil, err
 	}
 	clones := tagValues(ev.Tags, "clone")
@@ -735,7 +735,7 @@ func (r *Reflector) reflectPRUpdate(ctx context.Context, mapping store.Mapping, 
 			GiteaRepoID:     mapping.GiteaRepoID,
 			GiteaIndex:      root.GiteaIndex,
 			HeadBranch:      root.HeadBranch,
-			Kind:            int(relay.KindPRUpdate),
+			Kind:            int(nostr.KindGitPullRequestUpdate),
 			EchoFingerprint: echofp.PRUpdate(tip),
 		}); err != nil {
 			return false, fmt.Errorf("record reflected PR update: %w", err)
@@ -801,7 +801,7 @@ func (r *Reflector) publishPatchRejection(ctx context.Context, mapping store.Map
 	}
 	aTag := tagValue(ev.Tags, "a")
 	if aTag == "" {
-		aTag = fmt.Sprintf("%d:%s:%s", relay.KindRepositoryAnnouncement, mapping.Pubkey, mapping.RepoID)
+		aTag = fmt.Sprintf("%d:%s:%s", nostr.KindRepositoryAnnouncement, mapping.Pubkey, mapping.RepoID)
 	}
 	payload := map[string]any{
 		"schema_version": "grasp.patch_rejection.v1",
@@ -817,7 +817,7 @@ func (r *Reflector) publishPatchRejection(ctx context.Context, mapping store.Map
 	}
 	rejection := &nostr.Event{
 		CreatedAt: nostr.Now(),
-		Kind:      relay.KindStatusClosed,
+		Kind:      nostr.KindStatusClosed,
 		Tags: nostr.Tags{
 			{"a", aTag},
 			{"e", ev.ID.Hex(), "", "root"},
@@ -1045,16 +1045,16 @@ func looksLikeFormatPatch(content string) bool {
 
 func isCollaborationKind(kind nostr.Kind) bool {
 	switch kind {
-	case relay.KindNIP22Comment,
-		relay.KindPatch,
-		relay.KindPROpen,
-		relay.KindPRUpdate,
-		relay.KindIssue,
-		relay.KindStatusOpen,
-		relay.KindStatusApplied,
-		relay.KindStatusClosed,
-		relay.KindStatusDraft,
-		relay.KindNIP32Label:
+	case nostr.KindComment,
+		nostr.KindPatch,
+		nostr.KindGitPullRequest,
+		nostr.KindGitPullRequestUpdate,
+		nostr.KindIssue,
+		nostr.KindStatusOpen,
+		nostr.KindStatusApplied,
+		nostr.KindStatusClosed,
+		nostr.KindStatusDraft,
+		nostr.KindLabel:
 		return true
 	default:
 		return false

@@ -26,7 +26,7 @@ import (
 	"github.com/coder/websocket/wsjson"
 	"github.com/sharegap/grasp-gitea/internal/config"
 	"github.com/sharegap/grasp-gitea/internal/provisioner"
-	"github.com/sharegap/grasp-gitea/internal/relay"
+
 	"github.com/sharegap/grasp-gitea/internal/repoadmission"
 	"github.com/sharegap/grasp-gitea/internal/store"
 )
@@ -103,7 +103,7 @@ func TestEmbeddedParityOffMatchesMainOKAndNIP11(t *testing.T) {
 	defer old.DisableExpirationManager()
 	old.OnEvent = func(_ context.Context, ev nostr.Event) (bool, string) {
 		switch ev.Kind {
-		case nostr.KindRepositoryAnnouncement, nostr.KindRepositoryState, relay.KindIssue:
+		case nostr.KindRepositoryAnnouncement, nostr.KindRepositoryState, nostr.KindIssue:
 			return false, ""
 		}
 		return true, "only GRASP repository and collaboration events are accepted"
@@ -152,8 +152,8 @@ func TestEmbeddedParityOffMatchesMainOKAndNIP11(t *testing.T) {
 	for _, ev := range []nostr.Event{
 		{Kind: nostr.KindRepositoryAnnouncement, CreatedAt: 100, Tags: nostr.Tags{{"d", "repo"}}},
 		{Kind: nostr.KindRepositoryState, CreatedAt: 101, Tags: nostr.Tags{{"d", "repo"}, {"refs/heads/main", commit}, {"HEAD", "ref: refs/heads/undeclared"}}},
-		{Kind: relay.KindIssue, CreatedAt: 102, Tags: nostr.Tags{{"a", "30617:" + pk.Hex() + ":repo"}}},
-		{Kind: relay.KindUserGraspList, CreatedAt: 103}, {Kind: 5, CreatedAt: 104}, {Kind: 20001, CreatedAt: 105},
+		{Kind: nostr.KindIssue, CreatedAt: 102, Tags: nostr.Tags{{"a", "30617:" + pk.Hex() + ":repo"}}},
+		{Kind: nostr.KindUserGraspList, CreatedAt: 103}, {Kind: 5, CreatedAt: 104}, {Kind: 20001, CreatedAt: 105},
 		{Kind: 62, CreatedAt: 106, Tags: nostr.Tags{{"relay", "ALL_RELAYS"}}},
 	} {
 		if err := ev.Sign(owner); err != nil {
@@ -223,14 +223,14 @@ func TestParityGraspListsReachPublisherOnlyFromAcceptedFeed(t *testing.T) {
 	svc := repoadmission.New(st, raw, rules.Evaluate, nil, repoadmission.WithClock(func() time.Time { return time.Unix(101, 0) }))
 	called := make(chan nostr.ID, 4)
 	handle := func(_ context.Context, ev *nostr.Event, _ string) error { called <- ev.ID; return nil }
-	expired := nostr.Event{Kind: relay.KindUserGraspList, CreatedAt: 100, Tags: nostr.Tags{{"expiration", "101"}}}
+	expired := nostr.Event{Kind: nostr.KindUserGraspList, CreatedAt: 100, Tags: nostr.Tags{{"expiration", "101"}}}
 	if err := expired.Sign([32]byte{31: 1}); err != nil {
 		t.Fatal(err)
 	}
 	if err := svc.IngestSync(ctx, expired, "wss://example.test"); !errors.Is(err, repoadmission.ErrRejected) {
 		t.Fatal(err)
 	}
-	live := nostr.Event{Kind: relay.KindUserGraspList, CreatedAt: 101}
+	live := nostr.Event{Kind: nostr.KindUserGraspList, CreatedAt: 101}
 	if err := live.Sign([32]byte{31: 1}); err != nil {
 		t.Fatal(err)
 	}

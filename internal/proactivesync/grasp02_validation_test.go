@@ -46,25 +46,25 @@ func TestGRASP02LocalValidation(t *testing.T) {
 	recursiveSK := nostr.Generate()
 	repoID := "project"
 	ownerNpub := nip19.EncodeNpub(ownerSK.Public())
-	coord := fmt.Sprintf("%d:%s:%s", relaysub.KindRepositoryAnnouncement, ownerSK.Public().Hex(), repoID)
+	coord := fmt.Sprintf("%d:%s:%s", nostr.KindRepositoryAnnouncement, ownerSK.Public().Hex(), repoID)
 
 	brokenRelay := "ws://127.0.0.1:1"
 	brokenClone := filepath.Join(root, "missing-source.git")
-	ownerAnnouncement := signValidationEvent(t, ownerSK, relaysub.KindRepositoryAnnouncement, nostr.Tags{
+	ownerAnnouncement := signValidationEvent(t, ownerSK, nostr.KindRepositoryAnnouncement, nostr.Tags{
 		{"d", repoID},
 		{"clone", brokenClone},
 		{"clone", source},
 		{"maintainers", maintainerSK.Public().Hex()},
 	})
-	maintainerAnnouncement := signValidationEvent(t, maintainerSK, relaysub.KindRepositoryAnnouncement, nostr.Tags{
+	maintainerAnnouncement := signValidationEvent(t, maintainerSK, nostr.KindRepositoryAnnouncement, nostr.Tags{
 		{"d", repoID},
 		{"maintainers", recursiveSK.Public().Hex()},
 	})
-	historicState := signValidationEvent(t, recursiveSK, relaysub.KindRepositoryState, nostr.Tags{
+	historicState := signValidationEvent(t, recursiveSK, nostr.KindRepositoryState, nostr.Tags{
 		{"d", repoID},
 		{"refs/heads/main", stateSHA},
 	})
-	prEvent := signValidationEvent(t, ownerSK, relaysub.KindPROpen, nostr.Tags{
+	prEvent := signValidationEvent(t, ownerSK, nostr.KindGitPullRequest, nostr.Tags{
 		{"a", coord},
 		{"clone", brokenClone},
 		{"clone", source},
@@ -183,7 +183,7 @@ func TestGRASP02LocalValidation(t *testing.T) {
 
 	liveASHA := commitFile(t, source, "live-a.txt", "relay A live update\n", "relay A live update")
 	fetchObject(t, repoPath, source, liveASHA)
-	liveA := signValidationEvent(t, recursiveSK, relaysub.KindRepositoryState, nostr.Tags{
+	liveA := signValidationEvent(t, recursiveSK, nostr.KindRepositoryState, nostr.Tags{
 		{"d", repoID},
 		{"refs/heads/main", liveASHA},
 	})
@@ -195,7 +195,7 @@ func TestGRASP02LocalValidation(t *testing.T) {
 
 	liveBSHA := commitFile(t, source, "live-b.txt", "relay B live update\n", "relay B live update")
 	fetchObject(t, repoPath, source, liveBSHA)
-	liveB := signValidationEvent(t, recursiveSK, relaysub.KindRepositoryState, nostr.Tags{
+	liveB := signValidationEvent(t, recursiveSK, nostr.KindRepositoryState, nostr.Tags{
 		{"d", repoID},
 		{"refs/heads/main", liveBSHA},
 	})

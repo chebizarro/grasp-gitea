@@ -984,7 +984,7 @@ func TestGRASP02HistoryLiveHydration(t *testing.T) {
 		}
 	}
 	reflected := []string{"refs/heads/grasp-reflected/" + pr.ID.Hex(), "refs/heads/old-custom-pr-head"}
-	if _, e := db.RecordReflectedEvent(ctx, store.ReflectedEvent{NostrEventID: pr.ID.Hex(), GiteaRepoID: mapping.GiteaRepoID, GiteaIndex: 2, HeadBranch: "old-custom-pr-head", Kind: int(relay.KindPROpen)}); e != nil {
+	if _, e := db.RecordReflectedEvent(ctx, store.ReflectedEvent{NostrEventID: pr.ID.Hex(), GiteaRepoID: mapping.GiteaRepoID, GiteaIndex: 2, HeadBranch: "old-custom-pr-head", Kind: int(nostr.KindGitPullRequest)}); e != nil {
 		t.Fatal(e)
 	}
 	for _, ref := range reflected {

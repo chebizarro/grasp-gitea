@@ -10,8 +10,6 @@ import (
 	"time"
 
 	"fiatjaf.com/nostr"
-
-	"github.com/sharegap/grasp-gitea/internal/relay"
 )
 
 type RelayChecker struct {
@@ -47,7 +45,7 @@ func (c *RelayChecker) HasAcceptedPRWithTip(ctx context.Context, eventID, tipSHA
 		found := false
 		for ev := range r.QueryEvents(nostr.Filter{
 			IDs:   []nostr.ID{eid},
-			Kinds: []nostr.Kind{relay.KindPROpen, relay.KindPRUpdate},
+			Kinds: []nostr.Kind{nostr.KindGitPullRequest, nostr.KindGitPullRequestUpdate},
 			Tags: nostr.TagMap{
 				"c": []string{tipSHA},
 			},

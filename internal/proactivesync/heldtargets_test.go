@@ -6,7 +6,6 @@ import (
 	"time"
 
 	"fiatjaf.com/nostr"
-	"github.com/sharegap/grasp-gitea/internal/relay"
 )
 
 func TestHeldPlannerCapsAndExpiry(t *testing.T) {
@@ -20,7 +19,7 @@ func TestHeldPlannerCapsAndExpiry(t *testing.T) {
 	var candidates []heldTarget
 	for i := 0; i < maxActiveRelayPeers+4; i++ {
 		for j := 0; j < maxActiveFiltersPerPeer+4; j++ {
-			ev := nostr.Event{Kind: relay.KindRepositoryAnnouncement, CreatedAt: nostr.Timestamp(now.Unix()), Tags: nostr.Tags{{"d", fmt.Sprintf("repo-%d-%d", i, j)}, {"maintainers", maintainer.PubKey.Hex()}, {"relays", fmt.Sprintf("wss://peer-%02d.test", i)}}}
+			ev := nostr.Event{Kind: nostr.KindRepositoryAnnouncement, CreatedAt: nostr.Timestamp(now.Unix()), Tags: nostr.Tags{{"d", fmt.Sprintf("repo-%d-%d", i, j)}, {"maintainers", maintainer.PubKey.Hex()}, {"relays", fmt.Sprintf("wss://peer-%02d.test", i)}}}
 			if err := ev.Sign(key); err != nil {
 				t.Fatal(err)
 			}
@@ -28,7 +27,7 @@ func TestHeldPlannerCapsAndExpiry(t *testing.T) {
 		}
 	}
 	accepted := "wss://peer-00.test"
-	preserved := nostr.Filter{Kinds: []nostr.Kind{relay.KindIssue}, Tags: nostr.TagMap{"a": {"accepted"}}}
+	preserved := nostr.Filter{Kinds: []nostr.Kind{nostr.KindIssue}, Tags: nostr.TagMap{"a": {"accepted"}}}
 	active := map[string]filtersByKey{accepted: {"accepted": preserved}}
 	var deferrals scopeDeferral
 	next := addHeldScopes(active, &deferrals, candidates, nil, now)
@@ -42,13 +41,13 @@ func TestHeldPlannerCapsAndExpiry(t *testing.T) {
 		}
 		for id, f := range filters {
 			if id == "accepted" {
-				if !f.Matches(nostr.Event{Kind: relay.KindIssue, Tags: nostr.Tags{{"a", "accepted"}}}) {
+				if !f.Matches(nostr.Event{Kind: nostr.KindIssue, Tags: nostr.Tags{{"a", "accepted"}}}) {
 					t.Fatal("held topology replaced accepted scope")
 				}
 				continue
 			}
 			targets++
-			if len(f.Kinds) != 1 || f.Kinds[0] != relay.KindRepositoryState || len(f.Authors) != 2 || len(f.Tags) != 1 || len(f.Tags["d"]) != 1 {
+			if len(f.Kinds) != 1 || f.Kinds[0] != nostr.KindRepositoryState || len(f.Authors) != 2 || len(f.Tags) != 1 || len(f.Tags["d"]) != 1 {
 				t.Fatalf("unscoped held REQ: %s", f.String())
 			}
 		}

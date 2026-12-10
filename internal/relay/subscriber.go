@@ -25,19 +25,19 @@ type Subscriber struct {
 
 func subscriptionFilter() nostr.Filter {
 	return nostr.Filter{Kinds: []nostr.Kind{
-		KindRepositoryAnnouncement,
-		KindRepositoryState,
-		KindUserGraspList,
-		KindNIP22Comment,
-		KindPatch,
-		KindPROpen,
-		KindPRUpdate,
-		KindIssue,
-		KindStatusOpen,
-		KindStatusApplied,
-		KindStatusClosed,
-		KindStatusDraft,
-		KindNIP32Label,
+		nostr.KindRepositoryAnnouncement,
+		nostr.KindRepositoryState,
+		nostr.KindUserGraspList,
+		nostr.KindComment,
+		nostr.KindPatch,
+		nostr.KindGitPullRequest,
+		nostr.KindGitPullRequestUpdate,
+		nostr.KindIssue,
+		nostr.KindStatusOpen,
+		nostr.KindStatusApplied,
+		nostr.KindStatusClosed,
+		nostr.KindStatusDraft,
+		nostr.KindLabel,
 	}}
 }
 

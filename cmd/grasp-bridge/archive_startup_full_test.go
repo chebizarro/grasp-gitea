@@ -25,7 +25,7 @@ import (
 	"github.com/sharegap/grasp-gitea/internal/nostrauthz"
 	"github.com/sharegap/grasp-gitea/internal/policy"
 	"github.com/sharegap/grasp-gitea/internal/provisioner"
-	"github.com/sharegap/grasp-gitea/internal/relay"
+
 	"github.com/sharegap/grasp-gitea/internal/repoadmission"
 	"github.com/sharegap/grasp-gitea/internal/store"
 )
@@ -147,7 +147,7 @@ func TestGRASP05EmbeddedStartupWiresGiteaArchiveTransition(t *testing.T) {
 	if err := handleAcceptedHiveCI(ctx, db, nil, item); err != nil {
 		t.Fatal(err)
 	}
-	old := nostr.Event{Kind: relay.KindIssue, CreatedAt: ev.CreatedAt, Tags: nostr.Tags{{"a", coord.String()}}}
+	old := nostr.Event{Kind: nostr.KindIssue, CreatedAt: ev.CreatedAt, Tags: nostr.Tags{{"a", coord.String()}}}
 	if err := old.Sign([32]byte{31: 8}); err != nil {
 		t.Fatal(err)
 	}

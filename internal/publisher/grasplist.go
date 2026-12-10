@@ -12,7 +12,7 @@ import (
 	"fiatjaf.com/nostr"
 
 	"github.com/sharegap/grasp-gitea/internal/nostrverify"
-	"github.com/sharegap/grasp-gitea/internal/relay"
+
 	"github.com/sharegap/grasp-gitea/internal/store"
 )
 
@@ -20,7 +20,7 @@ import (
 // kind:10317 user GRASP list. The bridge never signs or mutates the event; it
 // only republishes the cached signed event bytes as a Nostr event object.
 func (s *Service) HandleUserGraspListEvent(ctx context.Context, ev *nostr.Event, sourceRelay string) error {
-	if ev == nil || ev.Kind != relay.KindUserGraspList {
+	if ev == nil || ev.Kind != nostr.KindUserGraspList {
 		return nil
 	}
 	if s == nil || s.store == nil {
@@ -92,7 +92,7 @@ func (s *Service) RepublishUserGraspList(ctx context.Context, pubkey string) err
 	if err := json.Unmarshal([]byte(cached.EventJSON), &ev); err != nil {
 		return fmt.Errorf("unmarshal cached user GRASP list: %w", err)
 	}
-	if ev.ID.Hex() != cached.EventID || ev.PubKey.Hex() != cached.Pubkey || ev.Kind != relay.KindUserGraspList {
+	if ev.ID.Hex() != cached.EventID || ev.PubKey.Hex() != cached.Pubkey || ev.Kind != nostr.KindUserGraspList {
 		return fmt.Errorf("cached user GRASP list metadata mismatch for %s", pubkey)
 	}
 	if err := nostrverify.ValidateEventIDAndSignature(&ev); err != nil {

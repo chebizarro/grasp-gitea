@@ -20,7 +20,7 @@ import (
 	"github.com/sharegap/grasp-gitea/internal/nostrauthz"
 	"github.com/sharegap/grasp-gitea/internal/nostrstate"
 	"github.com/sharegap/grasp-gitea/internal/nostrverify"
-	"github.com/sharegap/grasp-gitea/internal/relay"
+
 	"github.com/sharegap/grasp-gitea/internal/safefetch"
 	"github.com/sharegap/grasp-gitea/internal/store"
 )
@@ -475,7 +475,7 @@ func (s *Service) fetchLatestStateEvent(ctx context.Context, mapping store.Mappi
 	// set are authoritative, not only owner-authored state. Query both
 	// announcements (to derive the maintainer set) and state events.
 	filter := nostr.Filter{
-		Kinds: []nostr.Kind{relay.KindRepositoryAnnouncement, relay.KindRepositoryState},
+		Kinds: []nostr.Kind{nostr.KindRepositoryAnnouncement, nostr.KindRepositoryState},
 		Tags:  nostr.TagMap{"d": []string{mapping.RepoID}},
 		Limit: stateQueryLimit,
 	}
@@ -534,7 +534,7 @@ func (s *Service) fetchLatestStateEvent(ctx context.Context, mapping store.Mappi
 func (s *Service) fetchPREvents(ctx context.Context, mapping store.Mapping, relayURLs []string) []*nostr.Event {
 	coord := repoCoordinate(mapping)
 	filter := nostr.Filter{
-		Kinds: []nostr.Kind{relay.KindPROpen, relay.KindPRUpdate},
+		Kinds: []nostr.Kind{nostr.KindGitPullRequest, nostr.KindGitPullRequestUpdate},
 		Tags:  nostr.TagMap{"a": []string{coord}},
 		Limit: prQueryLimit,
 	}
@@ -764,7 +764,7 @@ func cachedAnnouncement(mapping store.Mapping) (*nostr.Event, error) {
 	if err := json.Unmarshal([]byte(mapping.AnnouncementEventJSON), &ev); err != nil {
 		return nil, fmt.Errorf("decode cached announcement event: %w", err)
 	}
-	if ev.Kind != relay.KindRepositoryAnnouncement {
+	if ev.Kind != nostr.KindRepositoryAnnouncement {
 		return nil, nil
 	}
 	if err := nostrverify.ValidateEventIDAndSignature(&ev); err != nil {
@@ -833,7 +833,7 @@ func stateEventMatchesMapping(ev *nostr.Event, mapping store.Mapping) bool {
 	if ev == nil {
 		return false
 	}
-	if ev.Kind != relay.KindRepositoryState && ev.Kind != relay.KindRepositoryAnnouncement {
+	if ev.Kind != nostr.KindRepositoryState && ev.Kind != nostr.KindRepositoryAnnouncement {
 		return false
 	}
 	// Signer authorization happens against the recursive maintainer set in
@@ -842,7 +842,7 @@ func stateEventMatchesMapping(ev *nostr.Event, mapping store.Mapping) bool {
 }
 
 func prEventMatchesRepo(ev *nostr.Event, coord string) bool {
-	if ev == nil || (ev.Kind != relay.KindPROpen && ev.Kind != relay.KindPRUpdate) {
+	if ev == nil || (ev.Kind != nostr.KindGitPullRequest && ev.Kind != nostr.KindGitPullRequestUpdate) {
 		return false
 	}
 	return tagValue(ev.Tags, "a") == coord && tagValue(ev.Tags, "c") != "" && len(tagValues(ev.Tags, "clone")) > 0

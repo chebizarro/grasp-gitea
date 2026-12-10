@@ -10,8 +10,6 @@ import (
 
 	"fiatjaf.com/nostr"
 	"fiatjaf.com/nostr/nip34"
-
-	"github.com/sharegap/grasp-gitea/internal/relay"
 )
 
 // DefaultTTL is the GRASP-01 purgatory retention window.
@@ -22,7 +20,7 @@ const DefaultTTL = 30 * time.Minute
 // Kinds with no git-object references return an empty slice.
 func RequiredSHAs(ev *nostr.Event) []string {
 	switch ev.Kind {
-	case relay.KindRepositoryState:
+	case nostr.KindRepositoryState:
 		state := nip34.ParseRepositoryState(*ev)
 		seen := map[string]struct{}{}
 		var shas []string
@@ -46,7 +44,7 @@ func RequiredSHAs(ev *nostr.Event) []string {
 			add(sha)
 		}
 		return shas
-	case relay.KindPROpen, relay.KindPRUpdate:
+	case nostr.KindGitPullRequest, nostr.KindGitPullRequestUpdate:
 		if tip := ev.Tags.Find("c"); tip != nil && len(tip) >= 2 && tip[1] != "" {
 			return []string{tip[1]}
 		}

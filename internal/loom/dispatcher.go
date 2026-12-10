@@ -322,7 +322,7 @@ func (d *Dispatcher) buildAttempt(ctx context.Context, req DispatchRequest, key,
 	}
 	traceparent, tracestate := telemetry.TraceTags(ctx)
 	runTags := nostr.Tags{
-		{"a", fmt.Sprintf("%d:%s:%s", relay.KindRepositoryAnnouncement, req.OwnerPubkey, req.RepoID)},
+		{"a", fmt.Sprintf("%d:%s:%s", nostr.KindRepositoryAnnouncement, req.OwnerPubkey, req.RepoID)},
 		{"commit", req.CommitSHA}, {"branch", req.Branch}, {"trigger", req.Trigger},
 		{"triggered-by", req.TriggeredBy}, {"workflow", req.WorkflowPath},
 		{"publisher", ephemeral.Public().Hex()}, {"t", "hive-ci"},

@@ -21,8 +21,8 @@ func TestPlanSubscriptionsAcceptedTargets(t *testing.T) {
 	owner := nostr.Generate().Public()
 	coord := (nostrauthz.RepositoryCoordinate{OwnerPubkey: owner.Hex(), RepoID: "project"}).String()
 	peer := "wss://example.org/relay"
-	ann := nostr.Event{Kind: relay.KindRepositoryAnnouncement, PubKey: owner, Tags: nostr.Tags{{"d", "project"}, {"relays", "wss://EXAMPLE.org:443/relay", peer, "wss://self.example/"}}}
-	anchor := nostr.Event{Kind: relay.KindIssue, Tags: nostr.Tags{{"relays", "wss://not-an-accepted-target.example/"}}}
+	ann := nostr.Event{Kind: nostr.KindRepositoryAnnouncement, PubKey: owner, Tags: nostr.Tags{{"d", "project"}, {"relays", "wss://EXAMPLE.org:443/relay", peer, "wss://self.example/"}}}
+	anchor := nostr.Event{Kind: nostr.KindIssue, Tags: nostr.Tags{{"relays", "wss://not-an-accepted-target.example/"}}}
 	index := map[string]acceptedTarget{"announcement": {ann, coord}, "anchor": {anchor, coord}}
 	plans := planSubscriptions(index, map[string]bool{"wss://self.example/": true})
 	filters := plans[peer]
@@ -37,7 +37,7 @@ func TestPlanSubscriptionsAcceptedTargets(t *testing.T) {
 	foundThread, foundState := false, false
 	for _, f := range filters {
 		foundThread = foundThread || slices.Contains(f.Tags["E"], "anchor")
-		foundState = foundState || slices.Contains(f.Kinds, relay.KindRepositoryState) && slices.Contains(f.Tags["d"], "project") && slices.Contains(f.Authors, owner)
+		foundState = foundState || slices.Contains(f.Kinds, nostr.KindRepositoryState) && slices.Contains(f.Tags["d"], "project") && slices.Contains(f.Authors, owner)
 	}
 	if !foundThread || !foundState {
 		t.Fatal("missing state or accepted thread relationship")
@@ -152,8 +152,8 @@ func TestPlannerReconnectPacingDrivenClock(t *testing.T) {
 }
 
 func TestFilterFingerprintStableAcrossValueOrder(t *testing.T) {
-	a := nostr.Filter{Kinds: []nostr.Kind{relay.KindIssue, relay.KindPROpen}, Tags: nostr.TagMap{"q": {"a", "b"}}}
-	b := nostr.Filter{Kinds: []nostr.Kind{relay.KindPROpen, relay.KindIssue}, Tags: nostr.TagMap{"q": {"b", "a"}}}
+	a := nostr.Filter{Kinds: []nostr.Kind{nostr.KindIssue, nostr.KindGitPullRequest}, Tags: nostr.TagMap{"q": {"a", "b"}}}
+	b := nostr.Filter{Kinds: []nostr.Kind{nostr.KindGitPullRequest, nostr.KindIssue}, Tags: nostr.TagMap{"q": {"b", "a"}}}
 	if fingerprint(a) != fingerprint(b) || strings.TrimSpace(fingerprint(a)) == "" {
 		t.Fatal("unstable fingerprint")
 	}
@@ -166,7 +166,7 @@ func TestPlannerCapsPeersAndWorkersWithoutDroppingDeferredCount(t *testing.T) {
 		for j := 0; j < maxActiveFiltersPerPeer+5; j++ {
 			scopes[fmt.Sprintf("anchor-%03d", j)] = nostr.Filter{Kinds: anchorKinds, Tags: nostr.TagMap{"e": {fmt.Sprint(j)}}}
 		}
-		scopes["owner"] = nostr.Filter{Kinds: []nostr.Kind{relay.KindRepositoryState}, Authors: []nostr.PubKey{{1}}}
+		scopes["owner"] = nostr.Filter{Kinds: []nostr.Kind{nostr.KindRepositoryState}, Authors: []nostr.PubKey{{1}}}
 		plan[fmt.Sprintf("wss://peer-%03d.example/", i)] = scopes
 	}
 	active, deferred := admitScopes(plan)

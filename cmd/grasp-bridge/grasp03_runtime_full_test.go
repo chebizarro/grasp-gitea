@@ -152,7 +152,7 @@ func TestGRASP03RuntimeReadinessAndSharedRelayRefusal(t *testing.T) {
 						t.Error("mailbox requested live capacity before repository subscriptions")
 					}
 					mailboxREQ <- request{id, ws}
-				} else if f.LimitZero && slices.Contains(f.Kinds, relay.KindNIP22Comment) && slices.Contains(f.Tags["a"], repo) {
+				} else if f.LimitZero && slices.Contains(f.Kinds, nostr.KindComment) && slices.Contains(f.Tags["a"], repo) {
 					repoLiveSeen = true
 					repoREQ <- request{id, ws}
 				}
@@ -181,9 +181,9 @@ func TestGRASP03RuntimeReadinessAndSharedRelayRefusal(t *testing.T) {
 		t.Fatal(err)
 	}
 	cfg.RelayURLs = []string{fixtureURL}
-	root := sign(author, relay.KindIssue, 101, nostr.Tag{"a", repo})
+	root := sign(author, nostr.KindIssue, 101, nostr.Tag{"a", repo})
 	for _, event := range []nostr.Event{
-		sign(owner, relay.KindRepositoryAnnouncement, 100, nostr.Tag{"d", "repo"}, nostr.Tag{"relays", fixtureURL}),
+		sign(owner, nostr.KindRepositoryAnnouncement, 100, nostr.Tag{"d", "repo"}, nostr.Tag{"relays", fixtureURL}),
 		root, sign(author, repoadmission.KindMailboxRelays, 102, nostr.Tag{"r", fixtureURL, "read"}),
 	} {
 		if ok, err := admission.Submit(ctx, repoadmission.Input{Event: event}); err != nil || !ok {
@@ -234,7 +234,7 @@ func TestGRASP03RuntimeReadinessAndSharedRelayRefusal(t *testing.T) {
 	}
 	assertNIP11("GRASP-01", "GRASP-02")
 	// Same connection and same repository REQ still deliver after refusal.
-	fresh := sign(author, relay.KindNIP22Comment, 103, nostr.Tag{"a", repo})
+	fresh := sign(author, nostr.KindComment, 103, nostr.Tag{"a", repo})
 	if err = write(repository.ws, "EVENT", repository.id, fresh); err != nil {
 		t.Fatal(err)
 	}

@@ -19,7 +19,7 @@ import (
 	"fiatjaf.com/nostr/eventstore/lmdb"
 	"github.com/sharegap/grasp-gitea/internal/gitea"
 	"github.com/sharegap/grasp-gitea/internal/nostrauthz"
-	"github.com/sharegap/grasp-gitea/internal/relay"
+
 	"github.com/sharegap/grasp-gitea/internal/repoadmission"
 	"github.com/sharegap/grasp-gitea/internal/store"
 )
@@ -54,7 +54,7 @@ func testNativePullFeed(t *testing.T, compareFailure bool) {
 		coord, err := nostrauthz.ParseRepositoryCoordinate(tagValue(in.Event.Tags, "a"))
 		return repoadmission.Decision{Coordinate: coord}, err
 	}, nil)
-	pr := signedEvent(t, nostr.Generate().Hex(), relay.KindPROpen, nostr.Tags{{"a", addr}, {"c", repo.tip}}, "pull request")
+	pr := signedEvent(t, nostr.Generate().Hex(), nostr.KindGitPullRequest, nostr.Tags{{"a", addr}, {"c", repo.tip}}, "pull request")
 	var posts atomic.Int32
 	forge := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
@@ -88,7 +88,7 @@ func testNativePullFeed(t *testing.T, compareFailure bool) {
 	defer forge.Close()
 	r := New(db, gitea.NewClient(forge.URL, "tok"), repo.repositoriesDir, nil)
 	r.SetParityGitGate(admission.WithCurrentReflection)
-	issue := signedEvent(t, other.Hex(), relay.KindIssue, nostr.Tags{{"a", "30617:" + second.Pubkey + ":" + second.RepoID}, {"subject", "independent"}}, "work")
+	issue := signedEvent(t, other.Hex(), nostr.KindIssue, nostr.Tags{{"a", "30617:" + second.Pubkey + ":" + second.RepoID}, {"subject", "independent"}}, "work")
 	for _, event := range []*nostr.Event{pr, issue} {
 		if accepted, err := admission.Submit(ctx, repoadmission.Input{Event: *event}); err != nil || !accepted {
 			t.Fatalf("admit %d %v: %v", event.Kind, accepted, err)

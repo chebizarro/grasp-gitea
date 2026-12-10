@@ -11,7 +11,6 @@ import (
 
 	"fiatjaf.com/nostr"
 
-	"github.com/sharegap/grasp-gitea/internal/relay"
 	"github.com/sharegap/grasp-gitea/internal/store"
 )
 
@@ -122,7 +121,7 @@ func TestReaperKeepsExpiredRefWithMatchingPR(t *testing.T) {
 func TestFetchEventForTipRejectsDifferingTipForPatchEvent(t *testing.T) {
 	ev := &nostr.Event{
 		ID:   nostr.MustIDFromHex(testEventID),
-		Kind: relay.KindPatch,
+		Kind: nostr.KindPatch,
 		Tags: nostr.Tags{{"c", "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}},
 	}
 	_, err := FetchEventForTip(context.Background(), fakeFetcher{ev: ev}, testEventID, testTipSHA)
