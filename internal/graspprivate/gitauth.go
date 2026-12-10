@@ -15,7 +15,6 @@ import (
 	"github.com/sharegap/grasp-gitea/internal/relay"
 )
 
-const gitKind nostr.Kind = 27235
 const gitWindow = 60
 
 func repositoryPath(npub, id string) (string, bool) {
@@ -60,7 +59,7 @@ func (m *Members) AuthenticateGit(r *http.Request, origin, npub, id string) bool
 		return false
 	}
 	var ev nostr.Event
-	if json.Unmarshal(raw, &ev) != nil || ev.Kind != gitKind || ev.Content != "" || !current(ev.CreatedAt, time.Now(), gitWindow) || !m.Contains(ev.PubKey) {
+	if json.Unmarshal(raw, &ev) != nil || ev.Kind != nostr.KindHTTPAuth || ev.Content != "" || !current(ev.CreatedAt, time.Now(), gitWindow) || !m.Contains(ev.PubKey) {
 		return false
 	}
 	u, urlOK := uniqueTag(ev.Tags, "u")
@@ -100,7 +99,7 @@ func (t GitTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	if !ok {
 		return nil, errors.New("not a canonical private Git endpoint")
 	}
-	ev := nostr.Event{Kind: gitKind, CreatedAt: nostr.Now(), Tags: nostr.Tags{{"u", origin + path}, {"method", "GET"}}}
+	ev := nostr.Event{Kind: nostr.KindHTTPAuth, CreatedAt: nostr.Now(), Tags: nostr.Tags{{"u", origin + path}, {"method", "GET"}}}
 	if err := t.Sign(&ev); err != nil {
 		return nil, err
 	}

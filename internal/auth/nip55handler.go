@@ -91,7 +91,7 @@ func (h *NIP55Handler) handleChallenge(w http.ResponseWriter, r *http.Request) {
 	// Build a complete unsigned NIP-98 event template for the Android signer.
 	// The signer fills pubkey/id/sig and returns the signed event to callbackURL.
 	payloadJSON, err := json.Marshal(map[string]any{
-		"kind":       27235,
+		"kind":       nostr.KindHTTPAuth,
 		"created_at": time.Now().UTC().Unix(),
 		"tags": [][]string{
 			{"u", challenge.URL},

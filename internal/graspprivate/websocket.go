@@ -55,7 +55,7 @@ func writeFrame(ctx context.Context, ws *websocket.Conn, args ...any) error {
 
 func authEvent(raw json.RawMessage, endpoint, challenge string) (nostr.Event, bool) {
 	var ev nostr.Event
-	if json.Unmarshal(raw, &ev) != nil || ev.Kind != 22242 || ev.Content != "" || !current(ev.CreatedAt, time.Now(), 600) {
+	if json.Unmarshal(raw, &ev) != nil || ev.Kind != nostr.KindClientAuthentication || ev.Content != "" || !current(ev.CreatedAt, time.Now(), 600) {
 		return ev, false
 	}
 	r, ok := uniqueTag(ev.Tags, "relay")
