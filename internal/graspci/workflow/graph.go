@@ -2,28 +2,12 @@ package workflow
 
 import (
 	"fmt"
-	"maps"
 	"slices"
 	"strings"
 )
 
 const maxWorkflows = 64
 const maxEdges = 8192
-
-type JobKey struct{ Workflow, Job string }
-type Edge struct {
-	Consumer, Prerequisite JobKey
-	Name, Step             string
-}
-
-type Graph struct {
-	Jobs  map[JobKey]*Job
-	Edges []Edge
-	// Dependants indexes outgoing edges by prerequisite. Job readiness never
-	// requires a new Git read or reparsing a workflow.
-	Dependants map[JobKey][]Edge
-	Roots      []JobKey
-}
 
 func SplitNeed(ref string) (alias, job, step string, err error) {
 	path, step, hasStep := strings.Cut(ref, "#")
@@ -39,37 +23,6 @@ func SplitNeed(ref string) (alias, job, step string, err error) {
 		err = fmt.Errorf("invalid job dependency %q", ref)
 	}
 	return
-}
-
-// BuildGraph binds workflow filenames within a single selected workflow root.
-func BuildGraph(workflows map[string]*Workflow) (*Graph, error) {
-	if err := validateGraph(workflows, true); err != nil {
-		return nil, err
-	}
-	g := &Graph{Jobs: map[JobKey]*Job{}, Dependants: map[JobKey][]Edge{}}
-	for _, filename := range slices.Sorted(maps.Keys(workflows)) {
-		w := workflows[filename]
-		for _, id := range slices.Sorted(maps.Keys(w.Jobs)) {
-			job := w.Jobs[id]
-			key := JobKey{filename, id}
-			g.Jobs[key] = job
-			if len(job.Needs) == 0 && len(w.NeedsWorkflows) == 0 {
-				g.Roots = append(g.Roots, key)
-			}
-			for _, ref := range job.Needs {
-				alias, dependency, step, _ := SplitNeed(ref)
-				file := filename
-				if alias != "" {
-					file = w.NeedsWorkflows[alias].File
-				}
-				upstream := JobKey{file, dependency}
-				edge := Edge{key, upstream, ref, step}
-				g.Edges = append(g.Edges, edge)
-				g.Dependants[upstream] = append(g.Dependants[upstream], edge)
-			}
-		}
-	}
-	return g, nil
 }
 
 func validateGraph(workflows map[string]*Workflow, cross bool) error {
