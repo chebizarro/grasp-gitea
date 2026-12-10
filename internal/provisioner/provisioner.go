@@ -238,7 +238,7 @@ func (s *Service) handleAnnouncement(ctx context.Context, ev *nostr.Event, relay
 
 	npub := nip19.EncodeNpub(ev.PubKey)
 
-	repoID := getTagValue(ev.Tags, "d")
+	repoID := ev.Tags.GetD()
 	if repoID == "" {
 		metrics.IncAnnouncementRejected()
 		return fmt.Errorf("missing d tag for announcement %s", ev.ID)
@@ -246,7 +246,9 @@ func (s *Service) handleAnnouncement(ctx context.Context, ev *nostr.Event, relay
 
 	var cloneURL string
 	if admittedNonListed {
-		cloneURL = getTagValue(ev.Tags, "clone")
+		if tag := ev.Tags.Find("clone"); tag != nil {
+			cloneURL = tag[1]
+		}
 	} else {
 		var ok bool
 		cloneURL, ok = findCloneForService(ev.Tags, s.cfg.GraspPublicURL, s.cfg.ClonePrefix, npub, repoID)
@@ -565,7 +567,7 @@ func (s *Service) CacheAnnouncementEvent(ctx context.Context, ev *nostr.Event) e
 		return nil
 	}
 	npub := nip19.EncodeNpub(ev.PubKey)
-	repoID := getTagValue(ev.Tags, "d")
+	repoID := ev.Tags.GetD()
 	if repoID == "" {
 		return nil
 	}
@@ -778,14 +780,6 @@ func (s *Service) authorizeLinkedTenantMember(ctx context.Context, pubkey string
 		return "", false
 	}
 	return link.GiteaUser, true
-}
-
-func getTagValue(tags nostr.Tags, key string) string {
-	v := tags.Find(key)
-	if v == nil || len(v) < 2 {
-		return ""
-	}
-	return v[1]
 }
 
 // serviceRelayURL returns the relay URL announcements must advertise: the
