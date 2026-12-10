@@ -791,10 +791,8 @@ func (w *NixWorker) renewLease(ctx context.Context, lease store.ParityCILease) (
 }
 
 func tagValue(event nostr.Event, name string) string {
-	for _, tag := range event.Tags {
-		if len(tag) >= 2 && tag[0] == name {
-			return tag[1]
-		}
+	if tag := event.Tags.Find(name); tag != nil {
+		return tag[1]
 	}
 	return ""
 }
