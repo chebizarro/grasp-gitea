@@ -126,23 +126,10 @@ func (r *Resolver) Resolve(repoCoord string) (Authority, error) {
 		return Authority{}, fmt.Errorf("%w: %v", ErrAuthorityUnavailable, err)
 	}
 	members := make(map[string]struct{}, len(maintainers))
-	out := make([]string, 0, len(maintainers))
 	for _, maintainer := range maintainers {
-		pk, err := nostr.PubKeyFromHex(maintainer)
-		if err != nil {
-			continue
-		}
-		canonical := pk.Hex()
-		if _, exists := members[canonical]; exists {
-			continue
-		}
-		members[canonical] = struct{}{}
-		out = append(out, canonical)
+		members[maintainer] = struct{}{}
 	}
-	if _, ok := members[coord.OwnerPubkey]; !ok {
-		return Authority{}, fmt.Errorf("%w: owner is absent", ErrAuthorityUnavailable)
-	}
-	return Authority{Coordinate: coord, Maintainers: out, members: members}, nil
+	return Authority{Coordinate: coord, Maintainers: maintainers, members: members}, nil
 }
 
 // IsAuthorized resolves repoCoord and reports whether pubkey belongs to its
