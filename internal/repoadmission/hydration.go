@@ -441,7 +441,7 @@ func (s *Service) CurrentGitDemand(ctx context.Context, a store.AdmissionRecord)
 	}
 	if s.hydration && ev.Kind == nostr.KindRepositoryState {
 		if _, _, err := nostrstate.ParseParitySignedRefs(ev); err != nil {
-			if inertState(ev) {
+			if _, _, err := nostrstate.ParseHoldableParitySignedRefs(ev); err == nil {
 				return GitDemand{}, ErrInertState
 			}
 			return GitDemand{}, rejected("state does not name usable full object IDs")
