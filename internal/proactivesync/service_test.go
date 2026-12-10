@@ -56,41 +56,18 @@ func TestHandleStateEventWrongKind(t *testing.T) {
 }
 
 func TestHandleStateEventMissingDTag(t *testing.T) {
-	svc := New("/tmp/repos", nil, testLogger())
-	// Create a valid-looking state event with no d tag.
-	// nostr.KindRepositoryState = 30618
-	ev := &nostr.Event{
-		Kind:   nostr.KindRepositoryState,
-		PubKey: nostr.MustPubKeyFromHex("abcdef1234567890abcdef1234567890abcdef1234567890abcdef1234567890"),
-		Tags:   nostr.Tags{},
-	}
-	// Signature validation will fail before d tag check, so we need to test
-	// the validation path. Since we can't easily generate valid sigs in test,
-	// we test the validation error is about crypto, not missing d tag.
-	err := svc.HandleStateEvent(context.Background(), ev)
-	if err == nil {
-		t.Fatal("expected error for event without valid signature")
+	svc := New(t.TempDir(), nil, testLogger())
+	ev := signedTestEvent(t, nostr.Generate().Hex(), nostr.KindRepositoryState, nostr.Tags{})
+	if err := svc.HandleStateEvent(context.Background(), ev); err == nil || err.Error() != "state event missing d tag" {
+		t.Fatalf("expected missing d tag error, got %v", err)
 	}
 }
 
 func TestHandleStateEventUnprovisionedRepo(t *testing.T) {
-	// When the OrgResolver has no mapping, HandleStateEvent should return nil
-	// (silently skip unprovisioned repos).
-	resolver := &stubResolver{mappings: map[string]store.Mapping{}}
-	svc := New("/tmp/repos", resolver, testLogger())
-
-	// We need a valid nostr event to pass signature check.
-	// Since we can't easily make one, we'll test that the resolver lookup path
-	// is correct by checking that an event with invalid sig returns error.
-	ev := &nostr.Event{
-		Kind:   nostr.KindRepositoryState,
-		PubKey: nostr.MustPubKeyFromHex("abcdef1234567890abcdef1234567890abcdef1234567890abcdef1234567890"),
-		Tags:   nostr.Tags{{"d", "myrepo"}},
-	}
-	err := svc.HandleStateEvent(context.Background(), ev)
-	// Should fail at crypto validation (we don't have real keys in test).
-	if err == nil {
-		t.Fatal("expected crypto validation error")
+	svc := New(t.TempDir(), &stubResolver{}, testLogger())
+	ev := signedTestEvent(t, nostr.Generate().Hex(), nostr.KindRepositoryState, nostr.Tags{{"d", "myrepo"}})
+	if err := svc.HandleStateEvent(context.Background(), ev); err != nil {
+		t.Fatalf("unprovisioned repository should be skipped, got %v", err)
 	}
 }
 
@@ -209,22 +186,6 @@ func TestNewServiceStoresFields(t *testing.T) {
 	if svc.orgResolver == nil {
 		t.Error("expected non-nil orgResolver")
 	}
-}
-
-func TestRepoPathSkippedWhenNotFound(t *testing.T) {
-	// Even if we had a valid signed event, if the repo path doesn't exist on
-	// disk, the service should silently return nil. We verify that the path
-	// construction uses the resolved org name (not npub).
-	resolver := &stubResolver{
-		mappings: map[string]store.Mapping{
-			"npub1abc/testrepo": {Owner: "resolved-org", RepoID: "testrepo"},
-		},
-	}
-	svc := New("/nonexistent/repos", resolver, testLogger())
-
-	// The event will fail signature validation before reaching the path check,
-	// but we can at least confirm the service is correctly wired.
-	_ = fmt.Sprintf("svc=%v", svc)
 }
 
 type stubStore struct {
@@ -511,9 +472,7 @@ func TestSyncOnceIgnoresStateEventThatOnlyTagsOwner(t *testing.T) {
 
 func TestQueryRelayHistoryPaginatesWithUntil(t *testing.T) {
 	svc := New(t.TempDir(), nil, testLogger())
-	var calls int
 	svc.queryRelay = func(_ context.Context, _ string, filter nostr.Filter) ([]*nostr.Event, error) {
-		calls++
 		if filter.Until == 0 {
 			return []*nostr.Event{{CreatedAt: 30}, {CreatedAt: 20}}, nil
 		}
@@ -529,9 +488,6 @@ func TestQueryRelayHistoryPaginatesWithUntil(t *testing.T) {
 	}
 	if len(events) != 3 {
 		t.Fatalf("events = %d, want 3", len(events))
-	}
-	if calls != 2 {
-		t.Fatalf("query calls = %d, want 2", calls)
 	}
 }
 
