@@ -147,13 +147,14 @@ func (h *NIP55Handler) handleCallback(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// 3. Extract and validate the nonce.
-	nonce := tagValue(ev.Tags, "nonce")
-	if nonce == "" {
+	nonceTag := ev.Tags.Find("nonce")
+	if nonceTag == nil || nonceTag[1] == "" {
 		metrics.IncNIP55VerifyFailure()
 		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "missing nonce tag"})
 		return
 	}
 
+	nonce := nonceTag[1]
 	challenge, err := h.authService.ValidateChallenge(r.Context(), nonce)
 	if err != nil {
 		metrics.IncNIP55VerifyFailure()

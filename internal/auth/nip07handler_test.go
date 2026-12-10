@@ -408,20 +408,3 @@ func TestVerifyEndpointInvalidJSON(t *testing.T) {
 		t.Errorf("expected 400, got %d", resp.StatusCode)
 	}
 }
-
-func TestTagValue(t *testing.T) {
-	tags := nostr.Tags{
-		{"u", "https://example.com"},
-		{"method", "POST"},
-		{"nonce", "abc123"},
-	}
-	if got := tagValue(tags, "u"); got != "https://example.com" {
-		t.Errorf("tagValue('u'): got %q", got)
-	}
-	if got := tagValue(tags, "nonce"); got != "abc123" {
-		t.Errorf("tagValue('nonce'): got %q", got)
-	}
-	if got := tagValue(tags, "missing"); got != "" {
-		t.Errorf("tagValue('missing'): got %q", got)
-	}
-}

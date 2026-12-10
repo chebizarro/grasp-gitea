@@ -104,13 +104,14 @@ func (h *NIP07Handler) handleVerify(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// 3. Extract and validate the nonce.
-	nonce := tagValue(ev.Tags, "nonce")
-	if nonce == "" {
+	nonceTag := ev.Tags.Find("nonce")
+	if nonceTag == nil || nonceTag[1] == "" {
 		metrics.IncAuthVerifyFailure()
 		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "missing nonce tag"})
 		return
 	}
 
+	nonce := nonceTag[1]
 	challenge, err := h.authService.ValidateChallenge(r.Context(), nonce)
 	if err != nil {
 		// ValidateChallenge already increments replay metric if needed.
@@ -174,14 +175,4 @@ type verifyResponse struct {
 	RedirectURI      string           `json:"redirect_uri,omitempty"`
 	HandoffURL       string           `json:"handoff_url"`
 	HandoffExpiresAt time.Time        `json:"handoff_expires_at"`
-}
-
-// tagValue returns the first value for a tag key, or "" if not found.
-func tagValue(tags nostr.Tags, key string) string {
-	for _, tag := range tags {
-		if len(tag) >= 2 && tag[0] == key {
-			return tag[1]
-		}
-	}
-	return ""
 }
