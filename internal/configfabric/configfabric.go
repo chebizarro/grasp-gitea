@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -113,7 +114,7 @@ func (m *Manager) validate(ev *nostr.Event) (candidate, error) {
 	if err := nostrverify.ValidateEventIDAndSignature(ev); err != nil {
 		return c, fmt.Errorf("invalid event signature: %w", err)
 	}
-	if !contains(m.store.Current().ConfigTrustedAuthors, c.author) {
+	if !slices.Contains(m.store.Current().ConfigTrustedAuthors, c.author) {
 		return c, errors.New("author is not trusted")
 	}
 
@@ -141,7 +142,7 @@ func (m *Manager) validate(ev *nostr.Event) (candidate, error) {
 		return c, errors.New("wrong target service d-tag")
 	}
 	c.policyName = strings.TrimPrefix(c.dTag, prefix)
-	if !contains(policy.SupportedDesiredPolicies(), c.policyName) {
+	if !slices.Contains(policy.SupportedDesiredPolicies(), c.policyName) {
 		return c, fmt.Errorf("unsupported policy %q", c.policyName)
 	}
 	if serviceTag != serviceID {
@@ -216,15 +217,6 @@ func exactlyOne(tags nostr.Tags, name string) (string, error) {
 		return "", fmt.Errorf("event must contain exactly one %s tag", name)
 	}
 	return value, nil
-}
-
-func contains(values []string, target string) bool {
-	for _, value := range values {
-		if value == target {
-			return true
-		}
-	}
-	return false
 }
 
 func safeReason(err error) string {
