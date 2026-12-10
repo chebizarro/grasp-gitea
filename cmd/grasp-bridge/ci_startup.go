@@ -977,15 +977,7 @@ func ciNixPRThread(ctx context.Context, a *repoadmission.Service, coordinate, ro
 	if root.ID != rootKey || parent.ID != parentKey || root.PubKey != parent.PubKey {
 		return nil, "", "", nil
 	}
-	matches := func(ev nostr.Event) bool {
-		for _, tag := range ev.Tags {
-			if len(tag) > 1 && tag[0] == "a" && tag[1] == coordinate {
-				return true
-			}
-		}
-		return false
-	}
-	if !matches(root) {
+	if !ciNixContains(root, "a", coordinate) {
 		return nil, "", "", nil
 	}
 	if rootKey != parentKey {
