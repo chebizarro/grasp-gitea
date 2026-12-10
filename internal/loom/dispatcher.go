@@ -444,7 +444,7 @@ func (d *Dispatcher) publishAttempt(ctx context.Context, job store.LoomJob) erro
 		return nil
 	}
 	publishErr := errors.Join(errRun, errRequest)
-	next := time.Now().UTC().Add(dispatchRetryBackoff(job.DispatchAttempts))
+	next := time.Now().UTC().Add(StatusRetryBackoff(job.DispatchAttempts))
 	if err := d.store.MarkLoomDispatchRetry(ctx, job.WorkflowRunID, next, publishErr.Error()); err != nil {
 		return errors.Join(publishErr, err)
 	}
@@ -520,7 +520,7 @@ func (d *Dispatcher) publishCancellation(ctx context.Context, job store.LoomJob)
 		return fmt.Errorf("persisted Loom cancellation is invalid: %w", err)
 	}
 	if err := d.publish(ctx, &ev); err != nil {
-		next := time.Now().UTC().Add(dispatchRetryBackoff(job.CancelAttempts))
+		next := time.Now().UTC().Add(StatusRetryBackoff(job.CancelAttempts))
 		if markErr := d.store.MarkLoomCancellationRetry(ctx, job.WorkflowRunID, next, err.Error()); markErr != nil {
 			return errors.Join(err, markErr)
 		}
@@ -657,18 +657,4 @@ func buildWorkerCommand(template string, req DispatchRequest) (string, []string,
 		return "", nil, fmt.Errorf("LOOM_JOB_CMD_TEMPLATE has empty executable")
 	}
 	return words[0], words[1:], nil
-}
-
-func dispatchRetryBackoff(attempts int) time.Duration {
-	if attempts < 0 {
-		attempts = 0
-	}
-	d := defaultDispatchRetry
-	for i := 0; i < attempts && d < 5*time.Minute; i++ {
-		d *= 2
-	}
-	if d > 5*time.Minute {
-		return 5 * time.Minute
-	}
-	return d
 }
