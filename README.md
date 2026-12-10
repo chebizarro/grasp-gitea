@@ -19,9 +19,9 @@ first.
 
 ## Status: what is and is not verified
 
-The record is [`docs/reviews/parity-release-evidence.md`](docs/reviews/parity-release-evidence.md)
-together with sections 2.4 and 2.5 of
-[`docs/plans/ngit-grasp-ci-parity-2026-12-03.md`](docs/plans/ngit-grasp-ci-parity-2026-12-03.md).
+See the [parity release evidence](docs/reviews/parity-release-evidence.md)
+for qualification and the [parity deployment guide](docs/deploy/grasp-parity.md)
+for operating limits.
 
 - `grasp-audit` passes 72 of 74 checks with GRASP-02, GRASP-06 and lifecycle
   on. `close_subscription` fails; one GRASP-06 check is not applicable. The

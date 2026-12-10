@@ -1,5 +1,13 @@
 # W13 release evidence — parity gate not met
 
+## Release criteria
+
+- Require exit 0 with no skipped required checks from the isolated, all-spec audit against a disposable public URL. The audit covers GRASP-01 and GRASP-06 only; qualify GRASP-02, 03, 05, 08, lifecycle and Blossom separately before advertising each profile.
+- Use pinned, unmodified ngit for init, clone, signed push, both PR arrival orders, and CI status by commit and PR root, with matching native Gitea status.
+- Compare the same Nix commit on both coordinators against the same real providers and execution policy (their defaults differ). Exercise kind 9843 under `request-required` and compare selection, binding, conclusions, per-job outcomes and evidence; IDs, signatures, timing and relay hints need not match.
+- Verify the GRASP act locations alongside legacy roots, including empty canonical roots, collisions and symlink refusal.
+- The owner's resolution for the remaining `close_subscription` audit failure is to ask the audit author to test CLOSE with a non-ID filter. Neither the pinned khatru nor upstream `26892fc52a80` registers live ID-only listeners; the audit remains failing.
+
 ## Independent review follow-up
 
 Tested bridge `3225497179f1cb1a85c0b79d3b07ca5a45ba0e66` on 2026-12-04 PST
@@ -197,7 +205,7 @@ native PR fix and rerun.
 | Stock `ngit` | 3.2.0; binary SHA-256 `9f5866dc48e792fc832fea968cd2fc0dd30e1f9442a226750c3532cc0a24f394`; `git-remote-nostr` SHA-256 `da6f827f7cc02bdb7266c7f8c8bc2838a199fc45ddab35bc2d8531fcf70c2ba9`; source commit not independently established |
 | `act` | Not run, absent from PATH and `/usr/bin/act`. Fixture manifest pin (not executed): v0.2.99, `9ae6f10002ba61c3af7112d2a2df1458e22d872a`. |
 
-## Acceptance (§2.1 and §9)
+## Original acceptance results
 
 | Criterion | Verdict | Evidence |
 |---|---|---|
@@ -411,10 +419,10 @@ comparison, and (d) still requires a run after W11 merges. (a) still fails.
   outcomes and evidence comparison. Standalone upstream coordinator suites
   were not run; only the two pinned validators above were run.
 - Real Blossom server; real NIP-46 remote signer for secret sealing. Bunker
-  sealing exists on this checkout; the preceding plan's implementation note
-  predates that change.
+  sealing is implemented.
 - Shared-ledger Postgres across multiple bridges with a configured DSN.
-- Server-role NIP-77 (disabled), parity-mode remote act through Loom (not
-  implemented), and hardware isolation for contributor act runs.
+- Deployed validation of the [bridge NIP-77 responder](../deploy/grasp-parity.md#negentropy-nip-77-on-the-embedded-relay),
+  parity-mode remote act through Loom (not implemented; `phase1-b33.18`),
+  and hardware isolation for contributor act runs.
 - A per-phase Nostr protocol review receipt was not independently verified.
   No product or Nostr behavior changes were made by W13.
