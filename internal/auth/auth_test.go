@@ -191,14 +191,14 @@ func TestCleanupExpired(t *testing.T) {
 	}
 }
 
-func TestGenerateNonce(t *testing.T) {
-	nonce1, err := generateNonce()
+func TestGenerateRandomHex(t *testing.T) {
+	nonce1, err := generateRandomHex()
 	if err != nil {
-		t.Fatalf("generateNonce: %v", err)
+		t.Fatalf("generateRandomHex: %v", err)
 	}
-	nonce2, err := generateNonce()
+	nonce2, err := generateRandomHex()
 	if err != nil {
-		t.Fatalf("generateNonce: %v", err)
+		t.Fatalf("generateRandomHex: %v", err)
 	}
 	if nonce1 == nonce2 {
 		t.Error("expected different nonces")

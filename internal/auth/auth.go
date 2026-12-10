@@ -80,7 +80,7 @@ func (s *Service) issueChallenge(ctx context.Context, req ChallengeRequest, veri
 	}
 	req.RedirectURI = redirectURI
 
-	nonce, err := generateNonce()
+	nonce, err := generateRandomHex()
 	if err != nil {
 		return ChallengeResponse{}, fmt.Errorf("generate nonce: %w", err)
 	}
@@ -164,8 +164,8 @@ func (s *Service) Enabled() bool {
 	return s != nil
 }
 
-// generateNonce returns a cryptographically random hex string.
-func generateNonce() (string, error) {
+// generateRandomHex returns a cryptographically random hex string.
+func generateRandomHex() (string, error) {
 	b := make([]byte, NonceLength)
 	if _, err := rand.Read(b); err != nil {
 		return "", err

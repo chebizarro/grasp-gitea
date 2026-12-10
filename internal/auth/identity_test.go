@@ -278,20 +278,3 @@ func TestResolveOrCreateNIP05Detection(t *testing.T) {
 		t.Errorf("expected stored NIP05='alice@example.com', got %q", link.NIP05)
 	}
 }
-
-func TestGenerateRandomPassword(t *testing.T) {
-	p1, err := generateRandomPassword()
-	if err != nil {
-		t.Fatalf("generateRandomPassword: %v", err)
-	}
-	p2, err := generateRandomPassword()
-	if err != nil {
-		t.Fatalf("generateRandomPassword: %v", err)
-	}
-	if p1 == p2 {
-		t.Error("expected different passwords")
-	}
-	if len(p1) != 64 { // 32 bytes hex-encoded
-		t.Errorf("expected 64-char password, got %d", len(p1))
-	}
-}

@@ -418,20 +418,3 @@ func TestParseBunkerURI(t *testing.T) {
 		}
 	}
 }
-
-func TestGenerateSessionToken(t *testing.T) {
-	t1, err := generateSessionToken()
-	if err != nil {
-		t.Fatal(err)
-	}
-	t2, err := generateSessionToken()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if t1 == t2 {
-		t.Error("expected different tokens")
-	}
-	if len(t1) != 64 {
-		t.Errorf("expected 64-char token, got %d", len(t1))
-	}
-}

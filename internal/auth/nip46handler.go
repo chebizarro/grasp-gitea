@@ -5,7 +5,6 @@ package auth
 
 import (
 	"context"
-	"crypto/rand"
 	"database/sql"
 	"encoding/hex"
 	"encoding/json"
@@ -170,7 +169,7 @@ func (h *NIP46Handler) handleInit(w http.ResponseWriter, r *http.Request) {
 	}()
 
 	// Generate session token.
-	token, err := generateSessionToken()
+	token, err := generateRandomHex()
 	if err != nil {
 		h.logger.Error("generate session token failed", "error", err)
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "internal error"})
@@ -423,13 +422,4 @@ func parseBunkerURI(uri string) (string, error) {
 	}
 
 	return pubkey, nil
-}
-
-// generateSessionToken returns a cryptographically random hex string for session IDs.
-func generateSessionToken() (string, error) {
-	b := make([]byte, 32)
-	if _, err := rand.Read(b); err != nil {
-		return "", err
-	}
-	return hex.EncodeToString(b), nil
 }

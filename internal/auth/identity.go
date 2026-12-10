@@ -5,9 +5,7 @@ package auth
 
 import (
 	"context"
-	"crypto/rand"
 	"database/sql"
-	"encoding/hex"
 	"fmt"
 	"log/slog"
 
@@ -120,7 +118,7 @@ func (s *IdentityService) ResolveOrCreate(ctx context.Context, pubkey string, re
 
 	// Generate a random password — the user will authenticate via Nostr,
 	// never via password.
-	password, err := generateRandomPassword()
+	password, err := generateRandomHex()
 	if err != nil {
 		return ResolvedIdentity{}, fmt.Errorf("generate password: %w", err)
 	}
@@ -177,13 +175,4 @@ func (s *IdentityService) resolveUsername(ctx context.Context, pubkey string, re
 		return pubkey[:39], ""
 	}
 	return pubkey, ""
-}
-
-// generateRandomPassword returns a 32-byte hex-encoded random password.
-func generateRandomPassword() (string, error) {
-	b := make([]byte, 32)
-	if _, err := rand.Read(b); err != nil {
-		return "", err
-	}
-	return hex.EncodeToString(b), nil
 }
