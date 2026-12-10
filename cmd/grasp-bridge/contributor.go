@@ -23,13 +23,6 @@ func initContributor(cfg config.Config, ledger *store.SQLiteStore, logger *slog.
 	return err
 }
 
-func (profiles *profileRegistry) contributorPolicy() *repoadmission.ContributorPolicy {
-	if profiles == nil || profiles.submissions == nil {
-		return nil
-	}
-	return profiles.submissions.Policy()
-}
-
 func (profiles *profileRegistry) serveContributor(w http.ResponseWriter, r *http.Request) {
 	if !profiles.contributorReady() {
 		http.NotFound(w, r)

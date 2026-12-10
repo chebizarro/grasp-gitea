@@ -327,7 +327,7 @@ func startEmbeddedRelay(ctx context.Context, cfg config.Config, policies *policy
 			repoStore.Close()
 			return "", nil, nil, nil, fmt.Errorf("GRASP-06 submission service not wired")
 		}
-		rules.Contributor = profiles[0].contributorPolicy()
+		rules.Contributor = profiles[0].submissions.Policy()
 	}
 	var lifecycleOptions []repoadmission.Option
 	if cfg.GRASPLifecycleEnabled {
