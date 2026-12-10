@@ -164,12 +164,6 @@ func (x *ActExecutor) inspectImage(ctx context.Context, l config.ActExecutorLane
 	return nil
 }
 
-// RunUnit consumes a credential-free archive of the admitted commit. The
-// archive is copied into ephemeral scratch, never mounted from the host.
-func (x *ActExecutor) RunUnit(ctx context.Context, l config.ActExecutorLane, job, event string, cell workflow.ActCell, source []byte) (ActInvocationEvidence, error) {
-	return x.RunGuardedUnit(ctx, l, job, event, cell, source, nil, ActLaunch{})
-}
-
 func actSecretValueValid(value []byte) bool {
 	return len(value) > 0 && len(value) <= 8192 && !bytes.ContainsAny(value, "'\\\n\r\x00")
 }
