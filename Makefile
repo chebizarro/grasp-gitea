@@ -1,7 +1,7 @@
 BRIDGE=grasp-bridge
 HOOK=grasp-pre-receive
 
-.PHONY: help build build-sidecar build-full run fmt lint-go test selftest docker-build-full phase1-deployment-e2e phase3-e2e
+.PHONY: help build build-sidecar build-full build-hook run fmt lint-go test selftest docker-build-full phase1-deployment-e2e phase3-e2e
 
 help:
 	@echo "Targets: build build-sidecar build-full run fmt lint-go test selftest docker-build-full phase1-deployment-e2e phase3-e2e"
@@ -42,12 +42,13 @@ docker-build-full:
 
 build: build-sidecar
 
-build-sidecar:
+build-sidecar: build-hook
 	go build -o bin/$(BRIDGE) ./cmd/grasp-bridge
-	go build -o bin/$(HOOK) ./cmd/grasp-pre-receive
 
-build-full:
+build-full: build-hook
 	go build -tags full -o bin/$(BRIDGE) ./cmd/grasp-bridge
+
+build-hook:
 	go build -o bin/$(HOOK) ./cmd/grasp-pre-receive
 
 run:
