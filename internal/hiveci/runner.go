@@ -783,7 +783,7 @@ func stableRunID(eventID, commit, workflow, trigger string) string {
 
 func tagValue(tags nostr.Tags, key string) string {
 	v := tags.Find(key)
-	if v == nil || len(v) < 2 {
+	if v == nil {
 		return ""
 	}
 	return v[1]

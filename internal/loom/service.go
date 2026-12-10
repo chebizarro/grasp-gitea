@@ -367,7 +367,7 @@ func isInboundKind(kind nostr.Kind) bool {
 
 func tagValue(tags nostr.Tags, key string) string {
 	tag := tags.Find(key)
-	if tag == nil || len(tag) < 2 {
+	if tag == nil {
 		return ""
 	}
 	return strings.TrimSpace(tag[1])

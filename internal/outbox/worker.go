@@ -312,7 +312,7 @@ func (w *Worker) process(ctx context.Context, row store.OutboundEvent) (retErr e
 
 func eventTagValue(tags nostr.Tags, key string) string {
 	tag := tags.Find(key)
-	if tag == nil || len(tag) < 2 {
+	if tag == nil {
 		return ""
 	}
 	return tag[1]
