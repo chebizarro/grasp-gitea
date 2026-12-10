@@ -248,7 +248,7 @@ func (h *Handler) processPersistedDelivery(ctx context.Context, delivery store.W
 
 	metrics.IncWebhookEventsFailed()
 	delay := h.webhookRetryDelay(current.Attempts + 1)
-	if _, markErr := h.store.MarkWebhookDeliveryRetry(context.Background(), current.DeliveryID, time.Now().UTC().Add(delay), err.Error()); markErr != nil {
+	if _, markErr := h.store.MarkWebhookDeliveryRetry(context.WithoutCancel(ctx), current.DeliveryID, time.Now().UTC().Add(delay), err.Error()); markErr != nil {
 		return errors.Join(err, fmt.Errorf("record webhook retry: %w", markErr))
 	}
 	return err

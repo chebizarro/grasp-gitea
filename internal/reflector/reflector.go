@@ -919,8 +919,8 @@ func applyPatchContentBranch(ctx context.Context, repoPath string, base string, 
 	added := false
 	defer func() {
 		if added {
-			_, _ = exec.CommandContext(context.Background(), "git", "-C", worktree, "am", "--abort").CombinedOutput()
-			_, _ = exec.CommandContext(context.Background(), "git", "--git-dir", repoPath, "worktree", "remove", "--force", worktree).CombinedOutput()
+			_, _ = exec.CommandContext(context.WithoutCancel(ctx), "git", "-C", worktree, "am", "--abort").CombinedOutput()
+			_, _ = exec.CommandContext(context.WithoutCancel(ctx), "git", "--git-dir", repoPath, "worktree", "remove", "--force", worktree).CombinedOutput()
 		}
 	}()
 
