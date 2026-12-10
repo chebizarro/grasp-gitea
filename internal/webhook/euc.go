@@ -30,7 +30,7 @@ func EarliestUniqueCommit(ctx context.Context, gitDir string, defaultBranch stri
 	}
 
 	var lastErr error
-	for _, ref := range uniqueStrings(candidates) {
+	for _, ref := range candidates {
 		out, err := exec.CommandContext(ctx, "git", "--git-dir", gitDir, "rev-list", "--max-parents=0", ref).Output()
 		if err != nil {
 			lastErr = err
@@ -43,24 +43,5 @@ func EarliestUniqueCommit(ctx context.Context, gitDir string, defaultBranch stri
 		}
 		return fields[0], nil
 	}
-	if lastErr == nil {
-		lastErr = fmt.Errorf("no refs tried")
-	}
 	return "", fmt.Errorf("compute earliest unique commit for %s: %w", gitDir, lastErr)
-}
-
-func uniqueStrings(in []string) []string {
-	seen := make(map[string]struct{}, len(in))
-	out := make([]string, 0, len(in))
-	for _, s := range in {
-		if s == "" {
-			continue
-		}
-		if _, ok := seen[s]; ok {
-			continue
-		}
-		seen[s] = struct{}{}
-		out = append(out, s)
-	}
-	return out
 }
