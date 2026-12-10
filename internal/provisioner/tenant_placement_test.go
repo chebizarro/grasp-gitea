@@ -2,8 +2,6 @@ package provisioner
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"os"
 	"path/filepath"
 	"strings"
@@ -256,8 +254,7 @@ func TestEnsureUploadPackCapabilitiesUsesPhysicalRepoName(t *testing.T) {
 
 func TestTenantRepoNameSuffixIsStableAndUnconditional(t *testing.T) {
 	pubkey := "ABCDEF"
-	sum := sha256.Sum256([]byte("abcdef"))
-	want := "repo-" + hex.EncodeToString(sum[:10])
+	const want = "repo-bef57ec7f53a6d40beb6"
 	if got := tenantRepoName("repo", pubkey); got != want || tenantRepoName("repo", pubkey) != got {
 		t.Fatalf("tenant repo name=%q want=%q", got, want)
 	}
