@@ -279,26 +279,6 @@ func TestResolveOrCreateNIP05Detection(t *testing.T) {
 	}
 }
 
-func TestIsHexPrefix(t *testing.T) {
-	tests := []struct {
-		input string
-		want  bool
-	}{
-		{"deadbeef", true},
-		{"0123456789abcdef", true},
-		{"ABCDEF", true},
-		{"alice", false},
-		{"dead-beef", false},
-		{"", false},
-	}
-	for _, tt := range tests {
-		got := isHexPrefix(tt.input)
-		if got != tt.want {
-			t.Errorf("isHexPrefix(%q): got %v, want %v", tt.input, got, tt.want)
-		}
-	}
-}
-
 func TestGenerateRandomPassword(t *testing.T) {
 	p1, err := generateRandomPassword()
 	if err != nil {

@@ -10,7 +10,6 @@ import (
 	"encoding/hex"
 	"fmt"
 	"log/slog"
-	"strings"
 
 	"fiatjaf.com/nostr"
 	"fiatjaf.com/nostr/nip19"
@@ -178,20 +177,6 @@ func (s *IdentityService) resolveUsername(ctx context.Context, pubkey string, re
 		return pubkey[:39], ""
 	}
 	return pubkey, ""
-}
-
-// isHexPrefix returns true if the string looks like a raw hex pubkey prefix.
-func isHexPrefix(s string) bool {
-	if len(s) == 0 {
-		return false
-	}
-	s = strings.ToLower(s)
-	for _, c := range s {
-		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
-			return false
-		}
-	}
-	return true
 }
 
 // generateRandomPassword returns a 32-byte hex-encoded random password.
