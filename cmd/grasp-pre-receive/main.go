@@ -174,15 +174,7 @@ func nativePullHeadUpdate(coordinateState bool, internal, command string, update
 	if err != nil || index == 0 || raw != strconv.FormatUint(index, 10) {
 		return false
 	}
-	if len(update.newSHA) != 40 && len(update.newSHA) != 64 || strings.Trim(update.newSHA, "0") == "" {
-		return false
-	}
-	for _, c := range update.newSHA {
-		if !strings.ContainsRune("0123456789abcdef", c) {
-			return false
-		}
-	}
-	return true
+	return isGitObjectID(update.newSHA) && strings.Trim(update.newSHA, "0") != ""
 }
 
 // hookHTTPClient never forwards proof credentials on redirects. The shared
