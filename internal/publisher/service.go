@@ -133,7 +133,7 @@ func (s *Service) Enabled() bool {
 	return s != nil && (s.bridgeSigner != nil || s.bridgePrivKey != "")
 }
 
-// SetOwnerStateSigning wires the Phase-B outbox and signer availability check
+// SetOwnerStateSigning wires the outbox and signer availability check
 // used to enqueue owner-authored kind:30618 state events for user signing.
 func (s *Service) SetOwnerStateSigning(signer StateSigner, outbox StateOutbox) {
 	s.ownerStateSigner = signer
@@ -509,7 +509,7 @@ func (s *Service) signOutbound(ctx context.Context, ev *nostr.Event) error {
 }
 
 // PublishSigned publishes an already-signed event to all configured relays.
-// It intentionally does not sign or mutate the event; Phase-B outbox rows are
+// It intentionally does not sign or mutate the event; outbox rows are
 // signed by the user's NIP-46 grant before reaching this method.
 func (s *Service) PublishSigned(ctx context.Context, ev *nostr.Event) error {
 	if ev == nil {

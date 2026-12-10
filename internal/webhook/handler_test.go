@@ -1188,7 +1188,7 @@ func TestEarliestUniqueCommitReturnsRootCommit(t *testing.T) {
 }
 
 // ---------------------------------------------------------------------------
-// refs/nostr/<event-id> patch-push handling (phase1-cwt)
+// refs/nostr/<event-id> patch-push handling
 // ---------------------------------------------------------------------------
 
 const (
