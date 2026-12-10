@@ -54,8 +54,6 @@ Run these manually from a client machine:
   2) publish state event (kind 30618) for refs to be pushed
   3) git push matching commit => should succeed
   4) git push mismatching commit without updated state => should fail with SHA mismatch
-
-Record outputs in docs/phase3-e2e-report.md.
 EOF
 
 echo "phase3-e2e script completed"
