@@ -21,7 +21,7 @@ run establishes GRASP-01 conformance.
 
 | Requirement | Current implementation and evidence |
 |---|---|
-| Historic and live relay sync | `internal/proactivesync/subscriptions.go` follows accepted announcements' `relays` with scoped subscriptions. Client-role negentropy has a REQ/EOSE fallback. The embedded relay's server-role NIP-77 path is disabled. |
+| Historic and live relay sync | `internal/proactivesync/subscriptions.go` follows accepted announcements' `relays` with scoped subscriptions. Client-role negentropy has a REQ/EOSE fallback. The bridge serves [server-role NIP-77](../deploy/grasp-parity.md#negentropy-nip-77-on-the-embedded-relay) itself; khatru's handler stays disabled. |
 | At-least-hourly Git reconciliation | `internal/proactivesync/service.go` runs the Git-only reconciliation path; `internal/proactivesync/hydration.go` acquires missing objects from announced clone sources, with bounded scheduling. This is not periodic relay polling. |
 | PR/PR-update object availability | The reconciler can fetch PR tips and reconcile `refs/nostr/<event-id>`. GRASP-06 is separate and adds contributor `/prs/` staging and promotion. |
 
