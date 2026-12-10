@@ -598,7 +598,7 @@ func (s *SQLiteStore) GetLoomCashuSpend(ctx context.Context, dispatchKey string)
 	if err := s.EnsureLoomTables(ctx); err != nil {
 		return LoomCashuSpend{}, err
 	}
-	return scanLoomCashuSpend(s.db.QueryRowContext(ctx, loomCashuSelectSQL()+" WHERE dispatch_key = ?", strings.TrimSpace(dispatchKey)))
+	return scanLoomCashuSpend(s.db.QueryRowContext(ctx, loomCashuSelectSQL+" WHERE dispatch_key = ?", strings.TrimSpace(dispatchKey)))
 }
 
 func (s *SQLiteStore) AttachLoomCashuSpend(ctx context.Context, dispatchKey, workflowRunID string, now time.Time) error {
@@ -695,7 +695,7 @@ func (s *SQLiteStore) GetLoomJobByWorkflowRunID(ctx context.Context, id string) 
 	if err := s.EnsureLoomTables(ctx); err != nil {
 		return LoomJob{}, err
 	}
-	return getLoomJobRow(s.db.QueryRowContext(ctx, loomJobSelectSQL()+" WHERE workflow_run_id = ?", strings.TrimSpace(id)))
+	return getLoomJobRow(s.db.QueryRowContext(ctx, loomJobSelectSQL+" WHERE workflow_run_id = ?", strings.TrimSpace(id)))
 }
 
 // ListPendingLocalLoomJobs finds claims left pending by an earlier local runner.
@@ -703,7 +703,7 @@ func (s *SQLiteStore) ListPendingLocalLoomJobs(ctx context.Context) ([]LoomJob, 
 	if err := s.EnsureLoomTables(ctx); err != nil {
 		return nil, err
 	}
-	rows, err := s.db.QueryContext(ctx, loomJobSelectSQL()+
+	rows, err := s.db.QueryContext(ctx, loomJobSelectSQL+
 		" WHERE workflow_run_id LIKE 'local:%' AND status = ? ORDER BY created_at, workflow_run_id", LoomStatusPending)
 	if err != nil {
 		return nil, err
@@ -725,7 +725,7 @@ func (s *SQLiteStore) GetLoomJobByRequestID(ctx context.Context, id string) (Loo
 	if err := s.EnsureLoomTables(ctx); err != nil {
 		return LoomJob{}, err
 	}
-	return getLoomJobRow(s.db.QueryRowContext(ctx, loomJobSelectSQL()+" WHERE job_request_id = ?", strings.TrimSpace(id)))
+	return getLoomJobRow(s.db.QueryRowContext(ctx, loomJobSelectSQL+" WHERE job_request_id = ?", strings.TrimSpace(id)))
 }
 
 // GetLoomJobByDispatchKey resolves a logical trigger to its immutable signed events.
@@ -733,7 +733,7 @@ func (s *SQLiteStore) GetLoomJobByDispatchKey(ctx context.Context, key string) (
 	if err := s.EnsureLoomTables(ctx); err != nil {
 		return LoomJob{}, err
 	}
-	return getLoomJobRow(s.db.QueryRowContext(ctx, loomJobSelectSQL()+" WHERE dispatch_key = ?", strings.TrimSpace(key)))
+	return getLoomJobRow(s.db.QueryRowContext(ctx, loomJobSelectSQL+" WHERE dispatch_key = ?", strings.TrimSpace(key)))
 }
 
 // ListDueLoomDispatches returns persisted signed events that still need relay acceptance.
@@ -750,7 +750,7 @@ func (s *SQLiteStore) ListDueLoomDispatches(ctx context.Context, now time.Time, 
 	if err := s.EnsureLoomTables(ctx); err != nil {
 		return nil, err
 	}
-	rows, err := s.db.QueryContext(ctx, loomJobSelectSQL()+
+	rows, err := s.db.QueryContext(ctx, loomJobSelectSQL+
 		" WHERE dispatch_state != '' AND dispatch_state != 'published' AND dispatch_next_attempt_at <= ?"+
 		" ORDER BY dispatch_next_attempt_at, workflow_run_id LIMIT ?", now.Unix(), limit)
 	if err != nil {
@@ -815,7 +815,7 @@ func (s *SQLiteStore) ListSupersededLoomJobs(ctx context.Context, newer LoomJob,
 	if err := s.EnsureLoomTables(ctx); err != nil {
 		return nil, err
 	}
-	rows, err := s.db.QueryContext(ctx, loomJobSelectSQL()+`
+	rows, err := s.db.QueryContext(ctx, loomJobSelectSQL+`
 		WHERE workflow_run_id != ? AND dispatch_key != '' AND owner = ? AND repo_name = ? AND repo_id = ?
 			AND workflow_path = ? AND branch = ? AND status = ?
 			AND rowid < (SELECT rowid FROM loom_jobs WHERE workflow_run_id = ?)
@@ -897,7 +897,7 @@ func (s *SQLiteStore) ListDueLoomCancellations(ctx context.Context, now time.Tim
 	if err := s.EnsureLoomTables(ctx); err != nil {
 		return nil, err
 	}
-	rows, err := s.db.QueryContext(ctx, loomJobSelectSQL()+`
+	rows, err := s.db.QueryContext(ctx, loomJobSelectSQL+`
 		WHERE cancel_state != '' AND cancel_state != 'published' AND cancel_next_attempt_at <= ?
 		ORDER BY cancel_next_attempt_at, workflow_run_id LIMIT ?`, now.Unix(), limit)
 	if err != nil {
@@ -1219,14 +1219,12 @@ func sweepLoomJobsTx(ctx context.Context, tx *sql.Tx, now time.Time, ttl time.Du
 	return err
 }
 
-func loomJobSelectSQL() string {
-	return `SELECT dispatch_key, workflow_run_id, job_request_id, publisher_pub, worker_pub, owner, repo_name, repo_id,
+const loomJobSelectSQL = `SELECT dispatch_key, workflow_run_id, job_request_id, publisher_pub, worker_pub, owner, repo_name, repo_id,
 		commit_sha, workflow_path, branch, workflow_run_event, job_request_event, status, status_context,
 		terminal_source, last_protocol_event_id, status_event_created_at, status_event_id, delivery_state,
 		dispatch_state, dispatch_attempts, dispatch_next_attempt_at, dispatch_last_error, published_at,
 		cancel_event, cancel_event_id, cancel_state, cancel_attempts, cancel_next_attempt_at,
 		cancel_last_error, cancelled_by, created_at, updated_at FROM loom_jobs`
-}
 
 type loomScanner interface{ Scan(...any) error }
 
@@ -1261,7 +1259,7 @@ func getLoomJobTx(ctx context.Context, tx *sql.Tx, column, value string) (LoomJo
 	if column != "workflow_run_id" && column != "job_request_id" && column != "dispatch_key" {
 		return LoomJob{}, fmt.Errorf("invalid Loom lookup column")
 	}
-	return getLoomJobRow(tx.QueryRowContext(ctx, loomJobSelectSQL()+" WHERE "+column+" = ?", value))
+	return getLoomJobRow(tx.QueryRowContext(ctx, loomJobSelectSQL+" WHERE "+column+" = ?", value))
 }
 
 func loomJobCountTx(ctx context.Context, tx *sql.Tx) (int64, error) {
@@ -1270,11 +1268,9 @@ func loomJobCountTx(ctx context.Context, tx *sql.Tx) (int64, error) {
 	return count, err
 }
 
-func loomCashuSelectSQL() string {
-	return `SELECT dispatch_key, workflow_run_id, worker_pub, worker_ad_id, mint_url, quote_id, token, state,
+const loomCashuSelectSQL = `SELECT dispatch_key, workflow_run_id, worker_pub, worker_ad_id, mint_url, quote_id, token, state,
 		amount, price_per_second, duration_seconds, change_event_id, change_token, change_state,
 		change_amount, created_at, updated_at FROM loom_cashu_spends`
-}
 
 func scanLoomCashuSpend(row loomScanner) (LoomCashuSpend, error) {
 	var spend LoomCashuSpend
@@ -1294,7 +1290,7 @@ func scanLoomCashuSpend(row loomScanner) (LoomCashuSpend, error) {
 }
 
 func getLoomCashuSpendTx(ctx context.Context, tx *sql.Tx, dispatchKey string) (LoomCashuSpend, error) {
-	return scanLoomCashuSpend(tx.QueryRowContext(ctx, loomCashuSelectSQL()+" WHERE dispatch_key = ?", dispatchKey))
+	return scanLoomCashuSpend(tx.QueryRowContext(ctx, loomCashuSelectSQL+" WHERE dispatch_key = ?", dispatchKey))
 }
 
 func normalizeLoomCashuSpend(spend *LoomCashuSpend) {

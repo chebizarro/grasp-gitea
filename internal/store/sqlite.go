@@ -902,7 +902,7 @@ func (s *SQLiteStore) ClaimDueOutboundEvents(ctx context.Context, now time.Time,
 		if n == 0 {
 			continue
 		}
-		row := tx.QueryRowContext(ctx, outboundEventSelectSQL()+` WHERE id = ?`, id)
+		row := tx.QueryRowContext(ctx, outboundEventSelectSQL+` WHERE id = ?`, id)
 		ev, err := scanOutboundEvent(row)
 		if err != nil {
 			return nil, err
@@ -1010,7 +1010,7 @@ func (s *SQLiteStore) RecentOutboundEvents(ctx context.Context, limit int) ([]Ou
 	if limit > 100 {
 		limit = 100
 	}
-	rows, err := s.db.QueryContext(ctx, outboundEventSelectSQL()+`
+	rows, err := s.db.QueryContext(ctx, outboundEventSelectSQL+`
 		ORDER BY created_at DESC, id DESC
 		LIMIT ?
 	`, limit)
@@ -1030,9 +1030,7 @@ func (s *SQLiteStore) RecentOutboundEvents(ctx context.Context, limit int) ([]Ou
 	return out, rows.Err()
 }
 
-func outboundEventSelectSQL() string {
-	return `SELECT id, dedupe_key, kind, author_pubkey, scope, unsigned_json, state, attempts, next_attempt_at, last_error, created_at, published_event_id FROM outbound_events`
-}
+const outboundEventSelectSQL = `SELECT id, dedupe_key, kind, author_pubkey, scope, unsigned_json, state, attempts, next_attempt_at, last_error, created_at, published_event_id FROM outbound_events`
 
 func scanOutboundEvent(scanner rowScanner) (OutboundEvent, error) {
 	var ev OutboundEvent
@@ -1146,7 +1144,7 @@ func (s *SQLiteStore) ListPendingActorEvents(ctx context.Context, giteaUserID in
 	if limit <= 0 {
 		limit = 500
 	}
-	rows, err := s.db.QueryContext(ctx, pendingActorEventSelectSQL()+`
+	rows, err := s.db.QueryContext(ctx, pendingActorEventSelectSQL+`
 		WHERE gitea_user_id = ?
 		ORDER BY created_at ASC, id ASC
 		LIMIT ?
@@ -1174,9 +1172,7 @@ func (s *SQLiteStore) DeletePendingActorEvent(ctx context.Context, id int64) err
 	return err
 }
 
-func pendingActorEventSelectSQL() string {
-	return `SELECT id, gitea_user_id, kind, unsigned_event_json, scope, dedupe_key, created_at FROM pending_actor_events `
-}
+const pendingActorEventSelectSQL = `SELECT id, gitea_user_id, kind, unsigned_event_json, scope, dedupe_key, created_at FROM pending_actor_events `
 
 func scanPendingActorEvent(scanner rowScanner) (PendingActorEvent, error) {
 	var ev PendingActorEvent

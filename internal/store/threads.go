@@ -283,7 +283,7 @@ func (s *SQLiteStore) GetWebhookDelivery(ctx context.Context, deliveryID string)
 	if err := s.ensureReflectionTables(ctx); err != nil {
 		return WebhookDelivery{}, err
 	}
-	return scanWebhookDelivery(s.db.QueryRowContext(ctx, webhookDeliverySelectSQL()+` WHERE delivery_id = ?`, deliveryID))
+	return scanWebhookDelivery(s.db.QueryRowContext(ctx, webhookDeliverySelectSQL+` WHERE delivery_id = ?`, deliveryID))
 }
 
 // ListDueWebhookDeliveries returns pending deliveries ready for retry.
@@ -300,7 +300,7 @@ func (s *SQLiteStore) ListDueWebhookDeliveries(ctx context.Context, now time.Tim
 	if err := s.ensureReflectionTables(ctx); err != nil {
 		return nil, err
 	}
-	rows, err := s.db.QueryContext(ctx, webhookDeliverySelectSQL()+`
+	rows, err := s.db.QueryContext(ctx, webhookDeliverySelectSQL+`
 		WHERE state = ? AND next_attempt_at <= ?
 		ORDER BY next_attempt_at ASC, created_at ASC
 		LIMIT ?
@@ -369,9 +369,7 @@ func (s *SQLiteStore) MarkWebhookDeliveryRetry(ctx context.Context, deliveryID s
 	return attempts, nil
 }
 
-func webhookDeliverySelectSQL() string {
-	return `SELECT delivery_id, event_type, payload, state, attempts, next_attempt_at, last_error, created_at, completed_at FROM webhook_deliveries`
-}
+const webhookDeliverySelectSQL = `SELECT delivery_id, event_type, payload, state, attempts, next_attempt_at, last_error, created_at, completed_at FROM webhook_deliveries`
 
 func scanWebhookDelivery(row rowScanner) (WebhookDelivery, error) {
 	var delivery WebhookDelivery
