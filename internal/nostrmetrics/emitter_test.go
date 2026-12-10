@@ -112,7 +112,6 @@ func TestNilEmitterMethodsAreNoOps(t *testing.T) {
 	// None of these should panic.
 	e.Emit(ctx, DataPoint{Name: "test", Type: Gauge, Value: 1.0})
 	e.EmitBatch(ctx, []DataPoint{{Name: "test", Type: Gauge, Value: 1.0}})
-	e.EmitGauge(ctx, "test", 1.0, "s", nil)
 
 	if e.Enabled() {
 		t.Fatal("nil emitter should not be enabled")
@@ -304,38 +303,6 @@ func TestEmitEventStructure(t *testing.T) {
 	// Verify the event has a valid signature.
 	if !ev.VerifySignature() {
 		t.Error("event signature is invalid")
-	}
-}
-
-func TestEmitGaugeConvenience(t *testing.T) {
-	signer := newCaptureSigner(t)
-	e := New(Config{
-		Signer:    signer,
-		RelayURLs: []string{"ws://127.0.0.1:1"},
-		Logger:    slog.New(slog.NewTextHandler(io.Discard, nil)),
-	})
-
-	e.EmitGauge(context.Background(), "test.metric", 42.5, "ms", map[string]string{"host": "node1"})
-
-	signer.mu.Lock()
-	defer signer.mu.Unlock()
-
-	if len(signer.events) != 1 {
-		t.Fatalf("expected 1 event, got %d", len(signer.events))
-	}
-
-	var dp DataPoint
-	if err := json.Unmarshal([]byte(signer.events[0].Content), &dp); err != nil {
-		t.Fatalf("decode: %v", err)
-	}
-	if dp.Name != "test.metric" {
-		t.Errorf("name = %q", dp.Name)
-	}
-	if dp.Value != 42.5 {
-		t.Errorf("value = %f", dp.Value)
-	}
-	if dp.Type != Gauge {
-		t.Errorf("type = %q", dp.Type)
 	}
 }
 

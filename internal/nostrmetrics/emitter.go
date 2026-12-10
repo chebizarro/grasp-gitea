@@ -187,18 +187,6 @@ func (e *Emitter) EmitBatch(ctx context.Context, points []DataPoint) {
 	}
 }
 
-// EmitGauge is a convenience for emitting a single gauge data point.
-// Safe to call on a nil receiver.
-func (e *Emitter) EmitGauge(ctx context.Context, name string, value float64, unit string, attrs map[string]string) {
-	e.Emit(ctx, DataPoint{
-		Name:       name,
-		Type:       Gauge,
-		Value:      value,
-		Unit:       unit,
-		Attributes: attrs,
-	})
-}
-
 func (e *Emitter) publishToRelays(ctx context.Context, ev *nostr.Event, metricName string) {
 	var succeeded int
 	for _, relayURL := range e.relayURLs {
