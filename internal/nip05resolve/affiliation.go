@@ -7,9 +7,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"io"
-	"net/http"
-	"net/url"
 	"strings"
 	"time"
 
@@ -95,41 +92,8 @@ func VerifyIdentifierFresh(ctx context.Context, identifier, pubkey string) Affil
 		return failedVerification(result, FailureConfirmedAbsent, "invalid_pubkey", err)
 	}
 
-	u := url.URL{Scheme: "https", Host: host, Path: "/.well-known/nostr.json"}
-	q := u.Query()
-	q.Set("name", localPart)
-	u.RawQuery = q.Encode()
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
-	if err != nil {
-		return failedVerification(result, FailureIndeterminate, "request", err)
-	}
-	resp, err := nip05HTTPClient.Do(req)
-	if err != nil {
-		return failedVerification(result, FailureIndeterminate, "transport", err)
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return failedVerification(result, FailureIndeterminate, fmt.Sprintf("http_%d", resp.StatusCode), fmt.Errorf("NIP-05 endpoint returned HTTP %d", resp.StatusCode))
-	}
-
-	const maxResponseSize = 1 << 20
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseSize+1))
-	if err != nil {
-		return failedVerification(result, FailureIndeterminate, "response_read", err)
-	}
-	if len(raw) > maxResponseSize {
-		return failedVerification(result, FailureIndeterminate, "response_too_large", fmt.Errorf("NIP-05 response exceeds %d-byte limit", maxResponseSize))
-	}
-	var response nip05.WellKnownResponse
-	if err := json.Unmarshal(raw, &response); err != nil {
-		return failedVerification(result, FailureIndeterminate, "invalid_response", err)
-	}
-	resolved, ok := response.Names[localPart]
-	if !ok {
-		return failedVerification(result, FailureConfirmedAbsent, "name_absent", fmt.Errorf("NIP-05 response has no entry for %q", localPart))
-	}
-	if resolved != expected {
-		return failedVerification(result, FailureConfirmedAbsent, "pubkey_mismatch", fmt.Errorf("NIP-05 identifier resolves to a different pubkey"))
+	if class, code, err := verifyIdentifier(ctx, localPart, host, expected); err != nil {
+		return failedVerification(result, class, code, err)
 	}
 	result.VerifiedAt = checkedAt
 	return result

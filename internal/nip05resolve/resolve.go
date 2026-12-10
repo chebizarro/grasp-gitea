@@ -189,7 +189,7 @@ func resolveFromRelay(ctx context.Context, pubkey string, relayURL string) (stri
 	// Verify the NIP-05 identifier resolves back to this pubkey. The domain is
 	// attacker-controlled profile content, so the well-known request must use
 	// the same guarded egress policy as avatar downloads.
-	if err := verifyIdentifier(ctx, localPart, domain, pk); err != nil {
+	if _, _, err := verifyIdentifier(ctx, localPart, domain, pk); err != nil {
 		return "", "", nil // verification failed, not a relay error
 	}
 
@@ -197,46 +197,44 @@ func resolveFromRelay(ctx context.Context, pubkey string, relayURL string) (stri
 	return name, profile.NIP05, nil
 }
 
-func verifyIdentifier(ctx context.Context, localPart, domain string, expected nostr.PubKey) error {
+func verifyIdentifier(ctx context.Context, localPart, domain string, expected nostr.PubKey) (class, code string, err error) {
 	u := url.URL{Scheme: "https", Host: domain, Path: "/.well-known/nostr.json"}
 	q := u.Query()
 	q.Set("name", localPart)
 	u.RawQuery = q.Encode()
-
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
 	if err != nil {
-		return err
+		return FailureIndeterminate, "request", err
 	}
 	resp, err := nip05HTTPClient.Do(req)
 	if err != nil {
-		return err
+		return FailureIndeterminate, "transport", err
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("NIP-05 endpoint returned HTTP %d", resp.StatusCode)
+		return FailureIndeterminate, fmt.Sprintf("http_%d", resp.StatusCode), fmt.Errorf("NIP-05 endpoint returned HTTP %d", resp.StatusCode)
 	}
 
 	const maxResponseSize = 1 << 20
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseSize+1))
 	if err != nil {
-		return err
+		return FailureIndeterminate, "response_read", err
 	}
 	if len(raw) > maxResponseSize {
-		return fmt.Errorf("NIP-05 response exceeds %d-byte limit", resp.StatusCode)
+		return FailureIndeterminate, "response_too_large", fmt.Errorf("NIP-05 response exceeds %d-byte limit", maxResponseSize)
 	}
-
-	var result nip05.WellKnownResponse
-	if err := json.Unmarshal(raw, &result); err != nil {
-		return err
+	var response nip05.WellKnownResponse
+	if err := json.Unmarshal(raw, &response); err != nil {
+		return FailureIndeterminate, "invalid_response", err
 	}
-	resolved, ok := result.Names[localPart]
+	resolved, ok := response.Names[localPart]
 	if !ok {
-		return fmt.Errorf("NIP-05 response has no entry for %q", localPart)
+		return FailureConfirmedAbsent, "name_absent", fmt.Errorf("NIP-05 response has no entry for %q", localPart)
 	}
 	if resolved != expected {
-		return fmt.Errorf("NIP-05 identifier resolves to a different pubkey")
+		return FailureConfirmedAbsent, "pubkey_mismatch", fmt.Errorf("NIP-05 identifier resolves to a different pubkey")
 	}
-	return nil
+	return "", "", nil
 }
 
 // qualifiedName creates a stable, visibly domain-qualified Gitea namespace.
