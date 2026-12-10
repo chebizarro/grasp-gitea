@@ -20,6 +20,7 @@ import (
 
 	gonostr "fiatjaf.com/nostr"
 	"fiatjaf.com/nostr/keyer"
+	"fiatjaf.com/nostr/nip19"
 	sharednip98 "git.sharegap.net/cascadia/cascadia-go/nip98"
 )
 
@@ -417,7 +418,7 @@ func TestSignerFileRejectsLoosePermissions(t *testing.T) {
 
 func TestNormalizeSignerInputAcceptsNpubBunkerAuthority(t *testing.T) {
 	const hexPubkey = "6c3e45a62048ab5886adc4b85216f7eddd034693bf550b8fcfed15f1f2b0618f"
-	npub := encodeNpub(gonostr.MustPubKeyFromHex(hexPubkey))
+	npub := nip19.EncodeNpub(gonostr.MustPubKeyFromHex(hexPubkey))
 	input := "bunker://" + npub + "?relay=wss%3A%2F%2Frelay.example&secret=do-not-log"
 
 	got, err := normalizeSignerInput(input)
@@ -439,7 +440,7 @@ func TestResolveSignerRedactsRejectedSecretInput(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	_, err := ResolveSigner(context.Background(), path, io.Discard)
+	_, err := ResolveSignerWithClientKey(context.Background(), path, "", io.Discard)
 	if err == nil {
 		t.Fatal("invalid signer unexpectedly accepted")
 	}

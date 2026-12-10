@@ -11,6 +11,8 @@ import (
 	"net/url"
 	"strings"
 	"time"
+
+	"fiatjaf.com/nostr/nip19"
 )
 
 const usage = `grasp — nostr client for a GRASP Gitea bridge
@@ -184,7 +186,7 @@ func doMint(ctx context.Context, client *Client, f *authFlags, stdout, stderr io
 	if err != nil {
 		return fmt.Errorf("resolve npub: %w", err)
 	}
-	npub := encodeNpub(pubkey)
+	npub := nip19.EncodeNpub(pubkey)
 
 	store, err := NewStore(f.configDir, !f.noKeychain)
 	if err != nil {

@@ -23,7 +23,7 @@ import (
 // process listings.
 const signerEnv = "GRASP_SIGNER"
 
-// ResolveSigner produces a signing identity from, in order of precedence:
+// ResolveSignerWithClientKey produces a signing identity from, in order of precedence:
 //
 //  1. signerFile: a 0600 file whose first line is the input
 //  2. the GRASP_SIGNER environment variable
@@ -32,13 +32,9 @@ const signerEnv = "GRASP_SIGNER"
 // The input may be an nsec, hex secret key, ncryptsec (prompted for its
 // password), or a NIP-46 bunker:// URL / NIP-05 identifier (remote signing;
 // any bunker auth challenge URL is printed to stderr for the user to open).
-func ResolveSigner(ctx context.Context, signerFile string, stderr io.Writer) (casnostr.Signer, error) {
-	return ResolveSignerWithClientKey(ctx, signerFile, "", stderr)
-}
-
-// ResolveSignerWithClientKey is ResolveSigner with optional support for the
-// split NIP-46 form used by ngit/OpenClaw: the public bunker URI and the
-// client's private application key live in separate 0600 files.
+//
+// For split NIP-46 credentials, the public bunker URI and the client's
+// private application key live in separate 0600 files.
 func ResolveSignerWithClientKey(ctx context.Context, signerFile, bunkerClientKeyFile string, stderr io.Writer) (casnostr.Signer, error) {
 	input, err := signerInput(signerFile, stderr)
 	if err != nil {

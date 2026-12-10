@@ -6,14 +6,7 @@ package graspcli
 import (
 	"os"
 	"strings"
-
-	gonostr "fiatjaf.com/nostr"
-	"fiatjaf.com/nostr/nip19"
 )
-
-func encodeNpub(pk gonostr.PubKey) string {
-	return nip19.EncodeNpub(pk)
-}
 
 // defaultTokenName derives a token name from the local hostname so a user
 // can tell their devices apart in `grasp auth list`.
