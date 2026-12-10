@@ -53,7 +53,7 @@ type TenantPackageAllocation struct {
 const packagePolicySelect = `SELECT host,enabled,allowed_families,allocation_mode,version,created_at,updated_at FROM tenant_package_policies`
 const packageAllocationSelect = `SELECT host,family,name,target_type,target_id,visibility,orphaned,orphan_reason,pending,reservation_id,reservation_expires_at,version,created_at,updated_at FROM tenant_package_allocations`
 
-func scanPackagePolicy(s tenantScanner) (TenantPackagePolicy, error) {
+func scanPackagePolicy(s rowScanner) (TenantPackagePolicy, error) {
 	var p TenantPackagePolicy
 	var enabled int
 	var families, created, updated string
@@ -110,7 +110,7 @@ func (s *PostgresStore) UpdateTenantPackagePolicy(ctx context.Context, p TenantP
 	return n == 1, err
 }
 
-func scanPackageAllocation(s tenantScanner) (TenantPackageAllocation, error) {
+func scanPackageAllocation(s rowScanner) (TenantPackageAllocation, error) {
 	var a TenantPackageAllocation
 	var orphaned, pending int
 	var reservedUntil, created, updated string

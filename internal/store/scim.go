@@ -29,7 +29,7 @@ type SCIMGroup struct {
 	CreatedAt, UpdatedAt  time.Time
 }
 
-func scanSCIMToken(s tenantScanner) (TenantSCIMToken, error) {
+func scanSCIMToken(s rowScanner) (TenantSCIMToken, error) {
 	var v TenantSCIMToken
 	var at string
 	if err := s.Scan(&v.Host, &v.TokenHash, &v.TokenSuffix, &v.Generation, &at); err != nil {
@@ -121,7 +121,7 @@ func (s *PostgresStore) GetTenantSCIMTokenByHash(c context.Context, h []byte) (T
 	return scanSCIMToken(s.db.QueryRowContext(c, `SELECT host,token_hash,token_suffix,generation,updated_at FROM tenant_scim_tokens WHERE token_hash=$1`, h))
 }
 
-func scanSCIMUser(s tenantScanner) (SCIMUser, error) {
+func scanSCIMUser(s rowScanner) (SCIMUser, error) {
 	var v SCIMUser
 	var a int
 	var ca, ua string
@@ -136,7 +136,7 @@ func scanSCIMUser(s tenantScanner) (SCIMUser, error) {
 	v.UpdatedAt, e = parseStoreTime(ua)
 	return v, e
 }
-func scanSCIMGroup(s tenantScanner) (SCIMGroup, error) {
+func scanSCIMGroup(s rowScanner) (SCIMGroup, error) {
 	var v SCIMGroup
 	var a int
 	var ca, ua string

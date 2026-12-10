@@ -1030,15 +1030,11 @@ func (s *SQLiteStore) RecentOutboundEvents(ctx context.Context, limit int) ([]Ou
 	return out, rows.Err()
 }
 
-type outboundEventScanner interface {
-	Scan(dest ...any) error
-}
-
 func outboundEventSelectSQL() string {
 	return `SELECT id, dedupe_key, kind, author_pubkey, scope, unsigned_json, state, attempts, next_attempt_at, last_error, created_at, published_event_id FROM outbound_events`
 }
 
-func scanOutboundEvent(scanner outboundEventScanner) (OutboundEvent, error) {
+func scanOutboundEvent(scanner rowScanner) (OutboundEvent, error) {
 	var ev OutboundEvent
 	var nextAttemptAt, createdAt string
 	if err := scanner.Scan(&ev.ID, &ev.DedupeKey, &ev.Kind, &ev.AuthorPubkey, &ev.Scope, &ev.UnsignedJSON,
@@ -1182,11 +1178,7 @@ func pendingActorEventSelectSQL() string {
 	return `SELECT id, gitea_user_id, kind, unsigned_event_json, scope, dedupe_key, created_at FROM pending_actor_events `
 }
 
-type pendingActorEventScanner interface {
-	Scan(dest ...any) error
-}
-
-func scanPendingActorEvent(scanner pendingActorEventScanner) (PendingActorEvent, error) {
+func scanPendingActorEvent(scanner rowScanner) (PendingActorEvent, error) {
 	var ev PendingActorEvent
 	var createdAt string
 	if err := scanner.Scan(&ev.ID, &ev.GiteaUserID, &ev.Kind, &ev.UnsignedEventJSON, &ev.Scope, &ev.DedupeKey, &createdAt); err != nil {

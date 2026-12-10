@@ -105,11 +105,7 @@ func (s *PostgresStore) ListVerifiedDomainAffiliations(ctx context.Context, host
 
 const domainAffiliationSelect = `SELECT canonical_identifier, local_part, host, pubkey, verified_at, checked_at, status, failure_class, failure_code, failure_detail FROM domain_affiliations`
 
-type affiliationScanner interface {
-	Scan(dest ...any) error
-}
-
-func scanDomainAffiliation(row affiliationScanner) (DomainAffiliation, error) {
+func scanDomainAffiliation(row rowScanner) (DomainAffiliation, error) {
 	var a DomainAffiliation
 	var verifiedAt, checkedAt string
 	if err := row.Scan(&a.CanonicalIdentifier, &a.LocalPart, &a.Host, &a.Pubkey, &verifiedAt, &checkedAt,

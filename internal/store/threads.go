@@ -373,11 +373,7 @@ func webhookDeliverySelectSQL() string {
 	return `SELECT delivery_id, event_type, payload, state, attempts, next_attempt_at, last_error, created_at, completed_at FROM webhook_deliveries`
 }
 
-type webhookDeliveryScanner interface {
-	Scan(dest ...any) error
-}
-
-func scanWebhookDelivery(row webhookDeliveryScanner) (WebhookDelivery, error) {
+func scanWebhookDelivery(row rowScanner) (WebhookDelivery, error) {
 	var delivery WebhookDelivery
 	var nextAttemptAt, createdAt, completedAt string
 	if err := row.Scan(&delivery.DeliveryID, &delivery.EventType, &delivery.Payload, &delivery.State, &delivery.Attempts,

@@ -53,9 +53,7 @@ type TenantMembership struct {
 const tenantSelect = `SELECT host,policy,placement_enabled,placement_pending,state,org_name,provisioning_marker,gitea_org_id,reader_team_id,version,reconciled_version,last_reconciled_at,last_error,created_at,updated_at FROM managed_tenants`
 const membershipSelect = `SELECT host,pubkey,gitea_user_id,gitea_user,evidence_status,verified_at,checked_at,granted,tenant_orphaned,access_state,reconciled_at,updated_at FROM tenant_memberships`
 
-type tenantScanner interface{ Scan(...any) error }
-
-func scanTenant(s tenantScanner) (ManagedTenant, error) {
+func scanTenant(s rowScanner) (ManagedTenant, error) {
 	var t ManagedTenant
 	var placement, placementPending int
 	var lr, ca, ua string
@@ -78,7 +76,7 @@ func scanTenant(s tenantScanner) (ManagedTenant, error) {
 	t.UpdatedAt, e = parseStoreTime(ua)
 	return t, e
 }
-func scanMembership(s tenantScanner) (TenantMembership, error) {
+func scanMembership(s rowScanner) (TenantMembership, error) {
 	var m TenantMembership
 	var va, ca, ra, ua string
 	var g, o int
