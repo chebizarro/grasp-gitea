@@ -14,7 +14,8 @@ signed repository state and validates PR refs. Relevant paths are
 `cmd/grasp-bridge/embedded_full.go`, `internal/repoadmission/`,
 `internal/api/githttp_npub.go`, `cmd/grasp-pre-receive/` and
 `internal/refsnostr/`. The isolated audit with parity enabled still fails
-`close_subscription`; the parity-off audit has additional failures. Neither
+`close_subscription`, which `scripts/grasp-audit-waivers.txt` waives
+(`phase1-ub4`); the parity-off audit has additional failures. Neither
 run establishes GRASP-01 conformance.
 
 ## GRASP-02 — Proactive sync

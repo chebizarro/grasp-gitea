@@ -247,9 +247,12 @@ cat "$run/audit.json"
 if (( rc != 0 )); then
  grep '"level":"ERROR"' "$run/bridge.log" | tail -15 >&2 || :
 fi
-python3 - "$run/audit.json" "$rc" >&2 <<'PY' || :
+audit_rc=$rc; rc=0
+python3 - "$run/audit.json" "$audit_rc" "$(dirname "$0")/grasp-audit-waivers.txt" >&2 <<'PY' || rc=$?
 import json, sys
 print('audit exit:', sys.argv[2])
+waived = {line.split('\t')[0] for line in open(sys.argv[3]) if line.strip() and not line.startswith('#')}
+unwaived = 0
 try:
     result = json.load(open(sys.argv[1]))
 except ValueError:
@@ -259,6 +262,11 @@ for spec in result['specs']:
     print(spec['id'], *(f'{k}={v}' for k, v in spec['counts'].items()))
     for test in spec['tests']:
         if test['outcome'] != 'pass':
-            print(test['outcome'], test['id'], test.get('failure', test.get('skip_reason', '')))
+            is_waived = test['outcome'] == 'fail' and test['id'] in waived
+            unwaived += test['outcome'] == 'fail' and not is_waived
+            print('waived' if is_waived else test['outcome'], test['id'], test.get('failure', test.get('skip_reason', '')))
+# Exit 0 only when the audit completed and every failed check is waived.
+failed = sum(spec['counts']['failed'] for spec in result['specs'])
+raise SystemExit(0 if unwaived == 0 and (sys.argv[2] == '0' or failed > 0) else int(sys.argv[2]) or 1)
 PY
 exit "$rc"

@@ -24,8 +24,10 @@ for qualification and the [parity deployment guide](docs/deploy/grasp-parity.md)
 for operating limits.
 
 - `grasp-audit` passes 72 of 74 checks with GRASP-02, GRASP-06 and lifecycle
-  on. `close_subscription` fails; one GRASP-06 check is not applicable. The
-  audit has been run locally only.
+  on. `close_subscription` fails and is waived in
+  `scripts/grasp-audit-waivers.txt` (the embedded relay does not deliver live
+  events to exact-ID subscriptions, `phase1-ub4`); one GRASP-06 check is not
+  applicable. The audit has been run locally only.
 - A stock `ngit` client end to end (init, clone, push, pull request, CI status)
   passed locally with `scripts/ngit-e2e-local.sh`. It has not been run against
   a deployed stack.

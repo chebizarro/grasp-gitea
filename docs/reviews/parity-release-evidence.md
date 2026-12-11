@@ -6,7 +6,23 @@
 - Use pinned, unmodified ngit for init, clone, signed push, both PR arrival orders, and CI status by commit and PR root, with matching native Gitea status.
 - Compare the same Nix commit on both coordinators against the same real providers and execution policy (their defaults differ). Exercise kind 9843 under `request-required` and compare selection, binding, conclusions, per-job outcomes and evidence; IDs, signatures, timing and relay hints need not match.
 - Verify the GRASP act locations alongside legacy roots, including empty canonical roots, collisions and symlink refusal.
-- The owner's resolution for the remaining `close_subscription` audit failure is to ask the audit author to test CLOSE with a non-ID filter. Neither the pinned khatru nor upstream `26892fc52a80` registers live ID-only listeners; the audit remains failing.
+- `close_subscription` is waived by owner decision on 2026-12-10: `scripts/grasp-audit-local.sh` exits 0 only when every failed check is listed in `scripts/grasp-audit-waivers.txt`, and prints waived checks. The cause is unchanged: neither the pinned khatru nor upstream `26892fc52a80` registers live ID-only listeners (`phase1-ub4`). The waiver is not a conformance claim.
+
+## Waiver run (2026-12-10)
+
+Bridge `dd1dfdc` plus the waiver change, Darwin arm64, same pinned `ngit-grasp`
+checkout and stock `ngit` binaries as below.
+
+| Command | Exit | Evidence |
+|---|---|---|
+| `go vet ./...`, `go vet -tags full ./...` | 0 | |
+| `go test -count=1 ./...`, `go test -count=1 -tags full ./...` | 0 | No failing package. |
+| `scripts/grasp-audit-local.sh <ngit-grasp> 02,06,lifecycle 18491` | 0 | Audit itself exit 1: GRASP-01 61/1/0, GRASP-06 11/0/1. Only failure `close_subscription`, waived. |
+| `scripts/grasp-audit-local.sh <ngit-grasp> off 18495` | 1 | GRASP-01 14/48/0, GRASP-06 1/0/11; unwaived failures still fail the script. |
+| `scripts/ngit-e2e-local.sh "$HOME/.local/bin" 18501` | 0 | Stock client flow. |
+
+Criterion (a) is met only under the waiver; (b) and (d) pass locally; (c) is
+still not met. `scripts/test-race.sh` was not rerun.
 
 ## Independent review follow-up
 

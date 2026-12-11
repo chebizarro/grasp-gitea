@@ -1,0 +1,3 @@
+# Audit checks that may fail without failing scripts/grasp-audit-local.sh.
+# Format: check ID, a tab, the reason. Remove a line when its cause is fixed.
+close_subscription	needs a live EVENT on an exact-ID REQ; pinned khatru registers no listener for ID-only filters (phase1-ub4)
