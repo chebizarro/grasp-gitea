@@ -8,7 +8,8 @@ set -euo pipefail
 #   NPUB=npub1...
 #   REPO_ID=myrepo
 # Optional:
-#   GITEA_REPO_HOOK_PATH=/gitea-data/git/repositories/$NPUB/$REPO_ID.git/hooks/pre-receive
+#   GITEA_REPO_HOOK_PATH=/gitea-data/git/repositories/<resolved-owner>/<repo>.git/hooks/pre-receive
+#   Use the physical owner and repository name shown in authenticated /mappings.
 
 require() {
   if [[ -z "${!1:-}" ]]; then

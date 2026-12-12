@@ -2,7 +2,7 @@
 # Run the public GRASP audit against an isolated full bridge and disposable Gitea.
 set -euo pipefail
 
-usage() { echo "Usage: $0 NGIT_GRASP_CHECKOUT [02,03,05,06,lifecycle|off] [PORT_BASE]" >&2; exit 2; }
+usage() { echo "Usage: $0 NGIT_GRASP_CHECKOUT [PROFILES] [PORT_BASE] (profiles: off or a comma-separated list of 02,03,05,06,lifecycle; default 02,06)" >&2; exit 2; }
 mode=audit
 if [[ ${1:-} == --ngit-e2e ]]; then
  mode=ngit
