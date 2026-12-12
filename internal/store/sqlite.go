@@ -212,14 +212,16 @@ type ReflectedEvent struct {
 const DefaultEchoGuardWindow = 5 * time.Minute
 
 type SQLiteStore struct {
+	proposalDB
 	db              *sql.DB
 	archiveBlocked  func(string) bool
 	archiveReadOnly bool
 	// userLocks implements WithUserLock for the single-node backend: an
 	// in-process striped mutex. Cross-node exclusion is the Postgres
 	// backend's job (advisory locks).
-	userLocks   [64]sync.Mutex
-	tenantLocks [64]sync.Mutex
+	userLocks     [64]sync.Mutex
+	tenantLocks   [64]sync.Mutex
+	proposalLocks [64]sync.Mutex
 }
 
 // WithUserLock runs fn while holding an exclusive per-Gitea-user lock.
@@ -554,7 +556,7 @@ func Open(path string) (*SQLiteStore, error) {
 		`CREATE INDEX IF NOT EXISTS idx_auth_audit_occurred ON auth_audit_events(occurred_at);`,
 	}
 
-	for _, stmt := range stmts {
+	for _, stmt := range append(stmts, proposalSchema...) {
 		if _, err := db.Exec(stmt); err != nil {
 			_ = db.Close()
 			return nil, fmt.Errorf("init sqlite schema: %w", err)
@@ -678,7 +680,7 @@ func Open(path string) (*SQLiteStore, error) {
 		}
 	}
 
-	return &SQLiteStore{db: db}, nil
+	return &SQLiteStore{db: db, proposalDB: proposalDB{db: db}}, nil
 }
 
 func ensureSQLiteColumn(db interface {

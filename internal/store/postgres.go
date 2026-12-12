@@ -26,6 +26,7 @@ import (
 // lexicographic time ordering) semantically identical across backends, so
 // the conformance suite — not translation code — is the compatibility proof.
 type PostgresStore struct {
+	proposalDB
 	db *sql.DB
 }
 
@@ -68,7 +69,7 @@ func openPostgres(dsn, schema string) (*PostgresStore, error) {
 			return nil, fmt.Errorf("reopen postgres in schema: %w", err)
 		}
 	}
-	s := &PostgresStore{db: db}
+	s := &PostgresStore{db: db, proposalDB: proposalDB{db: db}}
 	if err := s.ensureSchema(); err != nil {
 		db.Close()
 		return nil, err
@@ -330,7 +331,7 @@ func (s *PostgresStore) ensureSchema() error {
 			detail TEXT NOT NULL DEFAULT ''
 		);`,
 	}
-	for _, stmt := range stmts {
+	for _, stmt := range append(stmts, proposalSchema...) {
 		if _, err := conn.ExecContext(ctx, stmt); err != nil {
 			return fmt.Errorf("postgres schema: %w", err)
 		}
