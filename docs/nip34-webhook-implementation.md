@@ -126,16 +126,17 @@ The bridge also reflects supported Nostr-originated collaboration events into Gi
 - `1621` issues → Gitea issues.
 - `1111` comments → Gitea comments.
 - `1630`/`1632` status changes → Gitea state updates.
-- Nostr patches/PRs (1617/1618) are reflected as Gitea pull requests via tip fetch or `git am` apply → head branch → Gitea PR (`phase1-2gq`); Nostr PR updates (1619) fetch the new tip and move the stored PR head branch, which Gitea reflects on its next branch-sync. Force-updates are expected for rebased PR revisions.
+- Kind 1617 patch series and revisions from the original submitter materialize as one Gitea pull request, with durable per-proposal and per-event state. See [proposal retry](deploy/proposal-retry.md) for series rules and operator recovery. Kind 1618 PRs use tip fetch; kind 1619 updates fetch a new tip and move the existing reflected PR head when the root is known.
 
 ## Compatibility and known limitations
 
 - Historical events already published under `BRIDGE_NSEC` are not re-signed.
-- Events created before a contributor links a signer are not backfilled (`phase1-5ud`).
-- Unlinked contributor actors are skipped and counted by `unlinked_actor_skipped`; the bridge does not forge their content with `BRIDGE_NSEC`.
+- Unlinked contributor events are not published immediately or signed with
+  `BRIDGE_NSEC`. With durable signing enabled, the bounded pending queue is
+  backfilled when the Gitea actor links a signer; trimmed rows cannot be
+  recovered. Immediate skips increment `unlinked_actor_skipped`.
 - Legacy bridge-signed fallback is development-only and rejected when `GRASP_ENV`, `APP_ENV`, or `ENVIRONMENT` is `production`.
 - `maintainers` on `30617` is owner-driven; the bridge honors owner announcements and will not add maintainers itself.
-- Nostr→Gitea reflection covers issues/comments/status (`phase1-ki5`), patches/PRs → Gitea pull requests (`phase1-2gq`), and PR-update (1619) tip updates (`phase1-ooy`).
 - Kind `10317` owner-list cache/rebroadcast is separate work (`phase1-kyg`).
 
 ## Testing

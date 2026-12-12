@@ -1,12 +1,14 @@
 # Retrying a NIP-34 patch proposal
 
 Use the bridge's admin API with the **original signed kind 1617 event**, as
-a JSON object (not a relay message envelope). Do not edit, re-sign, or
-delete database rows.
+a JSON object (not a relay message envelope). Save it as `signed-patch.json`.
+Set `bridge_url` in your shell to the trusted bridge admin origin and use
+its configured `ADMIN_API_TOKEN`. Do not edit, re-sign, or delete database
+rows.
 
 ```sh
-curl --fail-with-body "$BRIDGE_URL/admin/proposals/retry" \
-  -H "Authorization: Bearer $BRIDGE_API_TOKEN" \
+curl --fail-with-body "$bridge_url/admin/proposals/retry" \
+  -H "Authorization: Bearer $ADMIN_API_TOKEN" \
   -H 'Content-Type: application/json' \
   -H 'X-Grasp-Operator: on-call' \
   --data-binary @signed-patch.json
