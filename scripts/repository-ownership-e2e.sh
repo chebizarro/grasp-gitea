@@ -12,7 +12,7 @@ volume="$project-gitea-data"
 export COMPOSE_PROJECT_NAME="$project" E2E_GITEA_DATA_VOLUME="$volume"
 export COMPOSE_FILE="$repo_root/deploy/docker-compose.phase1-e2e.yml:$repo_root/deploy/docker-compose.hardening.yml:$repo_root/deploy/docker-compose.fullproxy.yml"
 export E2E_NGINX_CONFIG=/dev/null E2E_TLS_CERT=/dev/null E2E_TLS_KEY=/dev/null # nginx is not started
-export GITEA_ADMIN_USER=e2e-admin GITEA_IMAGE=gitea/gitea:1.24.6
+export GITEA_ADMIN_USER=e2e-admin GITEA_IMAGE="${GITEA_IMAGE:-gitea/gitea:1.24.6}"
 export USER_UID=1000 USER_GID=1000 BRIDGE_TOKENS_ENABLED=false
 export GITEA_REPO_OWNERSHIP_AUTO_REPAIR=false
 export GRASP_ADMIN_TOKEN_FILE="$tmp/grasp-admin-api-token"
