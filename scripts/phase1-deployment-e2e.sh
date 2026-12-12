@@ -42,12 +42,7 @@ openssl req -x509 -newkey rsa:2048 -nodes -days 1 \
   -subj '/CN=grasp.test' \
   -addext 'subjectAltName=DNS:grasp.test' \
   -keyout "$E2E_TLS_KEY" -out "$E2E_TLS_CERT" >/dev/null 2>&1
-sed \
-  -e 's/YOUR_DOMAIN/grasp.test/g' \
-  -e "s/REPLACE_WITH_GRASP_EDGE_SHARED_SECRET/${edge_secret}/g" \
-  -e 's#/etc/letsencrypt/live/grasp.test/fullchain.pem#/etc/nginx/tls/tls.crt#g' \
-  -e 's#/etc/letsencrypt/live/grasp.test/privkey.pem#/etc/nginx/tls/tls.key#g' \
-  "$repo_root/deploy/nginx/gitea-vhost.conf.example" > "$E2E_NGINX_CONFIG"
+write_single_bridge_e2e_vhost "$repo_root/deploy/nginx/gitea-vhost.conf.example" "$edge_secret"
 
 start_e2e_gitea phase1-e2e
 

@@ -72,6 +72,19 @@ start_e2e_gitea() {
   export E2E_GITEA_ADMIN_TOKEN
 }
 
+# The production vhost uses two replicas. These suites start one bridge,
+# which serves HTTP and the embedded relay on distinct ports.
+write_single_bridge_e2e_vhost() {
+  local template=$1 edge_secret=$2
+  sed -e 's/YOUR_DOMAIN/grasp.test/g' \
+    -e "s/REPLACE_WITH_GRASP_EDGE_SHARED_SECRET/${edge_secret}/g" \
+    -e 's/server grasp-bridge-a:/server grasp-bridge:/' \
+    -e '/server grasp-bridge-b:/d' \
+    -e 's#/etc/letsencrypt/live/grasp.test/fullchain.pem#/etc/nginx/tls/tls.crt#g' \
+    -e 's#/etc/letsencrypt/live/grasp.test/privkey.pem#/etc/nginx/tls/tls.key#g' \
+    "$template" >"$E2E_NGINX_CONFIG"
+}
+
 write_e2e_upstream() {
 cat >"$E2E_UPSTREAM_CONFIG" <<'NGINX'
 server {
