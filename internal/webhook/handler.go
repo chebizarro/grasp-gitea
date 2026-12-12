@@ -411,6 +411,23 @@ func (h *Handler) handlePR(ctx context.Context, body []byte) error {
 		if h.wasReflected(ctx, mapping.GiteaRepoID, index, kind, fingerprint, scope) {
 			return nil
 		}
+		if p.Action == "opened" {
+			now := time.Now()
+			if h.now != nil {
+				now = h.now()
+			}
+			window := h.echoGuardWindow
+			if window <= 0 {
+				window = store.DefaultEchoGuardWindow
+			}
+			matched, err := h.store.CheckProposalOpenEcho(ctx, mapping.GiteaRepoID, index, kind, p.PullRequest.Head.Ref, fingerprint, now.Add(-window))
+			if err != nil {
+				return fmt.Errorf("check pending proposal echo: %w", err)
+			}
+			if matched {
+				return nil
+			}
+		}
 	}
 
 	euc := h.eucForRepo(ctx, mapping, p.Repository, p.PullRequest.Base.Ref)

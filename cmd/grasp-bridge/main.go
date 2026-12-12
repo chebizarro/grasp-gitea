@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"crypto/sha256"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -32,6 +33,7 @@ import (
 	"github.com/sharegap/grasp-gitea/internal/loom"
 	"github.com/sharegap/grasp-gitea/internal/nip05affiliation"
 	"github.com/sharegap/grasp-gitea/internal/nip05resolve"
+	"github.com/sharegap/grasp-gitea/internal/nostrauthz"
 	"github.com/sharegap/grasp-gitea/internal/nostrmetrics"
 	"github.com/sharegap/grasp-gitea/internal/outbox"
 	"github.com/sharegap/grasp-gitea/internal/policy"
@@ -935,9 +937,37 @@ func main() {
 	}
 
 	reflectorSvc := reflector.New(st, giteaClient, cfg.GiteaRepositoriesDir, logger)
+	if postgresStore != nil {
+		reflectorSvc.SetProposalStore(postgresStore)
+	}
 	if hydrator != nil {
 		reflectorSvc.SetParityGitGate(admission.WithCurrentReflection)
 	}
+	apiServer.SetProposalRetrier(func(ctx context.Context, raw json.RawMessage, actor string) (any, error) {
+		var ev nostr.Event
+		if err := json.Unmarshal(raw, &ev); err != nil {
+			return nil, err
+		}
+		var coord *nostrauthz.RepositoryCoordinate
+		if cfg.GRASP08Enabled {
+			if admission == nil {
+				return nil, errors.New("proposal admission unavailable")
+			}
+			address, visible, err := admission.Visible(ctx, ev)
+			if err != nil {
+				return nil, err
+			}
+			if !visible {
+				return nil, fmt.Errorf("proposal is not currently admitted")
+			}
+			c, err := nostrauthz.ParseRepositoryCoordinate(address)
+			if err != nil {
+				return nil, err
+			}
+			coord = &c
+		}
+		return reflectorSvc.RetryProposal(ctx, &ev, actor, coord)
+	})
 	reflectorSvc.SetStatusSyncEnabled(cfg.NIP34StatusSyncEnabled)
 	if cfg.GRASP08Enabled {
 		reflectorSvc.SetLocalStatusAuthority(privateStatusAuthority(admission))

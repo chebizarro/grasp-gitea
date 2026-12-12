@@ -35,6 +35,7 @@ const (
 )
 
 type Server struct {
+	retryProposal           func(context.Context, json.RawMessage, string) (any, error)
 	private                 *privateBoundary
 	privateRequired         bool
 	contributorGit          http.Handler
@@ -202,6 +203,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/admin/policy", s.requireAuth(method(http.MethodGet, s.policyDocument)))
 	mux.HandleFunc("/admin/policy/", s.requireAuth(s.policyGroup))
 	mux.HandleFunc("/admin/tenants/", s.requireAuth(s.tenantAction))
+	mux.HandleFunc("/admin/proposals/retry", method(http.MethodPost, s.requireAuth(s.retryPatchProposal)))
 	if s.scimHandler != nil {
 		mux.Handle("/scim/v2/", s.scimHandler)
 	}

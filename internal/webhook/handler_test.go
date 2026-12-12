@@ -1014,6 +1014,34 @@ func TestPROpenedSkipsBridgeReflectedObject(t *testing.T) {
 	}
 }
 
+func TestProposalOpenEchoBeforeAndAfterConfirmation(t *testing.T) {
+	h, fake, st := newTestHandler(t, "")
+	seedMapping(t, st)
+	h.now = time.Now
+	ctx := context.Background()
+	payload := PullRequestPayload{Action: "opened", Number: 7, Repository: Repository{ID: testGiteaID}}
+	payload.PullRequest.Title = "Reflected proposal"
+	payload.PullRequest.Body = "<!-- grasp-proposal:private-intent -->"
+	payload.PullRequest.Head.Ref = "grasp-reflected/series"
+	payload.PullRequest.Base.Ref = "main"
+	ref := store.ReflectedEvent{
+		NostrEventID: "proposal-root", GiteaRepoID: testGiteaID, GiteaIndex: 7,
+		Kind: int(nostr.KindGitPullRequest), HeadBranch: payload.PullRequest.Head.Ref,
+		EchoFingerprint: echofp.PROpen(payload.PullRequest.Title, payload.PullRequest.Body),
+	}
+	if err := st.ArmProposalOpen(ctx, ref); err != nil {
+		t.Fatal(err)
+	}
+	post(t, h, "pull_request", payload, "")
+	if err := st.ConfirmProposalOpen(ctx, ref); err != nil {
+		t.Fatal(err)
+	}
+	post(t, h, "pull_request", payload, "")
+	if got := fake.kinds(); len(got) != 0 {
+		t.Fatalf("bridge-reflected proposal echoed to Nostr: %v", got)
+	}
+}
+
 func TestPRSynchronizedSkipsBridgeReflectedUpdateOnce(t *testing.T) {
 	h, fake, st := newTestHandler(t, "")
 	seedMapping(t, st)

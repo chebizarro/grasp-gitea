@@ -69,6 +69,8 @@ type PatchRejectionPublisher interface {
 
 // Reflector reflects verified Nostr collaboration events into Gitea.
 type Reflector struct {
+	proposals               store.ProposalStore
+	proposalEcho            proposalEchoStore
 	parityGitGate           func(context.Context, nostr.Event, store.Mapping, func(func() error) error) (bool, error)
 	store                   Store
 	gitea                   GiteaClient
@@ -84,13 +86,16 @@ func New(st Store, g GiteaClient, repositoriesDir string, logger *slog.Logger) *
 	if logger == nil {
 		logger = slog.Default()
 	}
-	return &Reflector{
+	r := &Reflector{
 		store:               st,
 		gitea:               g,
 		repositoriesDir:     repositoriesDir,
 		logger:              logger,
 		validateGitCloneURL: safefetch.ValidateGitCloneURL,
 	}
+	r.proposals, _ = st.(store.ProposalStore)
+	r.proposalEcho, _ = st.(proposalEchoStore)
+	return r
 }
 
 func (r *Reflector) SetParityGitGate(gate func(context.Context, nostr.Event, store.Mapping, func(func() error) error) (bool, error)) {
@@ -135,6 +140,10 @@ func (r *Reflector) handle(ctx context.Context, ev *nostr.Event, relayURL string
 		return fmt.Errorf("reflector not configured")
 	}
 
+	if r.managesProposal(ev) {
+		_, err := r.handleProposal(ctx, ev, coord)
+		return err
+	}
 	processed, err := r.store.EventProcessed(ctx, ev.ID.Hex())
 	if err != nil {
 		return fmt.Errorf("check processed event: %w", err)
@@ -204,7 +213,7 @@ func (r *Reflector) handle(ctx context.Context, ev *nostr.Event, relayURL string
 	case nostr.KindPatch, nostr.KindGitPullRequest:
 		success, err = r.reflectPatch(ctx, mapping, ev)
 	case nostr.KindGitPullRequestUpdate:
-		success, err = r.reflectPRUpdate(ctx, mapping, ev)
+		success, err = r.reflectBoundPRUpdate(ctx, mapping, ev)
 	}
 	if errors.Is(err, nostrauthz.ErrUnauthorized) {
 		r.logger.Warn("reflector: rejected unauthorized issue status", "event", ev.ID.Hex(), "pubkey", ev.PubKey.Hex())
@@ -865,7 +874,11 @@ func resolveBaseBranch(ctx context.Context, repoPath string) (string, error) {
 }
 
 func applyPatchContentBranch(ctx context.Context, repoPath string, base string, branch string, content string) error {
-	baseCommit, err := bareOutput(ctx, repoPath, "rev-parse", "--verify", "refs/heads/"+base+"^{commit}")
+	return applyPatchContentRef(ctx, repoPath, "refs/heads/"+base, "refs/heads/"+branch, content)
+}
+
+func applyPatchContentRef(ctx context.Context, repoPath, baseRef, targetRef, content string) error {
+	baseCommit, err := bareOutput(ctx, repoPath, "rev-parse", "--verify", baseRef+"^{commit}")
 	if err != nil {
 		return err
 	}
@@ -899,7 +912,7 @@ func applyPatchContentBranch(ctx context.Context, repoPath string, base string, 
 	if err != nil {
 		return err
 	}
-	return bareRun(ctx, repoPath, "update-ref", "refs/heads/"+branch, strings.TrimSpace(head))
+	return bareRun(ctx, repoPath, "update-ref", targetRef, strings.TrimSpace(head))
 }
 
 func bareRun(ctx context.Context, repoPath string, args ...string) error {

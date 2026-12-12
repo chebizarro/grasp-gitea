@@ -122,6 +122,7 @@ type PullRequest struct {
 	Index   int64  `json:"index"`
 	Number  int64  `json:"number,omitempty"`
 	Title   string `json:"title"`
+	Body    string `json:"body"`
 	State   string `json:"state"`
 	HTMLURL string `json:"html_url"`
 }
