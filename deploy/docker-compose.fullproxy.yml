@@ -4,12 +4,15 @@
 
 services:
   grasp-bridge:
-    entrypoint: ["/bin/sh", "-ec"]
+    entrypoint: ["/usr/local/bin/grasp-bridge-entrypoint"]
     command:
+      - /bin/sh
+      - -ec
       - |
-        export ADMIN_API_TOKEN="$$(cat /run/secrets/grasp-admin-api-token)"
-        export GRASP_CREDENTIAL_KEYS="$$(cat /run/secrets/grasp-credential-keys)"
-        export GRASP_EDGE_SHARED_SECRET="$$(cat /run/secrets/grasp-edge-shared-secret)"
+        ADMIN_API_TOKEN="$$(cat /run/grasp-secrets/grasp-admin-api-token)"
+        GRASP_CREDENTIAL_KEYS="$$(cat /run/grasp-secrets/grasp-credential-keys)"
+        GRASP_EDGE_SHARED_SECRET="$$(cat /run/grasp-secrets/grasp-edge-shared-secret)"
+        export ADMIN_API_TOKEN GRASP_CREDENTIAL_KEYS GRASP_EDGE_SHARED_SECRET
         exec grasp-bridge
     environment:
       # Step 1 of the cutover: proxy on, tokens off. Flip BRIDGE_TOKENS_ENABLED

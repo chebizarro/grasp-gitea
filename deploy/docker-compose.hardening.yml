@@ -18,10 +18,28 @@ services:
     depends_on:
       grasp-hook-install:
         condition: service_completed_successfully
-    entrypoint: ["/bin/sh", "-ec"]
+    # Root is only for volume/secret setup; the image entrypoint drops to
+    # Gitea's git identity before executing this command.
+    user: "0:0"
+    entrypoint: ["/usr/local/bin/grasp-bridge-entrypoint"]
+    read_only: true
+    cap_drop: [ALL]
+    cap_add: [CHOWN, DAC_OVERRIDE, FOWNER, SETUID, SETGID]
+    security_opt: [no-new-privileges:true]
+    tmpfs:
+      - /run/grasp-secrets:rw,nosuid,nodev,noexec,mode=0700
+      - /tmp:rw,nosuid,nodev,noexec,mode=1777
     command:
-      - export ADMIN_API_TOKEN="$$(cat /run/secrets/grasp-admin-api-token)"; exec grasp-bridge
+      - /bin/sh
+      - -ec
+      - |
+        ADMIN_API_TOKEN="$$(cat /run/grasp-secrets/grasp-admin-api-token)"
+        export ADMIN_API_TOKEN
+        exec grasp-bridge
     environment:
+      USER_UID: ${USER_UID:-1000}
+      USER_GID: ${USER_GID:-1000}
+      GITEA_REPO_OWNERSHIP_AUTO_REPAIR: ${GITEA_REPO_OWNERSHIP_AUTO_REPAIR:-false}
       GRASP_ENV: production
       EMBEDDED_RELAY: "true"
       EMBEDDED_RELAY_PORT: "3334"
@@ -49,6 +67,8 @@ services:
         condition: service_completed_successfully
     # Do not publish port 3000. Only canonical nginx may reach this service.
     environment:
+      USER_UID: ${USER_UID:-1000}
+      USER_GID: ${USER_GID:-1000}
       GITEA__SERVICE__ENABLE_REVERSE_PROXY_AUTHENTICATION: "true"
       GITEA__SERVICE__ENABLE_REVERSE_PROXY_AUTHENTICATION_API: "false"
       GITEA__SERVICE__ENABLE_REVERSE_PROXY_AUTO_REGISTRATION: "false"

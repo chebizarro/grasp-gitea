@@ -16,6 +16,8 @@ func TestBridgeEntrypointRejectsUnsafeIdentity(t *testing.T) {
 		{"USER_UID=0", "USER_GID=1000"},
 		{"USER_UID=1000", "USER_GID=0"},
 		{"USER_UID=not-a-number", "USER_GID=1000"},
+		{"USER_UID=2147483648", "USER_GID=1000"},
+		{"USER_UID=1000", "USER_GID=999999999999999999999999999"},
 	} {
 		cmd := exec.Command("sh", script, "true")
 		cmd.Env = env

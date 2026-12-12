@@ -41,7 +41,9 @@ RUN --mount=type=secret,id=git-credentials,target=/root/.git-credentials \
 	go mod download all
 COPY . .
 RUN CGO_ENABLED=1 GOOS=linux GOARCH=amd64 go build -tags "${BUILD_TAGS}" -o /out/grasp-bridge ./cmd/grasp-bridge
-RUN CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -o /out/grasp-pre-receive ./cmd/grasp-pre-receive
+# The hook's transitive store dependency uses SQLite's CGO types. Keep the
+# hook portable across Gitea images by statically linking with Alpine's musl.
+RUN CGO_ENABLED=1 GOOS=linux GOARCH=amd64 go build -ldflags '-linkmode external -extldflags -static' -o /out/grasp-pre-receive ./cmd/grasp-pre-receive
 
 FROM alpine:3.20@sha256:d9e853e87e55526f6b2917df91a2115c36dd7c696a35be12163d44e6e2a4b6bc
 # Hive-CI remains experimental: this runtime intentionally does not bundle
