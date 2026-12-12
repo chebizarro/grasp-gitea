@@ -25,10 +25,9 @@ Its Go import metadata maps
 `git.sharegap.net/cascadia/cascadia-nips/generated/go` to the repository root
 `git.sharegap.net/cascadia/cascadia-nips`, so the same host credential covers
 both the root repository lookup and the generated subdirectory module.
-That import metadata is currently served without authentication; the
-credential helper authenticates only the subsequent Git fetch. If the forge
-ever protects `?go-get=1` metadata, this path must move to a protected module
-proxy because Git credentials cannot authenticate Go's metadata request.
+The credential helper authenticates the Git fetch, not Go's earlier
+`?go-get=1` metadata request. The metadata was served anonymously in the
+2026-12-05 check; a forge policy change can independently break this recipe.
 
 ## One-time setup on the build host
 
@@ -70,7 +69,8 @@ GRASP_GIT_CREDENTIALS=/var/run/secrets/grasp/git-credentials \
   make docker-build-full
 ```
 
-The direct `docker build` invocation is equivalent:
+For a direct build, first check that the credential file is nonempty and
+outside the build context. The equivalent build flags are:
 
 ```sh
 DOCKER_BUILDKIT=1 docker build \
@@ -105,30 +105,22 @@ with `GRASP_GIT_CREDENTIALS` and `make docker-build-full`.
 
 ## Docker Compose builds
 
-Every checked-in Compose file that builds the bridge declares the same
-`git-credentials` build secret. Set `GRASP_GIT_CREDENTIALS` to a protected
-file outside the checkout before `docker compose build` or an E2E target that
-builds the image. Compose mounts it only for the Dockerfile download step.
+The two root Compose examples and the E2E build configurations supply the
+`git-credentials` build secret. The shared service fragment
+`deploy/bridge-service.yml` does not declare the secret on its own. Set
+`GRASP_GIT_CREDENTIALS` to a protected file outside the checkout before
+building with one of the complete file sets.
 
-## Optional: public/anonymous builds
-
-For CI paths that build only the OSS surface (no private-module code
-required), pass `--build-arg PRIVATE_MODULE_AUTH=optional`. The Dockerfile
-will still attempt `go mod download`; if the private modules are actually
-required by `go.mod`, the build fails with the underlying Go module error
-rather than the friendly credential message.
+`PRIVATE_MODULE_AUTH=optional` only skips the Dockerfile's credential
+presence check; it does not skip private-module downloads or turn this
+checkout into a public-only build.
 
 ## Verifying the built image does not leak the credential
 
-The BuildKit secret mount type never writes the file into any layer. To
-audit:
-
-```sh
-docker history grasp-bridge:<tag> --no-trunc | grep -i credential || true
-docker save grasp-bridge:<tag> | tar -x -O | grep -a credentials || true
-```
-
-Both should be empty.
+A BuildKit secret mount is not itself a layer. The Dockerfile must not copy
+it or echo it. Docker history can legitimately show the secret's name and
+mount path; that is not evidence that the secret value was embedded. A grep
+for the word `credential` cannot establish that the image is free of secrets.
 
 ## Failure modes
 

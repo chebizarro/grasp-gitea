@@ -1,4 +1,6 @@
-# Apply only during the cutover in docs/fullproxy-cutover-runbook.md.
+# Apply with the hardening overlay and your deployment's base file, as
+# described in docs/fullproxy-cutover-runbook.md. The entrypoint depends on
+# hardening's UID/GID, writable setup mounts and capabilities.
 # Gitea must not publish any ports. Remove publications from the base file:
 # Compose merges ports additively, and direct access bypasses the bridge.
 

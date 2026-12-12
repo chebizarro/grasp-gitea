@@ -2,7 +2,10 @@
 # Combine with the deployment's base Gitea/bridge compose file. The one-shot
 # installer copies the hook from the bridge image into a volume mounted by both
 # containers, so the path written into repository hook scripts exists inside
-# the Gitea container where receive-pack executes.
+# the Gitea container where receive-pack executes. Match USER_UID/USER_GID
+# to Gitea's numeric Git identity (default 1000:1000). Check repository
+# ownership before upgrading; repair is offline and opt-in. See
+# docs/designs/repository-volume-ownership.md.
 services:
   grasp-hook-install:
     image: ${GRASP_BRIDGE_IMAGE:-grasp-bridge:local-full}

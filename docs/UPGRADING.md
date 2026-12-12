@@ -4,6 +4,44 @@ Breaking and behaviour-changing updates, newest first.
 
 ---
 
+## Repository volume ownership and patch proposals
+
+The hardened and full-proxy deployment now uses the image entrypoint. The
+bridge no longer runs as root: setup stages secrets and prepares bridge data
+and the shared hook socket directory, then drops to Gitea's numeric Git
+`USER_UID` and `USER_GID`. The hardening overlay defaults both to `1000`.
+Check `id git` inside your Gitea container and use the actual IDs for both
+services. For a native install, run the bridge as the corresponding OS user.
+Make separately mounted data and signing files accessible to that identity
+without relaxing owner-only secret permissions.
+
+Before starting the new image, stop all bridge and Gitea writers and back up
+Gitea's repositories and the bridge database. Inspect existing repository
+ownership, especially files previously created by a root bridge. Correct
+ownership offline using the bridge's logged per-repository instructions or
+the [one-shot entrypoint repair](designs/repository-volume-ownership.md#preflight-and-maintenance).
+`GITEA_REPO_OWNERSHIP_AUTO_REPAIR` defaults to false; do not leave it enabled
+in the normal service. Startup and provisioning check ownership, and the
+`repository_ownership` check appears in `/ready`. Do not bypass a failing
+check by running the bridge as root.
+
+Remove `GRASP05_ARCHIVE_MODE` from deployment configuration. Enable the
+profile with `GRASP05_ENABLED` and choose archive admission and write policy
+as described in the [archive guide](deploy/grasp05-archive.md). Do not carry
+forward `docker-compose.phase3.override.yml` or
+`deploy/fp32-compose.override.yml`; neither is shipped. Use the maintained
+[full-proxy cutover recipe](fullproxy-cutover-runbook.md) for that topology.
+
+Store initialization creates `patch_proposals` and `patch_proposal_events`
+automatically (SQLite and PostgreSQL schema initialization); do not create
+or edit the tables by hand. To materialize an older recorded-only kind
+1617 event, submit the original signed JSON to the admin-bearer-protected
+[`POST /admin/proposals/retry`](deploy/proposal-retry.md). Update any policy
+client that appends data after a JSON value: the policy group PUT now returns
+`400` for trailing JSON or other trailing non-whitespace data.
+
+---
+
 ## NIP-C1 act and secret sealing
 
 For parity act, configure `GRASP_CI_ACT_EXECUTOR_FILE` with an absolute path

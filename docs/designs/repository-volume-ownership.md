@@ -22,7 +22,17 @@ Directories require owner `rwx`; mutable files (`HEAD`, `config`, `packed-refs`,
 
 Do not repair a live volume. Stop **all** bridge and Gitea writers, verify the intended target IDs, inspect the reported physical path and any alternates, and back up the volume. The bridge logs a guarded per-repository command for ownership/mode drift. To instead use the existing opt-in repair on the whole standard two-level Gitea repository tree, run a one-shot bridge container with `GITEA_REPO_OWNERSHIP_AUTO_REPAIR=true` and a non-writing command such as `true`. That root step rejects symlinks, hard links and special files, validates alternates, and aborts on repair failure. It never follows alternate object directories. Remove the repair override before restarting normal services. Do not clear unexpected symlinks or hard links blindly; investigate how they were created.
 
-## Local proof
+For the file set configured in the [full-proxy runbook](../fullproxy-cutover-runbook.md#1-deploy-the-bridge-with-full-proxy-on-tokens-off),
+the one-shot command, **after stopping all writers and taking a backup**, is:
+
+```sh
+grasp_compose run --rm --no-deps -e GITEA_REPO_OWNERSHIP_AUTO_REPAIR=true grasp-bridge true
+```
+
+This overrides the service command, not the entrypoint. Inspect its output
+and verify `/ready` after restarting normally without the repair setting.
+
+## Local integration check
 
 With Docker, Compose, and the BuildKit credential file configured:
 

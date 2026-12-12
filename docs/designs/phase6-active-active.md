@@ -222,11 +222,9 @@ backend swap covers.
    before enabling `POSTGRES_DSN`. Startup refuses an empty Postgres takeover
    when any of those SQLite tables contain rows; operators intentionally
    starting fresh may acknowledge the abandonment with
-   `POSTGRES_ALLOW_EMPTY_TAKEOVER=true`. `scripts/phase6-active-active-e2e.sh`
-   starts Postgres plus two bridge replicas behind nginx and proves cross-node
-   replay single-use, session handoff, maintenance single-holder behavior, and
-   identity/signer convergence. Production rollout and the broader load/chaos
-   suite remain owned by `phase1-fww`.
+   `POSTGRES_ALLOW_EMPTY_TAKEOVER=true`. The local two-replica fixture
+   exercises replay single-use, session handoff, maintenance leadership and
+   identity/signer convergence (see the launcher limitation below).
 
 ## Explicitly out of scope here
 
@@ -238,10 +236,9 @@ backend swap covers.
 
 ## Verification
 
-Run `scripts/phase6-active-active-e2e.sh`. It builds the bridge image, starts a
-fresh Postgres database and two independently persisted bridge replicas behind
-nginx, checks both replicas selected Postgres, and executes the distributed
-store invariants through two independent clients. The script always removes
-its containers and volumes. This is local deployment proof; production
-capacity, failover, and chaos validation remain deploy-time work in
-`phase1-fww`.
+The local `scripts/phase6-active-active-e2e.sh` fixture uses a fresh Postgres
+and two independently persisted bridge replicas behind nginx. The current
+Compose fixture does not pass the `USER_UID` and `USER_GID` required by the
+image entrypoint. Do not treat a previous local result as qualification of
+this launcher on the current image. The chaos runner uses the same fixture.
+Production capacity and failover remain unverified.

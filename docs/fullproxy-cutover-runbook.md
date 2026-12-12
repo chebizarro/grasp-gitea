@@ -41,17 +41,15 @@ scopes a user's bridge scopes need (`write:repository` for Git and LFS,
 `write:package` for packages, a non-admin union for `api:*`); a PAT is
 rotated to a wider union when a new scope is first used.
 
-Gitea 1.26.2 issues these package/registry JWTs with a hard-coded 24-hour
-lifetime (`services/packages/auth.go`) and exposes no `app.ini` setting to
-shorten it. Managed tenant Docker scopes are checked against live tenant state,
+A 24-hour lifetime was observed in deployment. Do not assume the Gitea
+image you run has a short or configurable lifetime. Managed tenant Docker
+scopes are checked against live tenant state,
 membership, enabled-family policy, and explicit name allocation before this
 exchange. That promptly blocks issuance of a new JWT after suspension or
 revocation, but an already-issued JWT remains usable for up to the deployed
-24-hour bound; never advertise the Docker adapter as promptly revocable.
-A deployment on that release may perform the full-proxy cutover
-with `BRIDGE_TOKENS_ENABLED=false`, but must not enable bridge tokens for
-container traffic unless it explicitly accepts a 24-hour revocation bound or
-moves to a Gitea build/release with a suitably bounded token lifetime.
+expiry; never advertise the Docker adapter as promptly revocable. Leave
+`BRIDGE_TOKENS_ENABLED=false` unless the measured lifetime satisfies your
+revocation policy or container traffic is excluded by your deployment.
 
 ## Prerequisites
 
@@ -61,11 +59,9 @@ moves to a Gitea build/release with a suitably bounded token lifetime.
    the single most important precondition.
 
    Compose merges `ports` additively, so an overlay cannot remove a
-   publication declared in the base file — delete it there. Verify:
-
-   ```bash
-   docker compose config | grep -A5 'gitea:' | grep -i published   # expect no output
-   ```
+   publication declared in the base file — delete it there. Inspect the
+   `gitea` service's `ports` in the fully merged `docker compose config`
+   output using the same file list as for deployment.
 
    Then confirm from a host **outside** the deployment network that the port
    is closed. Checking from inside proves nothing.
@@ -77,12 +73,14 @@ moves to a Gitea build/release with a suitably bounded token lifetime.
 
    ```bash
    GITEA_URL=http://127.0.0.1:3000 \
-   GITEA_ADMIN_USER=<admin> GITEA_ADMIN_PAT=<admin pat> \
-   TEST_USER=<non-admin login> TEST_PRIVATE_REPO=<owner/name> \
+   GITEA_ADMIN_USER="$gitea_admin_login" GITEA_ADMIN_PAT="$gitea_admin_pat" \
+   TEST_USER="$test_login" TEST_PRIVATE_REPO="$test_owner_repo" \
    PUBLIC_URL=https://git.example.com \
    bash scripts/z88-gitea-validate.sh
    ```
 
+   First set the four shell variables in the example to your administrator
+   login, admin PAT, non-admin test login and test private `owner/repo`.
    Confirm against the exact image you run:
    - `POST /api/v1/users/{username}/tokens` works with **Basic** auth using
      the admin login + admin PAT. The `Authorization: token` header does not
@@ -90,8 +88,8 @@ moves to a Gitea build/release with a suitably bounded token lifetime.
    - The PAT scope string `write:repository` is accepted by
      `AccessTokenScope.Normalize`.
    - Git smart HTTP accepts a PAT as the Basic password.
-   - `ENABLE_REVERSE_PROXY_AUTHENTICATION = true` and
-     `REVERSE_PROXY_AUTHENTICATION_USER = X-Grasp-Auth-User` are set
+   - `[service] ENABLE_REVERSE_PROXY_AUTHENTICATION = true` and
+     `[security] REVERSE_PROXY_AUTHENTICATION_USER = X-Grasp-Auth-User` are set
      (`deploy/gitea/app.ini.phase3.snippet`).
    - `ROOT_URL` equals the canonical public origin.
 
@@ -124,9 +122,15 @@ Do these in order. Steps 1–3 are reversible with no user impact.
 
 Apply the full-proxy overlay, which carries the new secrets and settings.
 `docker-compose.yml` below is your deployment's own base Compose file (with
-the Gitea and bridge services); this repository does not contain one. The
-hardening overlay also needs `GRASP_ADMIN_TOKEN_FILE` set to the admin-token
-secret file.
+the Gitea and bridge services); this repository does not contain one. Use a
+full bridge image with the embedded relay and the current image entrypoint.
+Set `GRASP_BRIDGE_IMAGE` to the same tag as the bridge so the hook installer
+copies the matching binary. Export `GITEA_ADMIN_USER` and set
+`GRASP_ADMIN_TOKEN_FILE` to the host file holding the bridge's admin API
+token (not the Gitea PAT). Both overlays use the image entrypoint; the
+hardening overlay sets `USER_UID`/`USER_GID` on both services. Check existing
+volume ownership and secret access before the cutover; see
+[upgrade instructions](UPGRADING.md#repository-volume-ownership-and-patch-proposals).
 
 If the bridge has run before, `GRASP_CONFIG_PATH` already exists and its
 `full_proxy.enabled` value wins over `GITEA_FULL_PROXY_ENABLED`. Check it with
@@ -134,17 +138,20 @@ If the bridge has run before, `GRASP_CONFIG_PATH` already exists and its
 or by editing the file and sending `SIGHUP`.
 
 ```bash
+umask 077
 mkdir -p ./secrets
 echo "current:$(openssl rand -base64 32)" > ./secrets/grasp-credential-keys
 openssl rand -base64 32 > ./secrets/grasp-edge-shared-secret
 chmod 600 ./secrets/grasp-credential-keys ./secrets/grasp-edge-shared-secret
 
-GITEA_ADMIN_USER=<admin login> \
-docker compose \
-  -f docker-compose.yml \
-  -f deploy/docker-compose.hardening.yml \
-  -f deploy/docker-compose.fullproxy.yml \
-  up -d grasp-bridge
+grasp_compose() {
+  docker compose \
+    -f docker-compose.yml \
+    -f deploy/docker-compose.hardening.yml \
+    -f deploy/docker-compose.fullproxy.yml "$@"
+}
+grasp_compose config --quiet
+grasp_compose up -d grasp-bridge
 ```
 
 The overlay defaults to `GITEA_FULL_PROXY_ENABLED=true` and
@@ -154,10 +161,10 @@ hardening overlay keeps working for deployments that have not cut over.
 
 nginx is still on the legacy config, so the new fallback carries no traffic
 yet. Confirm the bridge starts and reports ready — `/ready` now includes an
-upstream reachability probe:
+upstream reachability probe as well as repository ownership:
 
 ```bash
-docker compose exec grasp-bridge wget -qO- http://127.0.0.1:8090/ready
+grasp_compose exec grasp-bridge wget -qO- http://127.0.0.1:8090/ready
 ```
 
 Query it on the bridge directly rather than through the public origin: until
@@ -167,15 +174,14 @@ the cutover, the public `/ready` may not be routed to the bridge.
 
 ```bash
 cp deploy/nginx/gitea-vhost.conf.example /etc/nginx/conf.d/gitea.conf
+# Set both upstream blocks to your actual services (for one bridge,
+# replace the grasp-bridge-a/b entries with a single grasp-bridge entry).
 # Edit every YOUR_DOMAIN occurrence, the certificate paths, and
 # REPLACE_WITH_GRASP_EDGE_SHARED_SECRET (must match ./secrets/grasp-edge-shared-secret).
 # YOUR_DOMAIN appears in the redirect and handoff audience on purpose: those
 # must not be derived from the client-supplied Host header.
 nginx -t && nginx -s reload
 ```
-
-The config was written without a running nginx available, so `nginx -t` is the
-first real syntax validation it gets. Do not skip it.
 
 `nginx -t` must pass before reloading. A failed reload leaves the old config
 running, which is safe.
@@ -200,8 +206,14 @@ Only after step 3 is clean:
 BRIDGE_TOKENS_ENABLED=true
 AUTH_ENABLED=true
 GITEA_ADMIN_USER=<admin login owning GITEA_ADMIN_TOKEN>
-GRASP_CREDENTIAL_KEYS=current:<base64 32 bytes>
 ```
+
+Keep the key ring in the mounted credential-keys file from step 1. Set
+`BRIDGE_PUBLIC_URL` to the public HTTPS origin and `SIGNER_MASTER_KEY` for
+durable signing in production. Pass these values and `AUTH_ENABLED` into
+the bridge service in your base deployment; merely setting a Compose
+interpolation variable does not pass it through. Recreate the bridge using
+the same file list from step 1.
 
 The bridge refuses to start with tokens enabled unless full proxy, auth, the
 key ring, the admin user, and the public URL are all configured — minting
@@ -220,14 +232,10 @@ cp deploy/nginx/gitea-vhost.legacy.conf.example /etc/nginx/conf.d/gitea.conf
 nginx -t && nginx -s reload
 ```
 
-Then on the bridge set:
-
-```
-GITEA_FULL_PROXY_ENABLED=false
-BRIDGE_TOKENS_ENABLED=false
-```
-
-**Both are required.** In the legacy topology, conventional git, package, and
+Disable `BRIDGE_TOKENS_ENABLED` in the bridge environment and disable full
+proxy in the persisted policy (`PUT /admin/policy/full_proxy` or edit the
+file and send `SIGHUP`); also set `GITEA_FULL_PROXY_ENABLED=false` for future
+bootstraps. Restart with the updated environment. **Both features must be off.** In the legacy topology, conventional git, package, and
 API requests bypass the bridge, so bridge-token scopes are not enforced on
 those surfaces.
 
@@ -238,10 +246,9 @@ After rolling back:
   rejects it locally rather than forwarding it. Clients using them will get
   401s until they switch back to ordinary Gitea credentials.
 - Token rows and hidden PATs are not deleted. Hidden PATs remain valid inside
-  Gitea until the retirement sweep removes them (24h after a user's last token
-  stops being usable) or an operator deletes the Gitea tokens named
-  `grasp-bridge-<userID>-<generation>`. If the rollback was security-motivated,
-  delete them immediately rather than waiting for the sweep.
+  Gitea until revoked there. The token maintenance sweep is not started
+  with bridge tokens disabled. If rollback was security-motivated, revoke
+  the affected Gitea tokens immediately.
 
 ## Operating notes
 
@@ -256,9 +263,9 @@ large clones legitimately take that long. The bridge deliberately has no
 whole-request timeout for the same reason.
 
 **Scaling out.** With `POSTGRES_DSN` set, auth state, session handoffs,
-replay claims and token state are shared between bridge replicas; this was
-exercised locally with `scripts/phase6-active-active-e2e.sh` (see
-`docs/designs/phase6-active-active.md`). Repository state stays in each
+replay claims and token state can be shared between bridge replicas. See
+[the local fixture and its current launcher limitation](designs/phase6-active-active.md#verification).
+Repository state stays in each
 bridge's SQLite database, profile sync is single-node, and production
 multi-replica operation has not been verified.
 
