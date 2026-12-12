@@ -107,6 +107,56 @@ func TestNPMAndGenericTenantPathsAreAuthorized(t *testing.T) {
 	}
 }
 
+func TestUnreviewedRegistryIsNotForwarded(t *testing.T) {
+	for _, path := range []string{"/api/packages/owner/terraform/state/app", "/api/packages/owner/unknown/info/lfs"} {
+		for _, credential := range []string{"", basicHeader("alice", "ordinary-password"), "Bearer " + testBridgeToken} {
+			env := newProxyEnv(t, Config{FullProxy: true}, nil, nil)
+			r := httptest.NewRequest(http.MethodGet, path, nil)
+			r.Header.Set("Authorization", credential)
+			w := httptest.NewRecorder()
+			env.proxy.ServeHTTP(w, r)
+			if w.Code != http.StatusForbidden || env.seen.snapshot().hit {
+				t.Fatalf("unreviewed package route: HTTP %d, backend hit=%t", w.Code, env.seen.snapshot().hit)
+			}
+		}
+	}
+}
+
+func TestNativePackageRoutesCheckTenantPolicy(t *testing.T) {
+	for _, tc := range []struct{ method, path, family string }{
+		{http.MethodGet, "/api/packages/owner/rpm.repo", "rpm"},
+		{http.MethodHead, "/api/packages/owner/rpm.repo", "rpm"},
+		{http.MethodDelete, "/api/v1/packages/owner/generic/widget", "unsupported"},
+		{http.MethodPost, "/owner/-/packages/generic/widget/1.0", "unsupported"},
+	} {
+		t.Run(tc.method+tc.path, func(t *testing.T) {
+			env := newProxyEnv(t, Config{FullProxy: true}, nil, nil)
+			authorizer := &stubPackageAuthorizer{err: tenant.ErrPackageDenied}
+			env.proxy.WithTenantPackageAuthorizer(authorizer)
+			w := httptest.NewRecorder()
+			env.proxy.ServeHTTP(w, httptest.NewRequest(tc.method, tc.path, nil))
+			if w.Code != http.StatusForbidden || env.seen.snapshot().hit {
+				t.Fatalf("tenant policy: HTTP %d, backend hit=%t", w.Code, env.seen.snapshot().hit)
+			}
+			if len(authorizer.requests) != 1 || len(authorizer.requests[0].Coordinates) != 1 {
+				t.Fatalf("coordinates: %+v", authorizer.requests)
+			}
+			got := authorizer.requests[0].Coordinates[0]
+			if got.Owner != "owner" || got.Family != tc.family || got.Write != (tc.method != http.MethodGet && tc.method != http.MethodHead) {
+				t.Fatalf("coordinate: %+v", got)
+			}
+			// An unmanaged owner is allowed by the tenant authorizer. Gitea
+			// still applies its ordinary authentication and authorization.
+			authorizer.err = nil
+			w = httptest.NewRecorder()
+			env.proxy.ServeHTTP(w, httptest.NewRequest(tc.method, tc.path, nil))
+			if w.Code != http.StatusOK || !env.seen.snapshot().hit {
+				t.Fatalf("allowed by tenant policy: HTTP %d, backend hit=%t", w.Code, env.seen.snapshot().hit)
+			}
+		})
+	}
+}
+
 func TestOpenAllocationCompletionFollowsUpstreamResult(t *testing.T) {
 	for _, tc := range []struct {
 		name         string

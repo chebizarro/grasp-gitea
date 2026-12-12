@@ -15,16 +15,17 @@ func packageCoordinates(r *http.Request) ([]tenant.PackageCoordinate, bool) {
 		return nil, false
 	}
 	owner, family := parts[0], strings.ToLower(parts[1])
-	if len(parts) < 3 {
-		return nil, false
+	if family == "rpm.repo" {
+		family = "rpm"
 	}
 	var name string
 	switch family {
-	case store.TenantPackageFamilyGeneric:
+	case store.TenantPackageFamilyGeneric, store.TenantPackageFamilyNPM:
+		if len(parts) < 3 {
+			return nil, true
+		}
 		name = parts[2]
-	case store.TenantPackageFamilyNPM:
-		name = parts[2]
-		if strings.HasPrefix(name, "@") {
+		if family == store.TenantPackageFamilyNPM && strings.HasPrefix(name, "@") {
 			if len(parts) < 4 || parts[3] == "" {
 				return nil, true
 			}
@@ -40,6 +41,24 @@ func packageCoordinates(r *http.Request) ([]tenant.PackageCoordinate, bool) {
 	}
 	write := methodAction(r) == ActionWrite
 	return []tenant.PackageCoordinate{{Owner: owner, Family: family, Name: name, Write: write, Creation: write && r.Method == http.MethodPut}}, false
+}
+
+// Native package management does not carry registry allocation semantics. It
+// remains available for unmanaged owners; managed owners must use the registry
+// endpoints that enforce their allocation policy.
+func packageManagementCoordinates(r *http.Request) []tenant.PackageCoordinate {
+	parts := strings.Split(strings.TrimPrefix(r.URL.Path, "/"), "/")
+	var owner string
+	switch {
+	case len(parts) >= 4 && parts[0] == "api" && parts[1] == "v1" && parts[2] == "packages":
+		owner = parts[3]
+	case len(parts) >= 3 && parts[1] == "-" && parts[2] == "packages":
+		owner = parts[0]
+	}
+	if owner == "" {
+		return nil
+	}
+	return []tenant.PackageCoordinate{{Owner: owner, Family: "unsupported", Name: "unsupported", Write: methodAction(r) == ActionWrite}}
 }
 
 func dockerTokenRequest(r *http.Request) (string, []tenant.PackageCoordinate, bool) {

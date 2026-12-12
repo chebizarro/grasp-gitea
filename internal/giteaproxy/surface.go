@@ -85,19 +85,19 @@ func Classify(r *http.Request) Classification {
 		return class
 	case strings.HasPrefix(path, "/api/packages/"):
 		class := Classification{Surface: SurfacePackages, Action: methodAction(r)}
-		if supportedPackageFamily(path) {
+		if supportedPackageFamily(r) {
 			class.Scope = packagesScope(r)
 			class.PackageCoordinates, class.PackageMalformed = packageCoordinates(r)
 		}
 		return class
 	case strings.HasPrefix(path, "/api/v1/"):
-		return Classification{Surface: SurfaceAPI, Action: methodAction(r), Scope: apiScope(r)}
+		return Classification{Surface: SurfaceAPI, Action: methodAction(r), Scope: apiScope(r), PackageCoordinates: packageManagementCoordinates(r)}
 	}
 
 	if action, scope, ok := classifyGit(r); ok {
 		return Classification{Surface: SurfaceGit, Action: action, Scope: scope}
 	}
-	return Classification{Surface: SurfaceWeb, Action: methodAction(r)}
+	return Classification{Surface: SurfaceWeb, Action: methodAction(r), PackageCoordinates: packageManagementCoordinates(r)}
 }
 
 func methodAction(r *http.Request) Action {
@@ -184,14 +184,16 @@ func restrictedAPIPath(path string) bool {
 	return false
 }
 
-// supportedPackageFamily is the package catalog served by Gitea 1.24.6 under
-// /api/packages/{owner}/{family}. Keeping this set explicit makes a bridge
-// token fail closed on an unknown package path instead of forwarding the
-// hidden PAT to a route the bridge has not reviewed.
-func supportedPackageFamily(path string) bool {
-	parts := strings.Split(strings.TrimPrefix(path, "/api/packages/"), "/")
+// supportedPackageFamily is the reviewed catalog under /api/packages/{owner}.
+// Unreviewed families are not forwarded, even with ordinary credentials.
+func supportedPackageFamily(r *http.Request) bool {
+	parts := strings.Split(strings.TrimPrefix(r.URL.Path, "/api/packages/"), "/")
 	if len(parts) < 2 || parts[0] == "" || parts[1] == "" {
 		return false
+	}
+	if parts[1] == "rpm.repo" {
+		// Gitea 1.26's owner-level default RPM repository configuration.
+		return len(parts) == 2 && (r.Method == http.MethodGet || r.Method == http.MethodHead)
 	}
 	switch parts[1] {
 	case "alpine", "arch", "cargo", "chef", "composer", "conan", "conda",
@@ -247,7 +249,8 @@ func containerAction(r *http.Request) Action {
 }
 
 func isLFSPath(path string) bool {
-	return strings.Contains(path, "/info/lfs/") || strings.HasSuffix(path, "/info/lfs")
+	parts := strings.SplitN(strings.TrimPrefix(path, "/"), "/", 3)
+	return len(parts) == 3 && parts[0] != "" && parts[1] != "" && IsLFSSubpath(parts[2])
 }
 
 func lfsAction(r *http.Request) Action {

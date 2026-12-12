@@ -267,6 +267,10 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	class := Classify(r)
 	cred := p.extractCredential(r)
 	packageChecked := false
+	if class.Surface == SurfacePackages && !class.BridgeTokensSupported() {
+		p.rejectForbidden(w, r, class, "unsupported package registry route")
+		return
+	}
 	if class.PackageMalformed {
 		http.Error(w, "malformed package coordinate", http.StatusBadRequest)
 		return
