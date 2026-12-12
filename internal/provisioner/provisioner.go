@@ -40,18 +40,19 @@ type tenantPlacementCoordinator interface {
 var errTenantPlacementDeclined = errors.New("tenant placement declined")
 
 type Service struct {
-	archiveBudget     *archiveplacement.Budget
-	cfg               config.Config
-	store             *store.SQLiteStore
-	authStore         store.AuthStore
-	tenantPlacement   tenantPlacementCoordinator
-	gitea             *gitea.Client
-	logger            *slog.Logger
-	installer         *hooks.Installer
-	resolver          *nip05resolve.Resolver
-	policy            *policy.Store
-	verifyAffiliation func(context.Context, string, []string) nip05resolve.AffiliationVerification
-	migrationStepHook func(string) error // test-only crash boundary injection
+	archiveBudget      *archiveplacement.Budget
+	cfg                config.Config
+	store              *store.SQLiteStore
+	authStore          store.AuthStore
+	tenantPlacement    tenantPlacementCoordinator
+	gitea              *gitea.Client
+	logger             *slog.Logger
+	installer          *hooks.Installer
+	resolver           *nip05resolve.Resolver
+	policy             *policy.Store
+	verifyAffiliation  func(context.Context, string, []string) nip05resolve.AffiliationVerification
+	migrationStepHook  func(string) error // test-only crash boundary injection
+	ownershipPreflight func(store.Mapping) error
 
 	// repoMu serializes provisioning per (npub, repoID) to prevent concurrent
 	// races when multiple events for the same repo arrive simultaneously.
@@ -66,6 +67,12 @@ type Service struct {
 // SetPolicyStore makes repository admission consult live policy snapshots.
 func (s *Service) SetPolicyStore(store *policy.Store) {
 	s.policy = store
+}
+
+// SetOwnershipPreflight checks the physical repository before the bridge
+// writes hooks and again before publishing a complete mapping.
+func (s *Service) SetOwnershipPreflight(check func(store.Mapping) error) {
+	s.ownershipPreflight = check
 }
 
 type Result struct {
@@ -524,6 +531,11 @@ func (s *Service) provisionFromAnnouncement(ctx context.Context, npub string, pu
 		SourceEvent:       sourceEvent,
 		HookInstalled:     false,
 	}
+	if s.ownershipPreflight != nil {
+		if err := s.ownershipPreflight(mapping); err != nil {
+			return fmt.Errorf("pre-provision repository ownership: %w", err)
+		}
+	}
 	if err := s.withPlacementKey(mapping.Npub, mapping.RepoID, func() error { return s.store.UpsertMapping(ctx, mapping) }); err != nil {
 		return fmt.Errorf("save mapping: %w", err)
 	}
@@ -557,6 +569,11 @@ func (s *Service) provisionFromAnnouncement(ctx context.Context, npub string, pu
 		}
 	}
 
+	if s.ownershipPreflight != nil {
+		if err := s.ownershipPreflight(mapping); err != nil {
+			return fmt.Errorf("post-provision repository ownership: %w", err)
+		}
+	}
 	if err := s.store.SetHookInstalled(ctx, npub, repoID, true); err != nil {
 		return fmt.Errorf("mark hook installed: %w", err)
 	}

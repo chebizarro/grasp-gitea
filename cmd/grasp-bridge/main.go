@@ -44,6 +44,7 @@ import (
 	"github.com/sharegap/grasp-gitea/internal/registrytoken"
 	"github.com/sharegap/grasp-gitea/internal/relay"
 	"github.com/sharegap/grasp-gitea/internal/repoadmission"
+	"github.com/sharegap/grasp-gitea/internal/repoownership"
 	"github.com/sharegap/grasp-gitea/internal/safefetch"
 	"github.com/sharegap/grasp-gitea/internal/scim"
 	"github.com/sharegap/grasp-gitea/internal/signer"
@@ -434,6 +435,13 @@ func main() {
 	provisionerSvc := provisioner.New(cfg, st, sharedStore, tenantSvc, giteaClient, hookInstaller, nip05Resolver, logger)
 	provisionerSvc.SetPolicyStore(policies)
 
+	ownershipMonitor := repoownership.New(cfg.GiteaRepositoriesDir, st, logger)
+	if err := ownershipMonitor.Scan(context.Background()); err != nil {
+		logger.Error("repository ownership startup preflight failed; refusing to enable writers", "error", err)
+		os.Exit(1)
+	}
+	provisionerSvc.SetOwnershipPreflight(ownershipMonitor.CheckRepository)
+
 	// Roll back any repository transfer interrupted by a previous crash before
 	// ordinary hook reconciliation observes its transient physical path.
 	if err := provisionerSvc.ReconcileMigrations(context.Background()); err != nil {
@@ -482,10 +490,16 @@ func main() {
 		logger.Warn("upload-pack capability migration had errors", "error", err)
 	}
 
+	if err := ownershipMonitor.Scan(context.Background()); err != nil {
+		logger.Error("repository ownership preflight failed after startup recovery", "error", err)
+		os.Exit(1)
+	}
+
 	proactiveSyncSvc := proactivesync.New(cfg.GiteaRepositoriesDir, st, logger)
 
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
+	go ownershipMonitor.Run(ctx, 5*time.Minute)
 	go reconcileHooksOnPolicyChange(ctx, policies, provisionerSvc, logger)
 	reloadSignals := make(chan os.Signal, 1)
 	signal.Notify(reloadSignals, syscall.SIGHUP)
@@ -721,6 +735,7 @@ func main() {
 	}
 
 	apiServer := api.New(cfg, provisionerSvc, publisherSvc, st, logger)
+	apiServer.AddReadinessProbe(ownershipMonitor)
 	if cfg.GRASP08Enabled {
 		apiServer.SetPrivateBoundary(profiles.private.Members, cfg.GRASPPrivatePublicOrigin, profiles.private.Endpoint, cfg.EdgeSharedSecret, cfg.AdminAPIToken, servicePublicKey, graspprivate.HookReads(admission))
 	}

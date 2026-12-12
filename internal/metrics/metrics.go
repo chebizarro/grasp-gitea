@@ -43,6 +43,12 @@ var profileSynced atomic.Int64
 var profileSyncPATCleanupFailures atomic.Int64
 var profileSyncRelayFailures atomic.Int64
 var registryTokenLifetimeSeconds atomic.Int64
+var repositoryOwnershipDrift atomic.Int64
+
+// SetRepositoryOwnershipDrift records the number of unsafe paths or unreadable
+// repositories found by the most recent full ownership scan.
+func SetRepositoryOwnershipDrift(count int64) { repositoryOwnershipDrift.Store(count) }
+
 var registryTokenRevocationBoundExceeded atomic.Int64
 
 func IncAnnouncementReceived() {
@@ -269,6 +275,7 @@ func Snapshot() map[string]int64 {
 		"profile_sync_pat_cleanup_failures": profileSyncPATCleanupFailures.Load(),
 		"profile_sync_relay_failures":       profileSyncRelayFailures.Load(),
 		"registry_token_lifetime_seconds":   registryTokenLifetimeSeconds.Load(),
+		"repository_ownership_drift":        repositoryOwnershipDrift.Load(),
 		"registry_token_bound_exceeded":     registryTokenRevocationBoundExceeded.Load(),
 	}
 }
