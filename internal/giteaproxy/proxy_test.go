@@ -618,7 +618,7 @@ func TestServeHTTPBridgeTokenOnUnsupportedSurfaceFailsClosed(t *testing.T) {
 	}
 }
 
-// TestPackageRegistryCredentialFamilies exercises every Gitea 1.24.6 package
+// TestPackageRegistryCredentialFamilies exercises each reviewed Gitea package
 // family through its usable bridge-token credential shape: Bearer, Basic
 // (token as password or username), Cargo's raw token, and NuGet's separately
 // tested API-key header. Every family must exchange the bridge token for the
@@ -949,7 +949,7 @@ func TestBearerChallengeRealmRewrite(t *testing.T) {
 }
 
 // TestUnknownPackageFamilyRefusesBridgeToken proves a package-looking path
-// outside Gitea 1.24.6's reviewed catalog fails locally and never receives the
+// outside the reviewed package catalog fails locally and never receives the
 // hidden PAT.
 func TestUnknownPackageFamilyRefusesBridgeToken(t *testing.T) {
 	principal := linkedPrincipal()

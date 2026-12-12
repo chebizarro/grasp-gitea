@@ -64,7 +64,7 @@ services:
       - grasp-git-hook:/run/grasp-git-hook
 
   gitea:
-    image: ${GITEA_IMAGE:-gitea/gitea:1.24.6}
+    image: ${GITEA_IMAGE:-gitea/gitea:1.26.2}
     depends_on:
       grasp-hook-install:
         condition: service_completed_successfully

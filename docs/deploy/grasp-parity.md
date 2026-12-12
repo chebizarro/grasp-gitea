@@ -67,7 +67,7 @@ Before disabling lifecycle, drain its admission intents and allow the worker to 
 
 When rolling back private or lifecycle enforcement, keep public ingress closed until a compatible enforcing binary is running or a consistent pre-feature snapshot is restored. Back up SQLite/Postgres, LMDB and Git data together before destructive lifecycle rollout. Privacy cannot recall content already published elsewhere.
 
-In the default hardened deployment (Gitea 1.24.6), removing a user from their last team also removes their organization membership. Check per-unit access in `units_map`: a code-read team can report top-level `permission: none` and still have `repo.code: read`.
+In the default hardened deployment (Gitea 1.26.2), removing a user from their last team also removes their organization membership. Check per-unit access in `units_map`: a code-read team can report top-level `permission: none` and still have `repo.code: read`.
 
 ## GRASP CI ledger identity
 

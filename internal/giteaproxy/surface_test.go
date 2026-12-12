@@ -121,7 +121,7 @@ func TestGitea124PackageCatalog(t *testing.T) {
 
 	for _, path := range []string{
 		"/api/packages/owner/unknown/file",
-		"/api/packages/owner/terraform/module", // not served by Gitea 1.24.6
+		"/api/packages/owner/terraform/state/app", // Gitea 1.26 state is not supported by the bridge
 		"/api/packages/owner",
 		"/api/packages//npm/pkg",
 	} {

@@ -1,7 +1,7 @@
 //go:build ignore
 
 // Phase 2C deployment E2E driver. It exercises every package family served by
-// Gitea 1.24.6 through the full TLS/nginx/bridge/Gitea stack.
+// Gitea through the full TLS/nginx/bridge/Gitea stack.
 package main
 
 import (
@@ -75,7 +75,7 @@ func run() error {
 	}
 
 	fixtures := packageFixtures()
-	fmt.Printf("[catalog] Gitea 1.24.6: %d Phase 2C families (Arch, Chef, and Helm included; Terraform absent)\n", len(fixtures))
+	fmt.Printf("[catalog] %d Phase 2C fixture families (Arch, Chef, and Helm included; Terraform and OCI not exercised)\n", len(fixtures))
 	for _, f := range fixtures {
 		fmt.Printf("[%s] publish and download\n", f.name)
 		if err := f.publish(r, r.full.Token); err != nil {

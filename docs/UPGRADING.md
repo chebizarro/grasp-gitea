@@ -4,6 +4,26 @@ Breaking and behaviour-changing updates, newest first.
 
 ---
 
+## Gitea 1.26.2
+
+The hardening and local E2E Compose files now default to `gitea/gitea:1.26.2`.
+`GITEA_IMAGE` remains an override. Back up the Gitea database, repositories,
+and configuration before an in-place upgrade. The qualification used fresh
+local volumes, not an in-place production migration. Restore the matching
+backup if reverting; changing the tag does not revert database migrations.
+
+The full proxy now blocks ambiguous repository-prefixed attachment UUID URLs.
+Use release tag/filename downloads for release assets. The global attachment
+UUID route remains blocked when the indirect-content guard is enabled. For
+managed tenants, use the supported package registry routes rather than native
+package REST/web management. RPM's default repository config uses the RPM
+read policy, and Terraform state and other unreviewed registry families are
+not proxied. Nothing in this upgrade extends OCI token revocation guarantees.
+See the [route review](reviews/gitea-1.26.2-surface.md) and
+[local qualification evidence](reviews/parity-release-evidence.md#2026-12-12--gitea-1262-local-qualification).
+
+---
+
 ## Repository volume ownership and patch proposals
 
 The hardened and full-proxy deployment now uses the image entrypoint. The

@@ -20,7 +20,7 @@ export E2E_ADMIN_TOKEN="$admin_token"
 export E2E_EDGE_SECRET="$edge_secret"
 export GITEA_ADMIN_USER=e2e-admin
 export BRIDGE_TOKENS_ENABLED=true
-export GITEA_IMAGE="${GITEA_IMAGE:-gitea/gitea:1.24.6}"
+export GITEA_IMAGE="${GITEA_IMAGE:-gitea/gitea:1.26.2}"
 export E2E_GOPROXY="${E2E_GOPROXY:-$(go env GOPROXY)}"
 export COMPOSE_FILE="$repo_root/deploy/docker-compose.phase1-e2e.yml:$repo_root/deploy/docker-compose.hardening.yml:$repo_root/deploy/docker-compose.fullproxy.yml"
 

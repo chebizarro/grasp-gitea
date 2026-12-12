@@ -442,3 +442,54 @@ comparison, and (d) still requires a run after W11 merges. (a) still fails.
   and hardware isolation for contributor act runs.
 - A per-phase Nostr protocol review receipt was not independently verified.
   No product or Nostr behavior changes were made by W13.
+
+## 2026-12-12 — Gitea 1.26.2 local qualification
+
+**Qualified for the repository default.** Local disposable Gitea (Linux ARM64)
+used `gitea/gitea:1.26.2@sha256:7d13848af12645600a5f9d93ee2560daa9c6fa6b5b859b7bff3a5e1c0b661031`
+(OCI image-index digest). The source review and unsupported surface dispositions
+are in [Gitea 1.26.2 surface review](gitea-1.26.2-surface.md). This is not a
+statement about live production or an existing-data migration.
+
+The full Linux AMD64 bridge was compiled using the populated Go module cache
+(`GOPROXY=off` inside the build container) and packaged in a disposable local
+image. No Dockerfile, module override, or credential changes were required in
+the repository. The existing-image Compose runs set `GRASP_GIT_CREDENTIALS` to
+`/dev/null` solely for interpolation; there was no Compose build.
+
+| Command | Exit | Evidence |
+| --- | ---: | --- |
+| `GITEA_IMAGE=gitea/gitea:1.26.2 E2E_USE_EXISTING_BRIDGE_IMAGE=true GRASP_BRIDGE_IMAGE=grasp-bridge:qualify-kbxoex-reviewed GRASP_GIT_CREDENTIALS=/dev/null bash scripts/repository-ownership-e2e.sh` | 0 | Startup/provisioning ownership, repair and hook checks. |
+| `GITEA_IMAGE=gitea/gitea:1.26.2 E2E_USE_EXISTING_BRIDGE_IMAGE=true GRASP_BRIDGE_IMAGE=grasp-bridge:qualify-kbxoex-reviewed GRASP_GIT_CREDENTIALS=/dev/null bash scripts/phase1-deployment-e2e.sh` | 0 | 10/10 stages: canonical TLS/nginx, web-login cookie and handoff defenses, REST/NIP-98, LFS upload/download/locks, hook quota and timeout. |
+| `GITEA_IMAGE=gitea/gitea:1.26.2 E2E_USE_EXISTING_BRIDGE_IMAGE=true GRASP_BRIDGE_IMAGE=grasp-bridge:qualify-kbxoex-reviewed GRASP_GIT_CREDENTIALS=/dev/null bash scripts/phase2-package-registry-e2e.sh` | 0 | All 15 Phase 2C fixtures passed, including scope denial and streaming; no fixture refresh. The original banner said 1.24.6 (fixture provenance), but the script checked the running image ID against 1.26.2. OCI and Terraform were excluded. |
+| `GRASP_PROPOSAL_TEST_GITEA_URL="$url" GRASP_PROPOSAL_TEST_GITEA_TOKEN="$token" GRASP_PROPOSAL_TEST_REPOSITORIES="$dir/git/repositories" go test -count=1 -v ./internal/reflector -run '^TestProposalDisposableGitea$'` | 0 | Standalone 1.26.2 container with loopback ephemeral port, fresh bind-mounted `/data`, local admin token, and auto-initialized `org1/repo1` on `main`. One native PR with three commits after recovery from the intentionally lost create response. |
+| `GITEA_IMAGE=gitea/gitea:1.26.2 bash scripts/ngit-e2e-local.sh` | 0 | Stock local client with the fixture's network confinement. |
+| `GITEA_IMAGE=gitea/gitea:1.26.2 bash scripts/grasp-audit-local.sh /Users/bizarro/Documents/Dev/ngit-grasp 02,06,lifecycle` | 0 | Raw audit exit 1: GRASP-01 61 pass, `close_subscription` waived; GRASP-06 11 pass, 1 not applicable. |
+
+Setup failures were not version failures. With the earlier bridge tag
+`grasp-bridge:qualify-kbxoex-amd64`, Phase 1 originally exited 7 on **both**
+versions because the one-bridge fixture used the two-replica nginx template.
+The fixture now renders single-bridge upstreams for both HTTP and relay. A
+Phase 2 run on 1.24.6 with that fix exited 0; the 1.26.2 attempts that collided
+on local port 443 exited 1 before assertions, then the serial 1.26.2 run passed.
+Earlier Compose startup attempts also exited 1 before assertions on both
+versions, first for missing interpolation or an ARM64 image where the fixture
+required AMD64. The 1.24.6 comparator used image-index digest
+`sha256:2edc102cbb636ae1ddac5fa0c715aa5b03079dee13ac6800b2cef6d4e912e718`.
+
+The six Go gates passed after the bridge fixes and before the pin update.
+On the post-pin run, build, both vet commands, and tidy passed, but
+`go test -count=1 ./...` exited 1 at
+`TestGateRevocationClosesNegentropySession` (`revoked member still holds 1
+negentropy sessions`). The test also failed once in 50 isolated executions
+(`go test -run '^TestGateRevocationClosesNegentropySession$' -count=50 ./internal/graspprivate`, exit 1).
+All 16 repository-local packages in the test's dependency closure, `go.mod`,
+and `go.sum` are unchanged from `main`. The isolated test does not use Gitea. This
+intermittent gate failure is not a Gitea compatibility finding. The full-tag
+suite was skipped by `&&` and then passed when run separately
+(`go test -count=1 -tags full ./...`, exit 0).
+
+Not verified: live ingress/production, existing-data upgrades and downgrades,
+external identity sources, object-storage direct delivery, live mirror
+callback, or OCI token revocation. New upstream surface entries without a
+corresponding live matrix case have source and/or bridge unit coverage only.
