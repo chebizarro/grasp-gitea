@@ -73,11 +73,16 @@ func TestLifecycleSignedParkingDeniesNativeAndIndirectDownloads(t *testing.T) {
 	}
 	publish(nostr.Event{Kind: 30617, CreatedAt: 1, Tags: nostr.Tags{{"d", "repo"}}})
 	request("GET", "/tenant/physical/raw/branch/main/file", 200)
+	// Even a visible repository path does not prove which repository owns a
+	// legacy attachment UUID. Reject both aliases before touching the forge.
+	request("GET", "/tenant/physical/attachments/0123", 404)
+	request("GET", "/tenant/physical/releases/attachments/0123", 404)
+	request("GET", "/tenant/physical/releases/download/v1/file", 200)
 	publish(nostr.Event{Kind: 5, CreatedAt: 2, Tags: nostr.Tags{{"a", c.String()}}})
 	for _, path := range []string{"/" + npub + "/repo.git/info/refs?service=git-upload-pack", "/tenant/physical.git/info/refs?service=git-upload-pack", "/tenant/physical.wiki.git/info/refs?service=git-upload-pack", "/tenant/physical.git/info/lfs/objects/oid", "/tenant/physical", "/tenant/physical/raw/branch/main/file", "/tenant/physical/archive/main.zip", "/tenant/physical/releases/download/v1/file", "/api/v1/repositories/101", "/api/v1/repos/tenant/physical/actions/artifacts/3/zip/raw", "/attachments/0123", "/repo-avatars/hash", "/-/actions/artifacts/3/4/sig/raw", "/api/actions_pipeline/_apis/pipelines/workflows/1/artifacts/2/download", "/api/packages/tenant/generic/name/version/file"} {
 		request("GET", path, 404)
 	}
-	if hits.Load() != 1 {
-		t.Fatalf("parked request reached Gitea: %d total hits", hits.Load())
+	if hits.Load() != 2 {
+		t.Fatalf("unbound or parked request reached Gitea: %d total hits", hits.Load())
 	}
 }

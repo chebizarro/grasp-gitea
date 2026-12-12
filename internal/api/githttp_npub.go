@@ -73,13 +73,13 @@ func (s *Server) rootHandler(w http.ResponseWriter, r *http.Request) {
 // Check both conventional Git/browser aliases and repository REST paths
 // before the generic Gitea proxy can reach the backend.
 func (s *Server) allowPhysicalRepository(w http.ResponseWriter, r *http.Request) bool {
-	if s.store == nil {
-		return true
-	}
 	parts := strings.Split(strings.TrimPrefix(path.Clean(r.URL.Path), "/"), "/")
-	if s.guardIndirectRepo && unboundRepositoryContent(parts) {
+	if ambiguousRepositoryAttachmentAlias(parts) || (s.guardIndirectRepo && unboundRepositoryContent(parts)) {
 		http.NotFound(w, r)
 		return false
+	}
+	if s.store == nil {
+		return true
 	}
 	var owner, repo string
 	var id int64

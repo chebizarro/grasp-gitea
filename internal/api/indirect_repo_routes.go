@@ -2,13 +2,19 @@ package api
 
 import "strings"
 
-// Gitea 1.24's global attachment UUID, signed artifact preview and storage
-// avatar handlers do not bind the request to a repository in the path. Do
-// not proxy them in guarded deployments: this bridge cannot reverse-map
-// those keys before the backend opens the object. Repository-scoped versions
-// of these handlers remain behind the ordinary owner/repo or numeric-ID gate.
-// LFS object hashes, raw file refs, release assets, and Git archives in the
-// native repository routes are bound by their containing repository path.
+// A repository prefix does not prove which repository owns an attachment
+// UUID. Gitea 1.26 checks the path's repo ID only for newer attachments and
+// may otherwise use the wrong repo's permissions. Keep these aliases closed
+// even without the indirect-content guard. Release tag/filename downloads
+// resolve the attachment through a release in the path's repository instead.
+func ambiguousRepositoryAttachmentAlias(parts []string) bool {
+	return (len(parts) >= 4 && strings.EqualFold(parts[2], "attachments")) ||
+		(len(parts) >= 5 && strings.EqualFold(parts[2], "releases") && strings.EqualFold(parts[3], "attachments"))
+}
+
+// Global UUID, signed artifact preview and avatar handlers do not bind the
+// request to a repository in the path. Do not proxy these routes when the
+// bridge must enforce repository visibility.
 func unboundRepositoryContent(parts []string) bool {
 	if len(parts) == 0 {
 		return false
