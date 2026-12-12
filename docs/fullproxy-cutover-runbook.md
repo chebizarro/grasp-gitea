@@ -132,6 +132,14 @@ hardening overlay sets `USER_UID`/`USER_GID` on both services. Check existing
 volume ownership and secret access before the cutover; see
 [upgrade instructions](UPGRADING.md#repository-volume-ownership-and-patch-proposals).
 
+Check resolved bind-mount sources in `grasp_compose config` before starting.
+Compose resolves overlay paths relative to the first file. If your base file
+is in the repository root, `./gitea/custom` in the hardening overlay does
+not point at the shipped [`deploy/gitea/custom`](../deploy/gitea/custom)
+assets. Set the mounts in your deployment to the real paths. Ensure the
+bridge and Gitea use the same repository volume and that the external
+`gitea-data` volume refers to your existing data, not a new empty volume.
+
 If the bridge has run before, `GRASP_CONFIG_PATH` already exists and its
 `full_proxy.enabled` value wins over `GITEA_FULL_PROXY_ENABLED`. Check it with
 `GET /admin/policy/full_proxy` and change it with `PUT /admin/policy/full_proxy`
