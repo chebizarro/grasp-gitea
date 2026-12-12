@@ -13,6 +13,7 @@ func baseProfileSyncEnv(t *testing.T, extra map[string]string) {
 		"GITEA_ADMIN_TOKEN": "tok123",
 		"CLONE_PREFIX":      "https://git.example.com",
 		"RELAY_URLS":        "wss://relay.example.com",
+		"GITEA_ADMIN_USER":  "",
 	}
 	for k, v := range extra {
 		vars[k] = v

@@ -4,6 +4,9 @@ services:
       context: ..
     restart: unless-stopped
     environment:
+      # Must match the uid/gid of Gitea's git user; the image entrypoint refuses to start without them.
+      USER_UID: ${USER_UID:-1000}
+      USER_GID: ${USER_GID:-1000}
       GITEA_URL: http://gitea:3000
       GITEA_ADMIN_TOKEN: ${GITEA_ADMIN_TOKEN}
       CLONE_PREFIX: ${CLONE_PREFIX}

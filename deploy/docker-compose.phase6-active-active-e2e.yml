@@ -36,6 +36,8 @@ services:
       upstream:
         condition: service_started
     environment: &bridge-environment
+      USER_UID: "1000"
+      USER_GID: "1000"
       GITEA_URL: http://upstream
       GITEA_ADMIN_TOKEN: phase6-e2e-admin-token
       GITEA_ADMIN_USER: e2e-admin
