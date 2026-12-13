@@ -18,6 +18,11 @@ func TestUnboundAPIRoutesRequireIndirectGuardDisabled(t *testing.T) {
 		{http.MethodDelete, "/api/v1/orgs/o/repos/", true},
 		{http.MethodGet, "/api/v1/orgs/o/repos", false},
 		{http.MethodPost, "/api/v1/orgs/o/repos", false},
+		{http.MethodPost, "/api/v1/user/projects/1/columns/2/issues/3", true},
+		{http.MethodGet, "/twirp/github.actions.results.api.v1.ArtifactService/DownloadArtifact", true},
+		{http.MethodPut, "/twirp/github.actions.results.api.v1.ArtifactService/UploadArtifact", true},
+		{http.MethodPost, "/twirp/github.actions.results.api.v1.ArtifactService/GetSignedArtifactURL", true},
+		{http.MethodGet, "/twirp/other-service", false},
 	} {
 		for _, guard := range []bool{false, true} {
 			s := &Server{guardIndirectRepo: guard}

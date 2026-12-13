@@ -30,6 +30,9 @@ func unboundRepositoryContent(method string, parts []string) bool {
 	if is(0, "-") && is(1, "actions") && is(2, "artifacts") {
 		return true
 	}
+	if is(0, "twirp") && is(1, "github.actions.results.api.v1.ArtifactService") {
+		return true
+	}
 	if is(0, "api") && (is(1, "actions_pipeline") || is(1, "packages")) {
 		return true
 	}
