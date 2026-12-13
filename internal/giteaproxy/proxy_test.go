@@ -1013,6 +1013,9 @@ func TestCredentialEndpointsRefuseBridgeAuthority(t *testing.T) {
 	env.proxy.WithNostrVerifier(&stubNostrVerifier{principal: full})
 
 	targets := []struct{ method, path string }{
+		{http.MethodGet, "/api/v1/token"},
+		{http.MethodDelete, "/api/v1/token"},
+		{http.MethodPost, "/api/v1/repos/o/r/keys/tokens"},
 		{http.MethodPost, "/api/v1/users/npub1owner-login/tokens"},
 		{http.MethodGet, "/api/v1/users/npub1owner-login/tokens"},
 		{http.MethodPost, "/api/v1/user/keys"},
@@ -1036,12 +1039,14 @@ func TestCredentialEndpointsRefuseBridgeAuthority(t *testing.T) {
 
 	// Ordinary Gitea credentials still pass through: the restriction gates
 	// bridge-injected authority, not the user's own credentials.
-	r := httptest.NewRequest(http.MethodGet, "/api/v1/users/alice/tokens", nil)
-	r.Header.Set("Authorization", basicHeader("alice", "her-own-pat"))
-	w := httptest.NewRecorder()
-	env.proxy.ServeHTTP(w, r)
-	if w.Code != http.StatusOK || !env.seen.snapshot().hit {
-		t.Fatalf("ordinary credential on tokens endpoint = %d, want passthrough", w.Code)
+	for _, path := range []string{"/api/v1/users/alice/tokens", "/api/v1/token"} {
+		r := httptest.NewRequest(http.MethodGet, path, nil)
+		r.Header.Set("Authorization", basicHeader("alice", "her-own-pat"))
+		w := httptest.NewRecorder()
+		env.proxy.ServeHTTP(w, r)
+		if w.Code != http.StatusOK || env.seen.snapshot().path != path {
+			t.Fatalf("ordinary credential on %s = %d, want passthrough", path, w.Code)
+		}
 	}
 }
 

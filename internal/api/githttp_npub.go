@@ -74,7 +74,7 @@ func (s *Server) rootHandler(w http.ResponseWriter, r *http.Request) {
 // before the generic Gitea proxy can reach the backend.
 func (s *Server) allowPhysicalRepository(w http.ResponseWriter, r *http.Request) bool {
 	parts := strings.Split(strings.TrimPrefix(path.Clean(r.URL.Path), "/"), "/")
-	if ambiguousRepositoryAttachmentAlias(parts) || (s.guardIndirectRepo && unboundRepositoryContent(parts)) {
+	if ambiguousRepositoryAttachmentAlias(parts) || (s.guardIndirectRepo && unboundRepositoryContent(r.Method, parts)) {
 		http.NotFound(w, r)
 		return false
 	}

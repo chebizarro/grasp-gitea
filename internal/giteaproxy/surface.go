@@ -161,6 +161,7 @@ func restrictedAPIPath(path string) bool {
 	}
 	// Self credential management.
 	for _, prefix := range []string{
+		"/api/v1/token", // Gitea 28: introspect or delete the authenticated PAT.
 		"/api/v1/user/keys",
 		"/api/v1/user/gpg_keys",
 		"/api/v1/user/applications",

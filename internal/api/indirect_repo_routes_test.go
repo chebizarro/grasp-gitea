@@ -6,6 +6,30 @@ import (
 	"testing"
 )
 
+func TestUnboundAPIRoutesRequireIndirectGuardDisabled(t *testing.T) {
+	for _, tc := range []struct {
+		method, path string
+		unbound      bool
+	}{
+		{http.MethodGet, "/api/v1/user/projects/1/columns/2/issues", true},
+		{http.MethodPost, "/api/v1/orgs/o/projects/1/issues/3/move", true},
+		{http.MethodGet, "/api/v1/users/o/projects", true},
+		{http.MethodGet, "/api/v1/repos/o/r/projects/1/columns/2/issues", false},
+		{http.MethodDelete, "/api/v1/orgs/o/repos/", true},
+		{http.MethodGet, "/api/v1/orgs/o/repos", false},
+		{http.MethodPost, "/api/v1/orgs/o/repos", false},
+	} {
+		for _, guard := range []bool{false, true} {
+			s := &Server{guardIndirectRepo: guard}
+			w := httptest.NewRecorder()
+			want := !(guard && tc.unbound)
+			if got := s.allowPhysicalRepository(w, httptest.NewRequest(tc.method, tc.path, nil)); got != want || (!want && w.Code != http.StatusNotFound) {
+				t.Errorf("%s %s guard=%t: allowed=%t status=%d, want allowed=%t", tc.method, tc.path, guard, got, w.Code, want)
+			}
+		}
+	}
+}
+
 func TestRepositoryAttachmentAliasesWithoutIndirectGuard(t *testing.T) {
 	s := &Server{}
 	for _, tc := range []struct {
