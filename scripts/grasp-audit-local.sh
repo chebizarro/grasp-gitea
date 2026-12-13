@@ -143,7 +143,7 @@ managed docker run --rm -d --name "$forge" --label "$label" --add-host host.dock
  -p "127.0.0.1:$base:3000" -v "$run/gitea:/data" -v "$run/hook:/usr/local/bin/grasp-pre-receive:ro" \
  -e GITEA__repository__ROOT=/data/git/repositories -e GITEA__database__DB_TYPE=sqlite3 \
  -e GITEA__database__PATH=/data/gitea/gitea.db -e GITEA__security__INSTALL_LOCK=true \
- -e "GITEA__server__ROOT_URL=$origin/" -e GITEA__server__DISABLE_SSH=true ${forge_flags[@]+"${forge_flags[@]}"} "${GITEA_IMAGE:-gitea/gitea:1.26.2}" >&2
+ -e "GITEA__server__ROOT_URL=$origin/" -e GITEA__server__DISABLE_SSH=true ${forge_flags[@]+"${forge_flags[@]}"} "${GITEA_IMAGE:-gitea/gitea:28.4.0}" >&2
 managed curl --retry 15 --retry-all-errors --retry-delay 1 --max-time 3 -fsS "http://127.0.0.1:$base/api/v1/version" >&2
 managed docker exec -u git "$forge" gitea admin user create --username auditadmin \
  --password "$forge_password" --email audit@example.test --admin --must-change-password=false >&2

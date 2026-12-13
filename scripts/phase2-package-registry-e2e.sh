@@ -20,7 +20,7 @@ export E2E_ADMIN_TOKEN="$admin_token"
 export E2E_EDGE_SECRET="$edge_secret"
 export E2E_REPO_ROOT="$repo_root"
 export GITEA_ADMIN_USER=e2e-admin
-export GITEA_IMAGE="${GITEA_IMAGE:-gitea/gitea:1.26.2}"
+export GITEA_IMAGE="${GITEA_IMAGE:-gitea/gitea:28.4.0}"
 export E2E_GOPROXY="${E2E_GOPROXY:-$(go env GOPROXY)}"
 cat >"$tmp/phase2.override.yml" <<'YAML'
 services:

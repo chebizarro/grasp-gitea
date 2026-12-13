@@ -496,9 +496,12 @@ corresponding live matrix case have source and/or bridge unit coverage only.
 
 ## 2026-12-12 — Gitea 28.4.0 local qualification
 
-**Default not promoted.** All required 28.4.0 container checks passed, but the
-full-tag Go suite failed on the scripted scheduler fixture. The default stays
-on 1.26.2. The [surface review](gitea-28.4.0-surface.md) distinguishes source and policy
+**Default promoted to 28.4.0 after a follow-up.** All required 28.4.0 container
+checks passed, but the full-tag Go suite first failed on the scripted
+scheduler fixture. That failure was traced to bridge commit `9d6b272` (a CI
+refactor unrelated to Gitea: 18 of 192 starved runs failed with it, 0 of 192
+with it reverted), the commit was reverted, the Go gates were rerun, and the
+default was then moved from 1.26.2. The [surface review](gitea-28.4.0-surface.md) distinguishes source and policy
 coverage from the local fixture matrix. Docker Desktop on Darwin ARM64 ran
 Linux ARM64 `gitea/gitea:28.4.0@sha256:aa90e8f00b755b0d665214ab9c14447ea44d3190dbe6b6d0cb46cd9c4f55d309`
 (OCI image-index digest). The Linux AMD64 bridge used the full build and a

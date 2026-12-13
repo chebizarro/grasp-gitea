@@ -4,10 +4,12 @@ Breaking and behaviour-changing updates, newest first.
 
 ---
 
-## Gitea 28.4.0 (not the default)
+## Gitea 28.4.0
 
-The disposable 28.4.0 container matrix passed, but the required Go gate did
-not. The bridge defaults remain on 1.26.2; this is not an upgrade recommendation.
+The hardening and local E2E Compose defaults are now `gitea/gitea:28.4.0`.
+The disposable 28.4.0 container matrix and the Go gates passed locally. An
+in-place upgrade of an existing Gitea instance was not tested; set
+`GITEA_IMAGE` to stay on an earlier version.
 
 The full proxy refuses bridge credentials on `/api/v1/token` (Gitea would act
 on the bridge's hidden PAT). Native Gitea credentials still pass through. With

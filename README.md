@@ -61,8 +61,10 @@ for operating limits.
   read without credentials on 2026-12-05. Docker builds take the credential
   as a BuildKit secret; see
   [`docs/deploy/private-module-auth.md`](docs/deploy/private-module-auth.md).
-- A Gitea server and an administrator access token. The release evidence used
-  Gitea 1.26.2, the hardening overlay's default. The local Gitea
+- A Gitea server and an administrator access token. Tested Gitea versions:
+  28.4.0 (the hardening overlay's default; full local matrix 2026-12-12),
+  1.26.2 (full local matrix 2026-12-12) and 1.24.6 (stock `ngit` and audit
+  runs only since the proxy changes). Set `GITEA_IMAGE` to choose another. The local Gitea
   fixtures mint the token with `--scopes all`; narrower
   scopes have not been tested.
 - A Nostr relay for the default build (`RELAY_URLS`), or the `full` build with
@@ -272,7 +274,7 @@ separate; NIP-C1 remote act through Loom is not implemented.
 | `go test ./...` | Go, cgo | exit 0 |
 | `go test -tags full ./...` | Go, cgo | exit 0 |
 | `scripts/test-race.sh` | a race-capable platform, cgo, a C toolchain | exit 1: default build passed; `full` build reported a data race in `TestCILiveOnlyAndEarlyJobAttribution` (`cmd/grasp-bridge`) |
-| `scripts/grasp-audit-local.sh NGIT_GRASP_CHECKOUT [PROFILES] [PORT_BASE]` | Docker (starts disposable `gitea/gitea:1.26.2` by default), Go, `cargo`, `python3`, `openssl`, an `ngit-grasp` checkout containing `grasp-audit`. Profiles default to `02,06`; pass `off` or a comma-separated list of `02`, `03`, `05`, `06`, `lifecycle`. | 2026-12-05: exit 1; 2026-12-10: wrapper exit 0 under the waiver (audit still exit 1) |
+| `scripts/grasp-audit-local.sh NGIT_GRASP_CHECKOUT [PROFILES] [PORT_BASE]` | Docker (starts disposable `gitea/gitea:28.4.0` by default), Go, `cargo`, `python3`, `openssl`, an `ngit-grasp` checkout containing `grasp-audit`. Profiles default to `02,06`; pass `off` or a comma-separated list of `02`, `03`, `05`, `06`, `lifecycle`. | 2026-12-05: exit 1; 2026-12-10: wrapper exit 0 under the waiver (audit still exit 1) |
 | `scripts/ngit-e2e-local.sh [NGIT_BIN_DIR] [PORT_BASE]` | macOS (`sandbox-exec`), Docker, `python3`, `openssl`, stock `ngit` and `git-remote-nostr` in `NGIT_BIN_DIR` (default `~/.local/bin`; port base default `24280`) | not run for this document; the release evidence records exit 0 |
 | `make selftest` | Docker with BuildKit and `GRASP_GIT_CREDENTIALS` pointing to a credential file outside the checkout | not run for this document |
 
