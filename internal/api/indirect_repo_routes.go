@@ -13,7 +13,8 @@ import (
 // resolve the attachment through a release in the path's repository instead.
 func ambiguousRepositoryAttachmentAlias(parts []string) bool {
 	return (len(parts) >= 4 && strings.EqualFold(parts[2], "attachments")) ||
-		(len(parts) >= 5 && strings.EqualFold(parts[2], "releases") && strings.EqualFold(parts[3], "attachments"))
+		(len(parts) >= 5 && strings.EqualFold(parts[2], "releases") && strings.EqualFold(parts[3], "attachments")) ||
+		(len(parts) >= 6 && (strings.EqualFold(parts[2], "issues") || strings.EqualFold(parts[2], "pulls")) && strings.EqualFold(parts[4], "attachments"))
 }
 
 // Global UUID, signed artifact preview and avatar handlers do not bind the

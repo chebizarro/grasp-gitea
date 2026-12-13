@@ -43,6 +43,10 @@ func TestRepositoryAttachmentAliasesWithoutIndirectGuard(t *testing.T) {
 	}{
 		{"/owner/repo/attachments/uuid", false},
 		{"/owner/repo/releases/attachments/uuid", false},
+		{"/owner/repo/issues/1/attachments/uuid", false},
+		{"/owner/repo/pulls/1/attachments/uuid", false},
+		{"/owner/repo/issues/1/attachments", true},
+		{"/owner/repo/pulls/1/attachments", true},
 		{"/attachments/uuid", true},
 		{"/owner/repo/releases/download/v1/file", true},
 	} {
