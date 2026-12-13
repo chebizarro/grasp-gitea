@@ -4,9 +4,53 @@ Breaking and behaviour-changing updates, newest first.
 
 ---
 
+## Gitea 28.4.0 (not the default)
+
+The disposable 28.4.0 container matrix passed, but the required Go gate did
+not. The bridge defaults remain on 1.26.2; this is not an upgrade recommendation.
+
+The full proxy refuses bridge credentials on `/api/v1/token` (Gitea would act
+on the bridge's hidden PAT). Native Gitea credentials still pass through. With
+the indirect-repository guard enabled, owner-level project REST APIs,
+organization-wide repository deletion, and the Actions v4 Twirp artifact
+service return 404; those URLs cannot be checked against a single physical
+repository. Repository-scoped project APIs keep the normal repo gate. The
+attachment UUID alias restriction stays in place for compatibility with older
+Gitea, even though 28.4.0 fixes the linked-attachment check. Issue- and
+PR-prefixed UUID downloads are now also refused; list endpoints and release
+tag/filename downloads are unchanged.
+
+**Upstream upgrade guidance (not exercised by the disposable fixtures).**
+Back up Gitea's database, repositories, and configuration and rehearse the
+upgrade on a copy. Restore the matching backup to roll back; changing the
+image tag does not undo a database migration. Before starting Gitea 28, review
+the breaking changes from the [28.0.0 release](https://github.com/go-gitea/gitea/releases/tag/v28.0.0):
+
+- [Git egress is enforced through an internal proxy](https://github.com/go-gitea/gitea/pull/39426).
+  Review mirror/migration rules and translate legacy `[migrations]` domain
+  and local-network settings to `ALLOWED_HOST_LIST` / `BLOCKED_HOST_LIST`.
+  In default `lax` mode a `[security] ALLOWED_HOST_LIST` does not restrict
+  public addresses; use `EGRESS_MODE = strict` for an exclusive allowlist.
+  Check startup warnings and test your intended mirror endpoints, including
+  their ports and any explicitly permitted private networks.
+- [Actions run retention](https://github.com/go-gitea/gitea/pull/38855) now
+  defaults to 400 days for completed runs. Set `[actions] RUN_RETENTION_DAYS = 0`
+  before upgrading if you must keep all run history; review log and artifact
+  retention separately (`0` now means keep forever for those too).
+- On a fresh 28.4.0 image, forwarded client IP trust defaults to loopback.
+  If you rely on forwarded IPs and your immediate proxy is not on loopback,
+  set `[security] REVERSE_PROXY_TRUSTED_PROXIES` to the actual trusted proxies.
+  Continue to keep Gitea's port private; that setting does not replace the
+  bridge's trusted handoff and identity-header filtering.
+
+See the [route review](reviews/gitea-28.4.0-surface.md) and
+[local qualification evidence](reviews/parity-release-evidence.md#2026-12-12--gitea-2840-local-qualification).
+
+---
+
 ## Gitea 1.26.2
 
-The hardening and local E2E Compose files now default to `gitea/gitea:1.26.2`.
+This release moved the hardening and local E2E Compose defaults to `gitea/gitea:1.26.2`.
 `GITEA_IMAGE` remains an override. Back up the Gitea database, repositories,
 and configuration before an in-place upgrade. The qualification used fresh
 local volumes, not an in-place production migration. Restore the matching

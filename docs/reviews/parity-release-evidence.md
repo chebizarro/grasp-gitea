@@ -493,3 +493,83 @@ Not verified: live ingress/production, existing-data upgrades and downgrades,
 external identity sources, object-storage direct delivery, live mirror
 callback, or OCI token revocation. New upstream surface entries without a
 corresponding live matrix case have source and/or bridge unit coverage only.
+
+## 2026-12-12 — Gitea 28.4.0 local qualification
+
+**Default not promoted.** All required 28.4.0 container checks passed, but the
+full-tag Go suite failed on the scripted scheduler fixture. The default stays
+on 1.26.2. The [surface review](gitea-28.4.0-surface.md) distinguishes source and policy
+coverage from the local fixture matrix. Docker Desktop on Darwin ARM64 ran
+Linux ARM64 `gitea/gitea:28.4.0@sha256:aa90e8f00b755b0d665214ab9c14447ea44d3190dbe6b6d0cb46cd9c4f55d309`
+(OCI image-index digest). The Linux AMD64 bridge used the full build and a
+populated, read-only Go module cache (`GOPROXY=off`). The temporary runtime
+image used the repository's regular Alpine runtime instructions; no build
+workaround was committed. For the Compose commands below, the fixture used
+these environment variables instead of building the bridge:
+
+```sh
+export E2E_USE_EXISTING_BRIDGE_IMAGE=true
+export GRASP_BRIDGE_IMAGE=grasp-bridge:qualify-a8xq-reviewed
+export GRASP_GIT_CREDENTIALS=/dev/null
+```
+
+| Command | Exit | Evidence |
+| --- | ---: | --- |
+| `GITEA_IMAGE=gitea/gitea:28.4.0 bash scripts/repository-ownership-e2e.sh` | 0 | Bridge-installed hooks and a native push owned by git:git; explicit offline ownership repair passed. |
+| `GITEA_IMAGE=gitea/gitea:28.4.0 bash scripts/phase1-deployment-e2e.sh` | 0 | 10/10: canonical TLS/nginx, cookie handoff and spoof/replay denials, REST/NIP-98, LFS objects and locks, hook quota and timeout. |
+| `GITEA_IMAGE=gitea/gitea:28.4.0 bash scripts/phase2-package-registry-e2e.sh` | 0 | All 15 Phase 2C fixtures without refreshing fixtures, including scope denial and streaming. OCI and Terraform excluded. |
+| `GRASP_PROPOSAL_TEST_GITEA_URL="$url" GRASP_PROPOSAL_TEST_GITEA_TOKEN="$token" GRASP_PROPOSAL_TEST_REPOSITORIES="$dir/git/repositories" go test -count=1 -v ./internal/reflector -run '^TestProposalDisposableGitea$'` | 0 | Standalone fresh 28.4.0, loopback ephemeral port, local admin PAT, auto-initialized `org1/repo1` on `main`. One native PR with three commits after the intentionally lost create response. |
+| `GITEA_IMAGE=gitea/gitea:28.4.0 bash scripts/ngit-e2e-local.sh "$HOME/.local/bin" 24600` | 0 | Confined stock ngit client, including native PR heads and commit statuses. |
+| `GITEA_IMAGE=gitea/gitea:28.4.0 bash scripts/grasp-audit-local.sh /Users/bizarro/Documents/Dev/ngit-grasp 02,06,lifecycle 24640` | 0 | Raw audit exit 1: GRASP-01 61 pass, `close_subscription` waived; GRASP-06 11 pass, 1 not applicable. |
+| `GITEA_IMAGE=gitea/gitea:1.26.2 bash scripts/ngit-e2e-local.sh "$HOME/.local/bin" 24680` | 0 | Same ngit fixture and native assertions. |
+| `GITEA_IMAGE=gitea/gitea:1.26.2 bash scripts/grasp-audit-local.sh /Users/bizarro/Documents/Dev/ngit-grasp 02,06,lifecycle 24720` | 0 | Same audit counts and waiver as 28.4.0. |
+| `GITEA_IMAGE=gitea/gitea:1.24.6 bash scripts/ngit-e2e-local.sh "$HOME/.local/bin" 24760` | 0 | Same ngit fixture and native assertions. |
+| `GITEA_IMAGE=gitea/gitea:1.24.6 bash scripts/grasp-audit-local.sh /Users/bizarro/Documents/Dev/ngit-grasp 02,06,lifecycle` | 0 | Same audit counts and waiver as 28.4.0. |
+
+Regression image-index digests were `sha256:7d13848af12645600a5f9d93ee2560daa9c6fa6b5b859b7bff3a5e1c0b661031` for 1.26.2
+and `sha256:2edc102cbb636ae1ddac5fa0c715aa5b03079dee13ac6800b2cef6d4e912e718` for 1.24.6.
+
+The initial standalone proposal fixture probed before Gitea was serving HTTP:
+`curl` exited 52 (empty reply) on **both** 28.4.0 and 1.26.2, before Go ran.
+Waiting for the disposable health endpoint before setup resolved that fixture
+error. It was not a 28.x compatibility failure. An initial scratch Docker
+packaging attempt also exited 1 because the entrypoint was copied to the wrong
+build-context path; correcting the scratch context did not change repository
+files. The 1.24.6 audit at port base 24800 exited 1 in the Python bind preflight
+(`EADDRINUSE`), before starting Gitea; the serial audit used the normal port base.
+
+The first final-code Go gate run under concurrent Docker/audit activity passed
+build, both vets and tidy, then default tests exited 1 in
+`TestNixSchedulerScriptedProvider/lease_takeover` (`run did not finalize`),
+so the full-tag test step did not run in that attempt. This scripted test uses
+no Gitea server. Its 17 repository-local dependency directories and Go module
+files match `main`; the same top-level test was previously recorded as
+load-sensitive in `phase1-b33.19`. No test, timeout or assertion was changed.
+
+On the serial rerun after the parallel fixtures finished, the required chain
+returned the following (the tests used `-count=1`):
+
+| Gate | Exit |
+| --- | ---: |
+| `go build ./...` | 0 |
+| `go vet ./...` | 0 |
+| `go vet -tags full ./...` | 0 |
+| `go mod tidy -diff` | 0 |
+| `go test -count=1 ./...` | 0 |
+| `go test -count=1 -tags full ./...` | 1 |
+
+The full-tag failure was the same `TestNixSchedulerScriptedProvider/lease_takeover`:
+`job does not match allocated signer, name, or run` followed by
+`run did not finalize`. The serial failure means load alone was not established
+as its cause. On a scratch source archive of `main` (`b0e5745`),
+`go test -count=1 -tags full -v ./internal/graspci -run '^TestNixSchedulerScriptedProvider$/^lease_takeover$'`
+printed the same two job-mismatch diagnostics but passed (exit 0), so the
+full-suite timeout was not reproduced by the isolated baseline run. The
+separate `TestGateRevocationClosesNegentropySession` flake did not occur.
+
+Not verified: production/staging ingress, in-place data migration or rollback,
+external auth providers, live external mirrors, standalone browser workflows
+for the new web routes, native Gitea runner/Actions execution, external artifact
+storage, native deploy-key token interoperability, or OCI token revocation.
+The package catalog excludes OCI and Terraform; unsupported and indirect
+surfaces were reviewed at source and targeted bridge refusals were unit tested.
