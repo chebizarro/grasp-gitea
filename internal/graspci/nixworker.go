@@ -269,9 +269,21 @@ func (w *NixWorker) acceptLate(ctx context.Context, owner store.CINixLateOwner, 
 			return err
 		}
 		v := nixprovider.NewValidator()
-		prior, err := loadNixProgress(ctx, w.Ledger, row, v, a)
+		var prior *nixprovider.Observation
+		old, endpoint, err := w.Ledger.LatestNixProgress(ctx, row.RunID, row.ID)
 		if err != nil {
 			return err
+		}
+		if len(old) > 0 {
+			var event nostr.Event
+			if err := json.Unmarshal(old, &event); err != nil {
+				return err
+			}
+			p, err := v.Validate(ctx, a, event, endpoint, event.CreatedAt, nil)
+			if err != nil {
+				return err
+			}
+			prior = &p
 		}
 		obs, err := v.Validate(ctx, a, event, destination, nostr.Now(), prior)
 		if err != nil {
