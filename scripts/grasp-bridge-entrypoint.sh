@@ -80,7 +80,20 @@ if [ "${GITEA_REPO_OWNERSHIP_AUTO_REPAIR:-false}" = "true" ]; then
         done < "$alternates"
       fi
       chown -R "$uid:$gid" "$repo"
-      chmod -R u+rwX "$repo"
+      # Grant owner write only where the readiness preflight requires it.
+      # Git writes commit-graph files 0444 and regenerates them that way, so
+      # a blanket chmod -R u+rwX would be undone by the next maintenance run.
+      # Keep in sync with repairModesScript in internal/repoownership.
+      (
+        cd "$repo"
+        find . -type d -exec chmod u+rwx {} +
+        find . -type f -exec chmod u+r {} +
+        find . -type f \( ! -path "./objects/*" -o -path "./objects/info/*" \
+          ! -path "./objects/info/commit-graph" ! -path "./objects/info/commit-graph.lock" \
+          ! -path "./objects/info/commit-graphs/commit-graph-chain" \
+          ! -path "./objects/info/commit-graphs/commit-graph-chain.lock" \
+          ! -path "./objects/info/commit-graphs/graph-*.graph" \) -exec chmod u+w {} +
+      )
     done
   ' sh "$uid" "$gid" {} +
 fi

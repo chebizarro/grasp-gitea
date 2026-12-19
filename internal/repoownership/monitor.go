@@ -190,10 +190,25 @@ func (m *Monitor) Check(context.Context) error {
 // RepairCommand returns the explicit operator-only repair path. The symlink
 // and special-file guards must pass before ownership or modes are changed.
 // Run only with all writers stopped and after reviewing Git alternates.
+//
+// Modes are restored selectively rather than with a blanket chmod -R u+rwX:
+// owner write is granted only where requiresOwnerWrite can demand it, so the
+// commit-graph files Git writes read-only are left as Git made them and the
+// next maintenance run has nothing to undo.
 func RepairCommand(repoPath string, uid, gid uint32) string {
 	quoted := shellQuote(repoPath)
-	return fmt.Sprintf("test ! -L %s && test ! -L %s && bad=$(find %s \\( ! -type d ! -type f -o -type f -links +1 \\) -print -quit) && test -z \"$bad\" && chown -R %d:%d %s && chmod -R u+rwX %s", shellQuote(filepath.Dir(filepath.Dir(repoPath))), shellQuote(filepath.Dir(repoPath)), quoted, uid, gid, quoted, quoted)
+	return fmt.Sprintf("test ! -L %s && test ! -L %s && bad=$(find %s \\( ! -type d ! -type f -o -type f -links +1 \\) -print -quit) && test -z \"$bad\" && chown -R %d:%d %s && (cd %s && %s)", shellQuote(filepath.Dir(filepath.Dir(repoPath))), shellQuote(filepath.Dir(repoPath)), quoted, uid, gid, quoted, quoted, repairModesScript)
 }
+
+// repairModesScript runs inside the repository directory.
+// scripts/grasp-bridge-entrypoint.sh applies the same rules.
+const repairModesScript = `find . -type d -exec chmod u+rwx {} + && ` +
+	`find . -type f -exec chmod u+r {} + && ` +
+	`find . -type f \( ! -path './objects/*' -o -path './objects/info/*'` +
+	` ! -path './objects/info/commit-graph' ! -path './objects/info/commit-graph.lock'` +
+	` ! -path './objects/info/commit-graphs/commit-graph-chain'` +
+	` ! -path './objects/info/commit-graphs/commit-graph-chain.lock'` +
+	` ! -path './objects/info/commit-graphs/graph-*.graph' \) -exec chmod u+w {} +`
 
 func repositoryAddress(mapping store.Mapping) string {
 	return fmt.Sprintf("30617:%s:%s", mapping.Pubkey, mapping.RepoID)
@@ -262,8 +277,8 @@ func findMismatches(repoPath string, uid, gid uint32) ([]Mismatch, error) {
 					reasons = append(reasons, "mutable file lacks owner read+write permission")
 				}
 			} else {
-				// Git creates loose objects and packfiles read-only (0444)
-				// by design; require only owner read.
+				// Git creates loose objects, packfiles and commit-graph
+				// files read-only (0444) by design; require only owner read.
 				if perm&0o400 == 0 {
 					reasons = append(reasons, "file lacks owner read permission")
 				}
@@ -293,6 +308,9 @@ func findMismatches(repoPath string, uid, gid uint32) ([]Mismatch, error) {
 // rewrites in place need write permission.
 func requiresOwnerWrite(rel string) bool {
 	rel = filepath.ToSlash(rel)
+	if gitWritesReadOnly(rel) {
+		return false
+	}
 	switch rel {
 	case "HEAD", "ORIG_HEAD", "FETCH_HEAD", "MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "BISECT_LOG",
 		"packed-refs", "config", "description", "index", "COMMIT_EDITMSG", "MERGE_MSG", "SQUASH_MSG",
@@ -303,9 +321,10 @@ func requiresOwnerWrite(rel string) bool {
 		return true
 	}
 	// Anything under refs/, hooks/, info/, logs/, worktrees/ Git rewrites in
-	// place. objects/info/ (packed-refs, commit-graph, alternates) is likewise
-	// mutable; only the content-addressed objects/<hex>/ and objects/pack/
-	// trees are intentionally read-only.
+	// place. objects/info/ (packs, alternates) is likewise mutable, apart from
+	// the commit-graph files matched by gitWritesReadOnly; the
+	// content-addressed objects/<hex>/ and objects/pack/ trees are
+	// intentionally read-only.
 	switch {
 	case strings.HasPrefix(rel, "refs/"),
 		strings.HasPrefix(rel, "hooks/"),
@@ -316,6 +335,35 @@ func requiresOwnerWrite(rel string) bool {
 		return true
 	}
 	return false
+}
+
+// gitWritesReadOnly reports whether Git itself creates the file at the given
+// slash-separated repo-relative path under objects/info/ with mode 0444. Git
+// never rewrites these in place: it writes a 0444 lockfile (or a temporary
+// graph layer) and renames it over the target, which needs only a writable
+// parent directory. The match is exact so no other read-only content under
+// objects/info/ is accepted.
+func gitWritesReadOnly(rel string) bool {
+	switch rel {
+	case "objects/info/commit-graph", "objects/info/commit-graph.lock",
+		"objects/info/commit-graphs/commit-graph-chain", "objects/info/commit-graphs/commit-graph-chain.lock":
+		return true
+	}
+	// Split commit-graph layers: objects/info/commit-graphs/graph-<hash>.graph.
+	name, ok := strings.CutPrefix(rel, "objects/info/commit-graphs/graph-")
+	if !ok {
+		return false
+	}
+	hash, ok := strings.CutSuffix(name, ".graph")
+	if !ok || (len(hash) != 40 && len(hash) != 64) {
+		return false
+	}
+	for _, c := range hash {
+		if !strings.ContainsRune("0123456789abcdef", c) {
+			return false
+		}
+	}
+	return true
 }
 
 func validateAlternates(repoPath, alternatesPath string) error {
