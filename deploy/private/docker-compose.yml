@@ -1,0 +1,64 @@
+services:
+  gitea-private:
+    image: ${GITEA_IMAGE:?set GITEA_IMAGE to a digest-pinned Gitea image}
+    container_name: grasp-private-gitea
+    network_mode: host
+    restart: unless-stopped
+    environment:
+      USER_UID: "1000"
+      USER_GID: "1000"
+    volumes:
+      - ${PRIVATE_ROOT:?set PRIVATE_ROOT}/gitea-data:/data
+      - ${PRIVATE_ROOT}/config/app.ini:/data/gitea/conf/app.ini:ro
+      - ${PRIVATE_ROOT}/secrets/hook-admin-token:/run/secrets/hook-admin-token:ro
+      - ${PRIVATE_ROOT}/bin/grasp-pre-receive:/usr/local/bin/grasp-pre-receive:ro
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    cap_add:
+      - CHOWN
+      - DAC_OVERRIDE
+      - FOWNER
+      - SETGID
+      - SETUID
+    healthcheck:
+      test: ["CMD", "wget", "--spider", "-q", "http://127.0.0.1:3001/api/healthz"]
+      interval: 10s
+      timeout: 3s
+      retries: 30
+      start_period: 20s
+
+  grasp-private:
+    image: ${GRASP_IMAGE:?set GRASP_IMAGE to a digest-pinned full build}
+    container_name: grasp-private-bridge
+    network_mode: host
+    restart: unless-stopped
+    depends_on:
+      gitea-private:
+        condition: service_healthy
+    env_file:
+      - ${PRIVATE_ROOT}/config/bridge.env
+    environment:
+      USER_UID: "1000"
+      USER_GID: "1000"
+      GRASP_SECRET_FILES: /run/secrets/grasp-service-signer
+    volumes:
+      - ${PRIVATE_ROOT}/bridge-data:/data
+      - ${PRIVATE_ROOT}/gitea-data:/gitea-data
+      - ${PRIVATE_ROOT}/secrets/service-signer:/run/secrets/grasp-service-signer:ro
+      - ${PRIVATE_ROOT}/secrets/gitea-admin-token:/run/secrets/gitea-admin-token:ro
+      - ${PRIVATE_ROOT}/secrets/hook-admin-token:/run/secrets/hook-admin-token:ro
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=64m
+    healthcheck:
+      test: ["CMD", "wget", "--spider", "-q", "http://127.0.0.1:8091/ready"]
+      interval: 10s
+      timeout: 3s
+      retries: 30
+      start_period: 20s

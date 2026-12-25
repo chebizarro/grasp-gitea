@@ -1,0 +1,52 @@
+APP_NAME = Cascadia Private Grasp
+RUN_MODE = prod
+
+[database]
+DB_TYPE = sqlite3
+PATH = /data/gitea/gitea.db
+
+[repository]
+ROOT = /data/git/repositories
+FORCE_PRIVATE = true
+DEFAULT_PRIVATE = private
+ENABLE_PUSH_CREATE_USER = false
+ENABLE_PUSH_CREATE_ORG = false
+
+[server]
+DOMAIN = grasp-private-operator.sharegap.net
+ROOT_URL = https://grasp-private-operator.sharegap.net/
+HTTP_ADDR = 127.0.0.1
+HTTP_PORT = 3001
+PROTOCOL = http
+DISABLE_SSH = true
+START_SSH_SERVER = false
+OFFLINE_MODE = true
+
+[service]
+DISABLE_REGISTRATION = true
+REQUIRE_SIGNIN_VIEW = true
+ENABLE_CAPTCHA = false
+DEFAULT_ALLOW_CREATE_ORGANIZATION = false
+DEFAULT_USER_IS_RESTRICTED = true
+
+[security]
+INSTALL_LOCK = true
+SECRET_KEY = @SECRET_KEY@
+INTERNAL_TOKEN = @INTERNAL_TOKEN@
+PASSWORD_HASH_ALGO = pbkdf2_hi
+
+[actions]
+ENABLED = false
+
+[packages]
+ENABLED = false
+
+[openid]
+ENABLE_OPENID_SIGNIN = false
+ENABLE_OPENID_SIGNUP = false
+
+[oauth2]
+ENABLED = false
+
+[webhook]
+ALLOWED_HOST_LIST = loopback
