@@ -1,3 +1,5 @@
+name: grasp-private
+
 services:
   gitea-private:
     image: ${GITEA_IMAGE:?set GITEA_IMAGE to a digest-pinned Gitea image}
@@ -7,9 +9,11 @@ services:
     environment:
       USER_UID: "1000"
       USER_GID: "1000"
+      DISABLE_SSH: "true"
+      GITEA__server__DISABLE_SSH: "true"
     volumes:
       - ${PRIVATE_ROOT:?set PRIVATE_ROOT}/gitea-data:/data
-      - ${PRIVATE_ROOT}/config/app.ini:/data/gitea/conf/app.ini:ro
+      - ${PRIVATE_ROOT}/config/app.ini:/data/gitea/conf/app.ini
       - ${PRIVATE_ROOT}/secrets/hook-admin-token:/run/secrets/hook-admin-token:ro
       - ${PRIVATE_ROOT}/bin/grasp-pre-receive:/usr/local/bin/grasp-pre-receive:ro
     security_opt:
@@ -42,7 +46,7 @@ services:
     environment:
       USER_UID: "1000"
       USER_GID: "1000"
-      GRASP_SECRET_FILES: /run/secrets/grasp-service-signer
+      GRASP_SECRET_FILES: /run/secrets/grasp-service-signer:/run/secrets/gitea-admin-token
     volumes:
       - ${PRIVATE_ROOT}/bridge-data:/data
       - ${PRIVATE_ROOT}/gitea-data:/gitea-data
@@ -53,11 +57,18 @@ services:
       - no-new-privileges:true
     cap_drop:
       - ALL
+    cap_add:
+      - CHOWN
+      - DAC_OVERRIDE
+      - FOWNER
+      - SETGID
+      - SETUID
     read_only: true
     tmpfs:
       - /tmp:rw,noexec,nosuid,nodev,size=64m
+      - /run/grasp-secrets:rw,noexec,nosuid,nodev,size=1m
     healthcheck:
-      test: ["CMD", "wget", "--spider", "-q", "http://127.0.0.1:8091/ready"]
+      test: ["CMD-SHELL", "wget --spider -q --header=\"X-Grasp-Operator: $${GRASP_EDGE_SHARED_SECRET}\" http://127.0.0.1:18092/ready"]
       interval: 10s
       timeout: 3s
       retries: 30

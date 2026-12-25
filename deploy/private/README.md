@@ -6,7 +6,7 @@ public bridge's SQLite, relay, repository or Gitea volumes.
 The live pilot uses host loopback only:
 
 - private Gitea: `127.0.0.1:3001`;
-- private bridge/relay/full proxy: `127.0.0.1:8091`;
+- private bridge/relay/full proxy: `127.0.0.1:18092`;
 - no published native Gitea, SSH, database or metrics port.
 
 Generate `app.ini`, `bridge.env`, signer and password/token files directly on
@@ -21,7 +21,7 @@ pass; the operator vhost additionally requires client-certificate validation.
 - `GRASP06_ENABLED=false`, `GITEA_FULL_PROXY_ENABLED=true`;
 - explicit `GRASP_PRIVATE_MEMBERS`;
 - `GRASP_PRIVATE_PUBLIC_ORIGIN=https://grasp-private.sharegap.net`;
-- `LISTEN=127.0.0.1:8091`, `GITEA_URL=http://127.0.0.1:3001`;
+- `LISTEN=127.0.0.1:18092`, `GITEA_URL=http://127.0.0.1:3001`;
 - dedicated `GIT_BACKEND_USER`/password and service signer;
 - explicit protected `wss://` values for `GRASP_CI_RELAYS` and
   `GRASP_PRIVATE_CI_BUNKER_RELAYS` before parity CI is enabled.

@@ -21,6 +21,7 @@ PROTOCOL = http
 DISABLE_SSH = true
 START_SSH_SERVER = false
 OFFLINE_MODE = true
+LFS_JWT_SECRET = @LFS_JWT_SECRET@
 
 [service]
 DISABLE_REGISTRATION = true
@@ -47,6 +48,7 @@ ENABLE_OPENID_SIGNUP = false
 
 [oauth2]
 ENABLED = false
+JWT_SECRET = @OAUTH2_JWT_SECRET@
 
 [webhook]
 ALLOWED_HOST_LIST = loopback
