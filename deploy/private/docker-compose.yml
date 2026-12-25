@@ -17,6 +17,7 @@ services:
     cap_add:
       - CHOWN
       - DAC_OVERRIDE
+      - FOWNER
 
   gitea-private:
     image: ${GITEA_IMAGE:?set GITEA_IMAGE to a digest-pinned Gitea image}
