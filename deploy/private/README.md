@@ -7,6 +7,7 @@ The live pilot uses host loopback only:
 
 - private Gitea: `127.0.0.1:3001`;
 - private bridge/relay/full proxy: `127.0.0.1:18092`;
+- a one-shot `storage-init` creates the private repository root before either service starts, so hydration is available before the first repository announcement;
 - no published native Gitea, SSH, database or metrics port;
 - an optional `private-edge-shim` binds only the existing nginx Docker-network gateway and forwards to the loopback bridge. Set `PRIVATE_NGINX_GATEWAY` to that gateway, `PRIVATE_EDGE_SHIM_PORT` if `18093` is occupied, and pin `NETSHOOT_IMAGE` by digest.
 

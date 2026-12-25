@@ -1,11 +1,31 @@
 name: grasp-private
 
 services:
+  storage-init:
+    image: ${GITEA_IMAGE:?set GITEA_IMAGE to a digest-pinned Gitea image}
+    container_name: grasp-private-storage-init
+    user: "0:0"
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - mkdir -p /data/git/repositories && chown 1000:1000 /data/git/repositories && chmod 0750 /data/git/repositories
+    volumes:
+      - ${PRIVATE_ROOT:?set PRIVATE_ROOT}/gitea-data:/data
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    cap_add:
+      - CHOWN
+      - DAC_OVERRIDE
+
   gitea-private:
     image: ${GITEA_IMAGE:?set GITEA_IMAGE to a digest-pinned Gitea image}
     container_name: grasp-private-gitea
     network_mode: host
     restart: unless-stopped
+    depends_on:
+      storage-init:
+        condition: service_completed_successfully
     environment:
       USER_UID: "1000"
       USER_GID: "1000"
