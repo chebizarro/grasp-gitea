@@ -7,13 +7,14 @@ The live pilot uses host loopback only:
 
 - private Gitea: `127.0.0.1:3001`;
 - private bridge/relay/full proxy: `127.0.0.1:18092`;
-- no published native Gitea, SSH, database or metrics port.
+- no published native Gitea, SSH, database or metrics port;
+- an optional `private-edge-shim` binds only the existing nginx Docker-network gateway and forwards to the loopback bridge. Set `PRIVATE_NGINX_GATEWAY` to that gateway, `PRIVATE_EDGE_SHIM_PORT` if `18093` is occupied, and pin `NETSHOOT_IMAGE` by digest.
 
 Generate `app.ini`, `bridge.env`, signer and password/token files directly on
 the deployment host with owner-only modes. Do not commit them. Pin both images
 by digest in the deployment host's `.env`. The public and operator nginx vhosts
 are installed only after the loopback boundary and member/non-member checks
-pass; the operator vhost additionally requires client-certificate validation.
+pass; the operator vhost additionally requires client-certificate validation. The public vhost must target only the edge shim, overwrite `X-Grasp-Public`, and clear `X-Grasp-Operator`; it must never route directly to private Gitea.
 
 `bridge.env` must enable the full build and private profile:
 

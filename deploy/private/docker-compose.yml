@@ -73,3 +73,28 @@ services:
       timeout: 3s
       retries: 30
       start_period: 20s
+
+  private-edge-shim:
+    image: ${NETSHOOT_IMAGE:?set NETSHOOT_IMAGE to a digest-pinned netshoot image}
+    container_name: grasp-private-edge-shim
+    network_mode: host
+    restart: unless-stopped
+    depends_on:
+      grasp-private:
+        condition: service_healthy
+    command:
+      - socat
+      - TCP-LISTEN:${PRIVATE_EDGE_SHIM_PORT:-18093},bind=${PRIVATE_NGINX_GATEWAY:?set PRIVATE_NGINX_GATEWAY to the nginx Docker network gateway},fork,reuseaddr
+      - TCP:127.0.0.1:18092
+    user: "65534:65534"
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    read_only: true
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://${PRIVATE_NGINX_GATEWAY}:$${PRIVATE_EDGE_SHIM_PORT:-18093}/ >/dev/null"]
+      interval: 10s
+      timeout: 3s
+      retries: 12
+      start_period: 5s
