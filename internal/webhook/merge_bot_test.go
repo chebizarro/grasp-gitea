@@ -1,0 +1,368 @@
+package webhook
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"log/slog"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"fiatjaf.com/nostr"
+	"git.sharegap.net/cascadia/cascadia-go/board"
+	"github.com/sharegap/grasp-gitea/internal/gitea"
+	"github.com/sharegap/grasp-gitea/internal/store"
+)
+
+func TestMergeGate(t *testing.T) {
+	for _, tt := range []struct {
+		name     string
+		statuses []gitea.CommitStatus
+		required []string
+		want     string
+	}{
+		{"no statuses", nil, nil, "pending"},
+		{"missing context", []gitea.CommitStatus{{Context: "lint", State: "success"}}, []string{"test"}, "pending"},
+		{"pending", []gitea.CommitStatus{{Context: "test", State: "pending"}}, nil, "pending"},
+		{"failure beats pending", []gitea.CommitStatus{{Context: "test", State: "pending"}, {Context: "lint", State: "failure"}}, nil, "failure"},
+		{"newest revision", []gitea.CommitStatus{{Context: "test", State: "success"}, {Context: "test", State: "failure"}}, nil, "success"},
+		{"explicit contexts", []gitea.CommitStatus{{Context: "test", State: "success"}, {Context: "lint", State: "error"}}, []string{"test"}, "success"},
+		{"ignore own status", []gitea.CommitStatus{{Context: mergeContext, State: "failure"}}, nil, "pending"},
+		{"warning", []gitea.CommitStatus{{Context: "test", State: "warning"}}, nil, "failure"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			if got, _ := mergeGate(tt.statuses, tt.required); got != tt.want {
+				t.Fatalf("got %s; want %s", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestMergeTaskRefusal(t *testing.T) {
+	open := board.TaskView{Status: nostr.KindStatusOpen, Holder: "holder", Expires: 2}
+	for _, tt := range []struct {
+		name, actor, reason string
+		edit                func(*board.TaskView) *board.TaskView
+	}{
+		{"missing task", "holder", "No unambiguous task", func(*board.TaskView) *board.TaskView { return nil }},
+		{"unlinked", "", "no linked", nil},
+		{"nonholder", "other", "live board grant", nil},
+		{"expired", "holder", "live board grant", func(v *board.TaskView) *board.TaskView { v.Expires = 1; return v }},
+		{"closed", "holder", "not open", func(v *board.TaskView) *board.TaskView { v.Status = nostr.KindStatusClosed; return v }},
+		{"needs human", "holder", "Protected task", func(v *board.TaskView) *board.TaskView { v.Labels = []string{"needs-human"}; return v }},
+		{"protected class", "holder", "Protected task", func(v *board.TaskView) *board.TaskView { v.Labels = []string{"protected-class"}; return v }},
+		{"holder", "holder", "", nil},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			copy := open
+			view := &copy
+			if tt.edit != nil {
+				view = tt.edit(view)
+			}
+			if got := mergeTaskRefusal(view, tt.actor, 1); (tt.reason == "" && got != "") || !strings.Contains(got, tt.reason) {
+				t.Fatalf("got %q; want %q", got, tt.reason)
+			}
+		})
+	}
+}
+
+type mergeTestSigner struct{ key nostr.SecretKey }
+
+func (s mergeTestSigner) PublicKey() string                                 { return s.key.Public().Hex() }
+func (s mergeTestSigner) SignEvent(_ context.Context, e *nostr.Event) error { return e.Sign(s.key) }
+
+func TestMergeBotBoardRelay(t *testing.T) {
+	binary := os.Getenv("BOARD_RELAY_BINARY")
+	if binary == "" {
+		t.Skip("set BOARD_RELAY_BINARY to run the real board scenario")
+	}
+	dir := t.TempDir()
+	t.Setenv("HOME", dir)
+	t.Setenv("GIT_CONFIG_GLOBAL", os.DevNull)
+	t.Setenv("GIT_CONFIG_SYSTEM", os.DevNull)
+	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+	defer cancel()
+	owner, holder, other, bot, grant := nostr.Generate(), nostr.Generate(), nostr.Generate(), nostr.Generate(), nostr.Generate()
+	write := func(name, body string) string {
+		t.Helper()
+		file := filepath.Join(dir, name)
+		if err := os.WriteFile(file, []byte(body), 0600); err != nil {
+			t.Fatal(err)
+		}
+		return file
+	}
+	metadata := write("metadata.json", `{"name":"local board merge test"}`)
+	policy := write("policy.json", fmt.Sprintf(`{"relay_metadata":%q,"metrics_listen":"","config_relays":[],
+		"max_query_limit":1000,"max_event_content_size":100000,"max_event_indexable_tags":200,
+		"event_rate_limit_per_minute":100,"event_rate_limit_burst":100,
+		"query_rate_limit_tokens":100,"query_rate_limit_interval_seconds":1,"query_rate_limit_burst":100,
+		"connection_rate_limit_per_minute":100,"connection_rate_limit_burst":100,
+		"config_service_id":"cascadia-relay","config_scope":"fleet","config_policy_name":"rate-limits",
+		"config_schema":"cascadia.config.rate-limits.v1","effective_config_version":1}`, metadata))
+	keyPath := write("grant.key", grant.Hex())
+	var addr string
+	for {
+		l, err := net.Listen("tcp4", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		addr = l.Addr().String()
+		l.Close()
+		if !strings.HasSuffix(addr, ":10547") {
+			break
+		}
+	}
+	_, port, _ := net.SplitHostPort(addr)
+	relayURL := "ws://" + addr
+	cmd := exec.CommandContext(ctx, binary)
+	cmd.Dir = dir
+	cmd.Env = []string{"PATH=" + os.Getenv("PATH"), "HOME=" + dir, "PORT=" + port, "DB_PATH=" + filepath.Join(dir, "relay-db"),
+		"RELAY_POLICY_PATH=" + policy, "BOARD_ENABLED=true", "BOARD_OWNER_PUBKEY=" + owner.Public().Hex(),
+		"BOARD_GRANT_SECRET_FILE=" + keyPath, "BOARD_GRANT_TTL=2m"}
+	logFile, err := os.OpenFile(filepath.Join(dir, "relay.log"), os.O_CREATE|os.O_WRONLY, 0600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer logFile.Close()
+	cmd.Stdout, cmd.Stderr = logFile, logFile
+	if err = cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	exited := make(chan error, 1)
+	go func() { exited <- cmd.Wait(); close(exited) }()
+	defer func() { _ = cmd.Process.Kill(); <-exited }()
+	client := http.Client{Timeout: time.Second}
+	ready := time.NewTicker(20 * time.Millisecond)
+	defer ready.Stop()
+	for {
+		res, err := client.Get("http://" + addr + "/health")
+		if err == nil {
+			res.Body.Close()
+			if res.StatusCode == http.StatusOK {
+				break
+			}
+		}
+		select {
+		case err := <-exited:
+			t.Fatalf("local board relay exited during startup: %v", err)
+		case <-ctx.Done():
+			t.Fatal("local board relay did not become healthy")
+		case <-ready.C:
+		}
+	}
+	r, err := nostr.RelayConnect(ctx, relayURL, nostr.RelayOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	publish := func(k nostr.SecretKey, e nostr.Event) {
+		t.Helper()
+		if err := e.Sign(k); err != nil {
+			t.Fatal(err)
+		}
+		if err := r.Publish(ctx, e); err != nil {
+			t.Fatal(err)
+		}
+	}
+	publish(owner, nostr.Event{Kind: board.ListKind, CreatedAt: nostr.Now() - 1, Tags: nostr.Tags{
+		{"d", board.RoleListID("worker")}, {"p", holder.Public().Hex()}, {"p", other.Public().Hex()},
+	}})
+	publish(owner, nostr.Event{Kind: board.ListKind, CreatedAt: nostr.Now() - 1, Tags: nostr.Tags{
+		{"d", board.RoleListID("clerk")}, {"p", bot.Public().Hex()},
+	}})
+	st, err := store.Open(filepath.Join(dir, "bridge.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	for i, k := range []nostr.SecretKey{holder, other} {
+		key := k.Public().Hex()
+		if err := st.UpsertIdentityLink(ctx, store.NostrIdentityLink{Pubkey: key, Npub: key, GiteaUserID: int64(i + 1), GiteaUser: fmt.Sprintf("user%d", i)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, tt := range []struct {
+		id, status, reason                                               string
+		actor                                                            int64
+		stale, protected, needsHuman, wait, wrongRepo, unclaimed, closed bool
+	}{
+		{id: "holder", status: "success", actor: 1},
+		{id: "nonholder", status: "success", actor: 2, reason: "live board grant"},
+		{id: "unlinked", status: "success", actor: 999, reason: "no linked"},
+		{id: "different-repo", status: "success", actor: 1, wrongRepo: true, reason: "No unambiguous task"},
+		{id: "unclaimed", status: "success", actor: 1, unclaimed: true, reason: "live board grant"},
+		{id: "closed", status: "success", actor: 1, closed: true, reason: "not open"},
+		{id: "stale", status: "success", actor: 1, stale: true, reason: "rebase"},
+		{id: "ci-failed", status: "failure", actor: 1, reason: "did not succeed"},
+		{id: "protected", status: "success", actor: 1, protected: true, reason: "Protected path"},
+		{id: "needs-human", status: "success", actor: 1, needsHuman: true, reason: "Protected task"},
+		{id: "wait", status: "pending", actor: 1, wait: true},
+	} {
+		t.Run(tt.id, func(t *testing.T) {
+			repoName := "fleet/" + tt.id
+			label := "repo:" + repoName
+			if tt.wrongRepo {
+				label = "repo:fleet/elsewhere"
+			}
+			labels := []string{label}
+			if tt.needsHuman {
+				labels = append(labels, "needs-human")
+			}
+			task, err := board.NewTask(nostr.Now()-1, tt.id, "test task", labels, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			publish(owner, task)
+			ref := "30900:" + owner.Public().Hex() + ":" + tt.id
+			if !tt.unclaimed {
+				claim, err := board.NewClaim(nostr.Now(), ref)
+				if err != nil {
+					t.Fatal(err)
+				}
+				publish(holder, claim)
+			}
+			if tt.closed {
+				closeEvent, err := board.NewStatus(nostr.Now(), nostr.KindStatusClosed, ref, "closed before push")
+				if err != nil {
+					t.Fatal(err)
+				}
+				publish(owner, closeEvent)
+			}
+
+			bare := filepath.Join(dir, repoName+".git")
+			git := func(args ...string) string {
+				t.Helper()
+				out, err := exec.CommandContext(ctx, "git", args...).CombinedOutput()
+				if err != nil {
+					t.Fatalf("git %v: %v: %s", args, err, out)
+				}
+				return strings.TrimSpace(string(out))
+			}
+			git("init", "--bare", bare)
+			git("--git-dir", bare, "config", "grasp.mergeBotProtectedRef", "refs/heads/main")
+			work := filepath.Join(dir, tt.id)
+			git("init", "-b", "main", work)
+			git("-C", work, "config", "user.email", "test@example.invalid")
+			git("-C", work, "config", "user.name", "Local Fixture")
+			git("-C", work, "commit", "--allow-empty", "-m", "base")
+			old := git("-C", work, "rev-parse", "HEAD")
+			branch := "refs/heads/task/" + tt.id
+			name := "ordinary"
+			if tt.protected {
+				name = "protected.txt"
+			}
+			if err := os.WriteFile(filepath.Join(work, name), []byte("candidate"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			git("-C", work, "add", name)
+			git("-C", work, "commit", "-m", "candidate")
+			sha := git("-C", work, "rev-parse", "HEAD")
+			git("-C", work, "push", bare, "HEAD:"+branch)
+			git("-C", work, "reset", "--hard", old)
+			if tt.stale {
+				git("-C", work, "commit", "--allow-empty", "-m", "advanced main")
+				old = git("-C", work, "rev-parse", "HEAD")
+			}
+			git("-C", work, "push", bare, "HEAD:refs/heads/main")
+
+			statuses := []gitea.CommitStatus{{Context: "test", State: tt.status}}
+			writes := make(chan gitea.CommitStatus, 10)
+			api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+				switch {
+				case req.Method == http.MethodGet && req.URL.Path == "/api/v1/repos/"+repoName+"/commits/"+sha+"/statuses":
+					if req.URL.Query().Get("page") != "1" {
+						_ = json.NewEncoder(w).Encode([]gitea.CommitStatus{})
+						return
+					}
+					_ = json.NewEncoder(w).Encode(statuses)
+				case req.Method == http.MethodPost && req.URL.Path == "/api/v1/repos/"+repoName+"/statuses/"+sha:
+					var status gitea.CommitStatus
+					if json.NewDecoder(req.Body).Decode(&status) != nil {
+						w.WriteHeader(400)
+						return
+					}
+					writes <- status
+					w.WriteHeader(201)
+				default:
+					http.NotFound(w, req)
+				}
+			}))
+			defer api.Close()
+			cfg := write(tt.id+".yaml", fmt.Sprintf("board_relay: %q\nboard_owner: %q\ngrant_author: %q\nrepositories:\n  %s:\n    protected_branch: main\n    required_contexts: [test]\n    protected_paths: ['protected.*']\n", relayURL, owner.Public().Hex(), grant.Public().Hex(), repoName))
+			b, err := NewMergeBot(ctx, cfg, dir, st, st, gitea.NewClient(api.URL, ""), mergeTestSigner{bot}, slog.New(slog.NewTextHandler(io.Discard, nil)))
+			if err != nil {
+				t.Fatal(err)
+			}
+			p := PushPayload{Ref: branch, After: sha, Pusher: User{ID: tt.actor}}
+			raw, _ := json.Marshal(p)
+			at := time.Now()
+			push := func() {
+				t.Helper()
+				if err := b.push(ctx, store.Mapping{Owner: "fleet", RepoName: tt.id}, p, raw, at); err != nil {
+					t.Fatal(err)
+				}
+			}
+			push()
+			push() // replay of the persisted delivery
+			checkStatus := func(state, reason string) {
+				t.Helper()
+				select {
+				case status := <-writes:
+					if status.Context != mergeContext || status.State != state || !strings.Contains(status.Description, reason) {
+						t.Fatalf("unexpected status %+v", status)
+					}
+				default:
+					t.Fatal("missing commit status")
+				}
+			}
+			if tt.wait {
+				checkStatus("pending", "Waiting")
+				if got := git("--git-dir", bare, "rev-parse", "main"); got != old {
+					t.Fatal("pending candidate landed")
+				}
+				// Reopen through the same store before the success notification.
+				b, err = NewMergeBot(ctx, cfg, dir, st, st, gitea.NewClient(api.URL, ""), mergeTestSigner{bot}, slog.Default())
+				if err != nil {
+					t.Fatal(err)
+				}
+				statuses = []gitea.CommitStatus{{Context: "test", State: "success"}}
+				if err = b.StatusArrived(ctx, repoName, sha); err != nil {
+					t.Fatal(err)
+				}
+			}
+			head := git("--git-dir", bare, "rev-parse", "main")
+			if tt.reason != "" {
+				checkStatus("failure", tt.reason)
+				if head != old {
+					t.Fatalf("refusal changed protected head")
+				}
+				{
+					comments, err := boardRead(ctx, r, nostr.Filter{Kinds: []nostr.Kind{nostr.KindComment}, Tags: nostr.TagMap{"a": {ref}}}, mergeTestSigner{bot}.SignEvent)
+					if err != nil || len(comments) != 1 || !strings.Contains(comments[0].Content, tt.reason) {
+						t.Fatalf("want one refusal comment, got %d, err %v", len(comments), err)
+					}
+				}
+			} else {
+				checkStatus("success", "closed")
+				if head != sha {
+					t.Fatalf("merge landed %s, want %s", head, sha)
+				}
+				events, err := boardRead(ctx, r, nostr.Filter{Kinds: []nostr.Kind{nostr.KindStatusClosed}, Tags: nostr.TagMap{"a": {ref}}}, mergeTestSigner{bot}.SignEvent)
+				if err != nil || len(events) != 1 || board.TagValue(events[0], "t") != "commit:"+sha || events[0].PubKey != bot.Public() {
+					t.Fatalf("missing exact merge close: %d events, err %v", len(events), err)
+				}
+			}
+			if len(writes) != 0 {
+				t.Fatal("duplicate status delivery")
+			}
+		})
+	}
+}

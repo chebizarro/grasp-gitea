@@ -2,6 +2,7 @@ package gitea
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -62,5 +63,26 @@ func validCommitStatusState(state string) bool {
 		return true
 	default:
 		return false
+	}
+}
+
+// ListCommitStatuses returns all status revisions, newest first.
+func (c *Client) ListCommitStatuses(ctx context.Context, owner, repo, sha string) ([]CommitStatus, error) {
+	base := "/api/v1/repos/" + url.PathEscape(owner) + "/" + url.PathEscape(repo) +
+		"/commits/" + url.PathEscape(sha) + "/statuses"
+	var all []CommitStatus
+	for page := 1; ; page++ {
+		raw, err := c.doJSON(ctx, http.MethodGet, fmt.Sprintf("%s?sort=recentupdate&limit=50&page=%d", base, page), nil)
+		if err != nil {
+			return nil, err
+		}
+		var batch []CommitStatus
+		if err := json.Unmarshal(raw, &batch); err != nil {
+			return nil, err
+		}
+		all = append(all, batch...)
+		if len(batch) == 0 {
+			return all, nil
+		}
 	}
 }

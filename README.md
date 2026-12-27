@@ -706,3 +706,65 @@ legacy topology (nginx fronts Gitea, external relay). `make phase3-e2e` runs
 `NPUB` and `REPO_ID`. Its step 3 calls `/mappings` without the admin bearer
 token, so it fails with `401` or `503`; check mappings by hand as shown in
 [Verify that it is running](#verify-that-it-is-running).
+
+### Optional task merge bot (v1)
+
+Off by default. Set `MERGE_BOT_ENABLED=true` and `MERGE_BOT_CONFIG` to the
+absolute path of a YAML file such as:
+
+```yaml
+board_relay: wss://board.example.invalid
+board_owner: "<owner hex pubkey>"
+grant_author: "<relay grant-signing hex pubkey>"
+repositories:
+  fleet/example:
+    protected_branch: main
+    required_contexts: [test, lint]
+    protected_paths: ['auth/*.go', 'deploy/policy.yaml']
+```
+
+Use a managed repository on the shared Gitea Git volume, authenticated Gitea
+push deliveries (configure `GITEA_WEBHOOK_SECRET`), and the existing bridge
+server signer. The board owner must enroll the signer on a board role list
+(an existing `clerk` role suffices for ordinary closes and comments); do not
+grant reviewer or owner authority for this feature. The bridge needs board
+read access and permission to publish comments and NIP-34 statuses.
+
+Install the current `grasp-pre-receive` hook and set the repository-local Git
+config `grasp.mergeBotProtectedRef` to the full ref, e.g.
+`refs/heads/main`. The hook refuses all receive-pack writes to that ref and
+permits `task/*` without a matching kind 30618 for the task ref; all other
+hook checks still apply. The bot refuses to land if this setting does not
+match its configuration. It writes through the shared Git volume, so the
+bridge's service UID needs ref write access. Disable Gitea native merges
+and other writers (including mirrors and hydration) for the protected ref:
+a receive hook does not fence direct filesystem writes. Remove the local
+Git setting only if intentionally restoring normal protected-ref pushes.
+
+A push to `refs/heads/task/<id>` must still be current, come from a linked
+Gitea user holding the live relay-signed grant, and target an open task
+labelled `repo:<owner>/<repo>`. The bridge reads the board through EOSE and
+uses the shared board projection. It checks the latest status per required
+context; if the list is omitted, all reported contexts except
+`grasp/merge-bot` are required. No statuses, a missing required context, or
+a pending context waits. Configure explicit contexts if CI can report an
+initial subset. Loom and Hive CI status deliveries wake waiting submissions
+after Gitea accepts the status. The authenticated webhook also accepts
+`status` notifications with `sha`, `context`, and `repository.full_name`
+from a status producer that delivers those notifications.
+
+`needs-human` tasks require a human; the bot also honors the board's
+`protected-class` label. `protected_paths` is optional and defaults to no
+patterns; it is operator-set gate policy, and changing it is protected-class
+work. The patterns use Go's slash-separated `path.Match` syntax (including
+`*` within one path component, not recursive `**`). The bot does not derive
+patterns from the fleet's descriptive protected-class policy file.
+
+The bot fast-forwards the protected ref to the exact tested commit using
+Git compare-and-update, verifies the resulting head, then closes the task
+with `commit:<sha>` evidence. A stale parent must be rebased and pushed
+again. Waits and refusals produce a `grasp/merge-bot` commit status and a
+board comment when the task can be identified; decisions are logged and
+submission state is stored in the bridge's SQLite database. Run one bridge
+writer for an enabled repository. V1 does not build squash candidates,
+gate on Drydock verdicts, use short-lived merge grants, or queue merges.

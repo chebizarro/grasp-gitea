@@ -627,7 +627,23 @@ func main() {
 			logger.Warn("environment seed status publication deferred by relay/signer availability", "audit_id", seedImport.AuditID, "error", statusErr)
 		}
 	}
-	statusSink := loom.NewDurableStatusSink(st, giteaClient, cfg.LoomJobTTL, cfg.LoomMaxJobs, logger)
+	var mergeBot *webhook.MergeBot
+	var statusWriter loom.CommitStatusWriter = giteaClient
+	if os.Getenv("MERGE_BOT_ENABLED") == "true" {
+		if cfg.GiteaWebhookSecret == "" {
+			logger.Error("merge bot requires authenticated Gitea webhooks")
+			os.Exit(1)
+		}
+		mergeBot, err = webhook.NewMergeBot(ctx, os.Getenv("MERGE_BOT_CONFIG"), cfg.GiteaRepositoriesDir,
+			st, sharedStore, giteaClient, serverSigner, logger)
+		if err != nil {
+			logger.Error("invalid merge bot configuration", "error", err)
+			os.Exit(1)
+		}
+		mergeBot.SetStatePublisher(publisherSvc.RepublishForGiteaRepo)
+		statusWriter = mergeBot
+	}
+	statusSink := loom.NewDurableStatusSink(st, statusWriter, cfg.LoomJobTTL, cfg.LoomMaxJobs, logger)
 	go statusSink.Run(ctx)
 
 	workerPool := loom.NewWorkerPool(loom.WorkerPoolConfig{
@@ -922,8 +938,9 @@ func main() {
 	}
 
 	// Wire webhook handler for NIP-34 events (PRs, issues, patches, labels)
-	if (publisherSvc.Enabled() || (signerSvc != nil && signerSvc.Enabled()) || (cfg.GRASP08Enabled && hydrator != nil)) && cfg.GiteaWebhookSecret != "" {
+	if (mergeBot != nil || publisherSvc.Enabled() || (signerSvc != nil && signerSvc.Enabled()) || (cfg.GRASP08Enabled && hydrator != nil)) && cfg.GiteaWebhookSecret != "" {
 		webhookHandler := webhook.New(publisherSvc, st, cfg.GiteaWebhookSecret, logger)
+		webhookHandler.SetMergeBot(mergeBot)
 		webhookHandler.SetGraspPublicURL(cfg.GraspPublicURL)
 		webhookHandler.SetRepositoriesDir(cfg.GiteaRepositoriesDir)
 		if hydrator != nil {
