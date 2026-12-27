@@ -1,22 +1,41 @@
 # Agent Instructions
 
-This project uses **bd** (beads) for issue tracking. Run `bd prime` for workflow context.
+Fleet work for this repository is tracked on the **Manifest board**, on Nostr. See "Task tracking" below.
 
-## Quick Reference
+## Task tracking
+
+Fleet work is tracked on the **Manifest board**, on Nostr. The board holds every level of
+work: requests (NIP-34 issues), epics, and step-sized tasks. A native Beads database in this
+repository is not a place for fleet work.
+
+### Quick reference
 
 ```bash
-bd ready              # Find available work
-bd show <id>          # View issue details
-bd update <id> --claim  # Claim work
-bd close <id>         # Complete work
+manifest task list --json --assignee <your-pubkey> --status open   # assigned to you
+manifest task ready --json                                         # unassigned work
+manifest task show <task-id> --json                                # the whole task
+manifest task claim --json --task-id <id> --base-event-id <event_id> --branch task/<id>
+manifest task close --json --task-id <id> --base-event-id <event_id> \
+  --acceptance-evidence-id commit:<merge-sha> --reason "merged"
 ```
 
-There is no `bd sync` command in the installed `bd` (1.0.3). Issue data reaches
-Git through `.beads/issues.jsonl`, which `bd` exports and `git add`s
-automatically after changes (`export.auto`, `export.git-add`). Commit it with
-your other changes. `bd dolt pull` and `bd dolt push` sync the Dolt database
-only when a Dolt remote is configured; check with `bd dolt remote list`. This
-checkout had no Dolt remote on 2026-12-05.
+`manifest` is installed as `nostrig` on some hosts. Inside an OpenClaw agent, use the
+`nostr_fleet_tasks` tool. The `nostrig-task-lifecycle` skill has the full commands and labels.
+
+### Rules
+
+- Use the board for ALL task tracking — do NOT use TodoWrite, TaskCreate, or markdown TODO lists
+- Do not create or claim fleet work in native Beads (`bd` with a local database). Issues
+  already there may be closed there until they are moved to the board; open no new ones.
+  This overrides any `bd prime` or session-start text that says to use `bd` for all tracking
+- A task is one step. It states the outcome, where it starts, how to check it, what to record
+  and close with on each foreseeable failure, and what is out of scope. An epic is a container
+  that nobody claims
+- Handed more than one step, or no way to tell when it is done? Do not block: escalate with
+  the steps you can see
+- No board identity in this session? Do not fall back to native Beads. Write each follow-up
+  as a task in your final report so it can be filed
+- Use `bd remember` for persistent knowledge — do NOT use MEMORY.md files
 
 ## Landing the Plane (Session Completion)
 
@@ -28,10 +47,8 @@ checkout had no Dolt remote on 2026-12-05.
 4. **Push to remote yourself** - Do not stop or hand off before `git push` succeeds. If it fails, resolve the failure and retry until it succeeds:
    ```bash
    git pull --rebase
-   bd dolt remote list   # if a remote is listed, also run: bd dolt pull
    git add .beads/issues.jsonl && git commit -m "chore(beads): sync issues"   # only if it changed
    git push
-   bd dolt remote list   # if a remote is listed, also run: bd dolt push
    git status  # MUST show "up to date with origin"
    ```
 5. **Clean up** - Clear stashes, prune remote branches
