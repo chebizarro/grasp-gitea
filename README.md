@@ -720,6 +720,7 @@ repositories:
   fleet/example:
     protected_branch: main
     required_contexts: [test, lint]
+    status_creators: [external-ci]
     protected_paths: ['auth/*.go', 'deploy/policy.yaml']
 ```
 
@@ -744,9 +745,12 @@ Git setting only if intentionally restoring normal protected-ref pushes.
 A push to `refs/heads/task/<id>` must still be current, come from a linked
 Gitea user holding the live relay-signed grant, and target an open task
 labelled `repo:<owner>/<repo>`. The bridge reads the board through EOSE and
-uses the shared board projection. It checks the latest status per required
-context; if the list is omitted, all reported contexts except
-`grasp/merge-bot` are required. No statuses, a missing required context, or
+uses the shared board projection. By default, only statuses created by the
+bridge's Gitea API account count; add other CI account logins to the repository's
+optional `status_creators` list. The bot checks the latest trusted status per
+required context, or all trusted contexts except `grasp/merge-bot` if none
+are configured. Trusted status writers cannot land their own pushes.
+No statuses, a missing required context, or
 a pending context waits. Configure explicit contexts if CI can report an
 initial subset. Loom and Hive CI status deliveries wake waiting submissions
 after Gitea accepts the status. The authenticated webhook also accepts

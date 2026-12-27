@@ -30,6 +30,7 @@ const mergeContext = "grasp/merge-bot"
 type mergeRepo struct {
 	ProtectedBranch  string   `yaml:"protected_branch"`
 	RequiredContexts []string `yaml:"required_contexts"`
+	StatusCreators   []string `yaml:"status_creators"`
 	ProtectedPaths   []string `yaml:"protected_paths"`
 }
 
@@ -53,6 +54,7 @@ type MergeBot struct {
 	st                      *store.SQLiteStore
 	identities              ActorIdentityLookup
 	forge                   mergeForge
+	statusAccountID         int64
 	signer                  publisher.ServerSigner
 	dir                     string
 	logger                  *slog.Logger
@@ -104,6 +106,14 @@ func NewMergeBot(ctx context.Context, configPath, dir string, st *store.SQLiteSt
 			}
 		}
 	}
+	account, err := forge.CurrentUser(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("resolve merge bot Gitea API account: %w", err)
+	}
+	if account.ID <= 0 || strings.TrimSpace(account.Login) == "" {
+		return nil, errors.New("could not resolve merge bot Gitea API account: missing user ID or login")
+	}
+	b.statusAccountID = account.ID
 	return b, st.InitMergeAttempts(ctx)
 }
 
@@ -242,6 +252,9 @@ func (b *MergeBot) evaluate(ctx context.Context, a store.MergeAttempt, p PushPay
 	if err != nil {
 		return boardError(err)
 	}
+	if trustedStatusCreator(p.Pusher.ID, p.Pusher.Login, b.statusAccountID, cfg.StatusCreators) {
+		return refuse("Trusted Gitea status writers may not land their own pushes")
+	}
 	actor := ""
 	if view != nil && p.Pusher.ID != 0 {
 		link, err := b.identities.GetIdentityLinkByGiteaUserID(ctx, p.Pusher.ID)
@@ -304,7 +317,7 @@ func (b *MergeBot) evaluate(ctx context.Context, a store.MergeAttempt, p PushPay
 	if err != nil {
 		return err
 	}
-	state, reason := mergeGate(statuses, cfg.RequiredContexts)
+	state, reason := mergeGate(statuses, cfg.RequiredContexts, b.statusAccountID, cfg.StatusCreators)
 	if state != "success" {
 		return record(state, reason)
 	}
@@ -402,10 +415,16 @@ func mergeTaskRefusal(view *board.TaskView, actor string, now nostr.Timestamp) s
 	}
 }
 
-func mergeGate(statuses []gitea.CommitStatus, required []string) (string, string) {
+func trustedStatusCreator(id int64, login string, bridgeID int64, logins []string) bool {
+	return id > 0 && (id == bridgeID || login != "" && slices.ContainsFunc(logins, func(trusted string) bool {
+		return strings.EqualFold(trusted, login)
+	}))
+}
+
+func mergeGate(statuses []gitea.CommitStatus, required []string, bridgeID int64, logins []string) (string, string) {
 	latest := make(map[string]string)
 	for _, s := range statuses {
-		if s.Context == mergeContext {
+		if s.Context == mergeContext || s.Creator == nil || !trustedStatusCreator(s.Creator.ID, s.Creator.Login, bridgeID, logins) {
 			continue
 		}
 		if _, ok := latest[s.Context]; !ok {

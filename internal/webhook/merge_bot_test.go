@@ -23,6 +23,9 @@ import (
 )
 
 func TestMergeGate(t *testing.T) {
+	bridge := &gitea.User{ID: 70, Login: "bridge"}
+	external := &gitea.User{ID: 71, Login: "External-CI"}
+	worker := &gitea.User{ID: 72, Login: "worker"}
 	for _, tt := range []struct {
 		name     string
 		statuses []gitea.CommitStatus
@@ -30,16 +33,21 @@ func TestMergeGate(t *testing.T) {
 		want     string
 	}{
 		{"no statuses", nil, nil, "pending"},
-		{"missing context", []gitea.CommitStatus{{Context: "lint", State: "success"}}, []string{"test"}, "pending"},
-		{"pending", []gitea.CommitStatus{{Context: "test", State: "pending"}}, nil, "pending"},
-		{"failure beats pending", []gitea.CommitStatus{{Context: "test", State: "pending"}, {Context: "lint", State: "failure"}}, nil, "failure"},
-		{"newest revision", []gitea.CommitStatus{{Context: "test", State: "success"}, {Context: "test", State: "failure"}}, nil, "success"},
-		{"explicit contexts", []gitea.CommitStatus{{Context: "test", State: "success"}, {Context: "lint", State: "error"}}, []string{"test"}, "success"},
-		{"ignore own status", []gitea.CommitStatus{{Context: mergeContext, State: "failure"}}, nil, "pending"},
-		{"warning", []gitea.CommitStatus{{Context: "test", State: "warning"}}, nil, "failure"},
+		{"missing context", []gitea.CommitStatus{{Context: "lint", State: "success", Creator: bridge}}, []string{"test"}, "pending"},
+		{"pending", []gitea.CommitStatus{{Context: "test", State: "pending", Creator: bridge}}, nil, "pending"},
+		{"failure beats pending", []gitea.CommitStatus{{Context: "test", State: "pending", Creator: bridge}, {Context: "lint", State: "failure", Creator: bridge}}, nil, "failure"},
+		{"newest revision", []gitea.CommitStatus{{Context: "test", State: "success", Creator: bridge}, {Context: "test", State: "failure", Creator: bridge}}, nil, "success"},
+		{"explicit contexts", []gitea.CommitStatus{{Context: "test", State: "success", Creator: bridge}, {Context: "lint", State: "error", Creator: bridge}}, []string{"test"}, "success"},
+		{"ignore own status", []gitea.CommitStatus{{Context: mergeContext, State: "failure", Creator: bridge}}, nil, "pending"},
+		{"warning", []gitea.CommitStatus{{Context: "test", State: "warning", Creator: bridge}}, nil, "failure"},
+		{"missing creator", []gitea.CommitStatus{{Context: "test", State: "success"}}, []string{"test"}, "pending"},
+		{"untrusted success", []gitea.CommitStatus{{Context: "test", State: "success", Creator: worker}}, []string{"test"}, "pending"},
+		{"untrusted contexts absent by default", []gitea.CommitStatus{{Context: "extra", State: "failure", Creator: worker}, {Context: "test", State: "success", Creator: bridge}}, nil, "success"},
+		{"newer untrusted failure", []gitea.CommitStatus{{Context: "test", State: "failure", Creator: worker}, {Context: "test", State: "success", Creator: external}}, []string{"test"}, "success"},
+		{"untrusted success over trusted pending", []gitea.CommitStatus{{Context: "test", State: "success", Creator: worker}, {Context: "test", State: "pending", Creator: external}}, nil, "pending"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			if got, _ := mergeGate(tt.statuses, tt.required); got != tt.want {
+			if got, _ := mergeGate(tt.statuses, tt.required, bridge.ID, []string{"external-ci"}); got != tt.want {
 				t.Fatalf("got %s; want %s", got, tt.want)
 			}
 		})
@@ -192,6 +200,8 @@ func TestMergeBotBoardRelay(t *testing.T) {
 	for _, tt := range []struct {
 		id, status, reason                                               string
 		actor                                                            int64
+		statusCreator, trustedLogin                                      string
+		pusherIsBridge                                                   bool
 		stale, protected, needsHuman, wait, wrongRepo, unclaimed, closed bool
 	}{
 		{id: "holder", status: "success", actor: 1},
@@ -205,6 +215,10 @@ func TestMergeBotBoardRelay(t *testing.T) {
 		{id: "protected", status: "success", actor: 1, protected: true, reason: "Protected path"},
 		{id: "needs-human", status: "success", actor: 1, needsHuman: true, reason: "Protected task"},
 		{id: "wait", status: "pending", actor: 1, wait: true},
+		{id: "untrusted-success", status: "success", actor: 1, statusCreator: "worker", wait: true},
+		{id: "untrusted-failure", status: "success", actor: 1, statusCreator: "external-ci", trustedLogin: "external-ci"},
+		{id: "trusted-pusher", status: "success", actor: 1, trustedLogin: "user1", reason: "status writers may not land"},
+		{id: "bridge-pusher", status: "success", actor: 1, pusherIsBridge: true, reason: "status writers may not land"},
 	} {
 		t.Run(tt.id, func(t *testing.T) {
 			repoName := "fleet/" + tt.id
@@ -273,10 +287,27 @@ func TestMergeBotBoardRelay(t *testing.T) {
 			}
 			git("-C", work, "push", bare, "HEAD:refs/heads/main")
 
-			statuses := []gitea.CommitStatus{{Context: "test", State: tt.status}}
+			bridge := &gitea.User{ID: 70, Login: "bridge"}
+			if tt.pusherIsBridge {
+				bridge.ID = tt.actor
+			}
+			worker := &gitea.User{ID: 1, Login: "user1"}
+			creator := bridge
+			switch tt.statusCreator {
+			case "worker":
+				creator = worker
+			case "external-ci":
+				creator = &gitea.User{ID: 71, Login: "External-CI"}
+			}
+			statuses := []gitea.CommitStatus{{Context: "test", State: tt.status, Creator: creator}}
+			if tt.id == "untrusted-failure" {
+				statuses = append([]gitea.CommitStatus{{Context: "test", State: "failure", Creator: worker}}, statuses...)
+			}
 			writes := make(chan gitea.CommitStatus, 10)
 			api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 				switch {
+				case req.Method == http.MethodGet && req.URL.Path == "/api/v1/user":
+					_ = json.NewEncoder(w).Encode(bridge)
 				case req.Method == http.MethodGet && req.URL.Path == "/api/v1/repos/"+repoName+"/commits/"+sha+"/statuses":
 					if req.URL.Query().Get("page") != "1" {
 						_ = json.NewEncoder(w).Encode([]gitea.CommitStatus{})
@@ -296,12 +327,12 @@ func TestMergeBotBoardRelay(t *testing.T) {
 				}
 			}))
 			defer api.Close()
-			cfg := write(tt.id+".yaml", fmt.Sprintf("board_relay: %q\nboard_owner: %q\ngrant_author: %q\nrepositories:\n  %s:\n    protected_branch: main\n    required_contexts: [test]\n    protected_paths: ['protected.*']\n", relayURL, owner.Public().Hex(), grant.Public().Hex(), repoName))
+			cfg := write(tt.id+".yaml", fmt.Sprintf("board_relay: %q\nboard_owner: %q\ngrant_author: %q\nrepositories:\n  %s:\n    protected_branch: main\n    required_contexts: [test]\n    status_creators: [%q]\n    protected_paths: ['protected.*']\n", relayURL, owner.Public().Hex(), grant.Public().Hex(), repoName, tt.trustedLogin))
 			b, err := NewMergeBot(ctx, cfg, dir, st, st, gitea.NewClient(api.URL, ""), mergeTestSigner{bot}, slog.New(slog.NewTextHandler(io.Discard, nil)))
 			if err != nil {
 				t.Fatal(err)
 			}
-			p := PushPayload{Ref: branch, After: sha, Pusher: User{ID: tt.actor}}
+			p := PushPayload{Ref: branch, After: sha, Pusher: User{ID: tt.actor, Login: fmt.Sprintf("user%d", tt.actor)}}
 			raw, _ := json.Marshal(p)
 			at := time.Now()
 			push := func() {
@@ -333,7 +364,7 @@ func TestMergeBotBoardRelay(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				statuses = []gitea.CommitStatus{{Context: "test", State: "success"}}
+				statuses = []gitea.CommitStatus{{Context: "test", State: "success", Creator: bridge}}
 				if err = b.StatusArrived(ctx, repoName, sha); err != nil {
 					t.Fatal(err)
 				}

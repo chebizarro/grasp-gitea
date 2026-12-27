@@ -21,6 +21,7 @@ type CommitStatus struct {
 	TargetURL   string `json:"target_url,omitempty"`
 	Description string `json:"description,omitempty"`
 	Context     string `json:"context"`
+	Creator     *User  `json:"creator,omitempty"`
 }
 
 // CreateCommitStatus creates a status for an immutable commit SHA.
@@ -31,6 +32,7 @@ func (c *Client) CreateCommitStatus(ctx context.Context, owner, repo, sha string
 	status.State = strings.ToLower(strings.TrimSpace(status.State))
 	status.Context = strings.TrimSpace(status.Context)
 	status.Description = strings.TrimSpace(status.Description)
+	status.Creator = nil // Gitea assigns the creator from the authenticated request.
 	status.TargetURL = strings.TrimSpace(status.TargetURL)
 
 	if owner == "" || repo == "" || sha == "" {
