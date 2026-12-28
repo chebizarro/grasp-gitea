@@ -533,18 +533,32 @@ func (s *Session) next(ctx context.Context, ch <-chan Frame) (Frame, error) {
 }
 
 func (s *Session) nextOrWake(ctx context.Context, ch <-chan Frame, wake <-chan struct{}) (Frame, bool, error) {
-	select {
-	case <-s.ctx.Done():
-		return Frame{}, false, s.Err()
-	case <-ctx.Done():
-		return Frame{}, false, ctx.Err()
-	case <-wake:
-		return Frame{}, true, nil
-	case f := <-ch:
+	take := func(f Frame) (Frame, bool, error) {
 		s.mu.Lock()
 		s.queuedBytes -= f.bytes
 		s.mu.Unlock()
 		return f, false, nil
+	}
+	// A frame that was delivered before the session or the caller's context
+	// ended still counts. select picks among ready cases at random, so without
+	// this a relay that answers and closes at once loses its answer.
+	delivered := func(err error) (Frame, bool, error) {
+		select {
+		case f := <-ch:
+			return take(f)
+		default:
+			return Frame{}, false, err
+		}
+	}
+	select {
+	case <-s.ctx.Done():
+		return delivered(s.Err())
+	case <-ctx.Done():
+		return delivered(ctx.Err())
+	case <-wake:
+		return Frame{}, true, nil
+	case f := <-ch:
+		return take(f)
 	}
 }
 
