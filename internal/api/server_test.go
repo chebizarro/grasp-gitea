@@ -208,3 +208,33 @@ func TestProvisionBodySizeLimit(t *testing.T) {
 		t.Fatalf("expected 400 for oversized body, got %d", w.Code)
 	}
 }
+
+func TestAdoptRepositoryRouteRequiresAuthAndAllFields(t *testing.T) {
+	st, err := store.Open(t.TempDir() + "/test.db")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	handler := New(config.Config{AdminAPIToken: "secret"}, nil, nil, st, nil).Handler()
+
+	for _, tc := range []struct {
+		method, token, body string
+		want                int
+	}{
+		{http.MethodPost, "", `{"npub":"n","repo_id":"r","owner":"o","repo":"r"}`, http.StatusUnauthorized},
+		{http.MethodGet, "secret", "", http.StatusMethodNotAllowed},
+		{http.MethodPost, "secret", `{"npub":"n","repo_id":"r","owner":"o"}`, http.StatusBadRequest},
+		{http.MethodPost, "secret", `{"npub":"n","repo_id":"r","owner":"o","repo":"r","extra":1}`, http.StatusBadRequest},
+		{http.MethodPost, "secret", `{"npub":"n","repo_id":"r","owner":"o","repo":"r"}`, http.StatusServiceUnavailable},
+	} {
+		req := httptest.NewRequest(tc.method, "/admin/repositories/adopt", strings.NewReader(tc.body))
+		if tc.token != "" {
+			req.Header.Set("Authorization", "Bearer "+tc.token)
+		}
+		w := httptest.NewRecorder()
+		handler.ServeHTTP(w, req)
+		if w.Code != tc.want {
+			t.Errorf("%s token=%q body=%s: got %d, want %d", tc.method, tc.token, tc.body, w.Code, tc.want)
+		}
+	}
+}

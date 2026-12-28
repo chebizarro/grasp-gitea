@@ -48,6 +48,8 @@ type testRepo struct {
 	Name     string
 	Org      string
 	Archived bool
+	Private  bool
+	Mirror   bool
 }
 
 func newTestGiteaServer(t *testing.T, reposDir string) (*httptest.Server, *testGiteaServer) {
@@ -177,6 +179,7 @@ func newTestGiteaServer(t *testing.T, reposDir string) (*httptest.Server, *testG
 			}
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"id": repo.ID, "name": repo.Name, "archived": repo.Archived,
+				"private": repo.Private, "mirror": repo.Mirror,
 				"owner": map[string]any{"username": repo.Org},
 			})
 

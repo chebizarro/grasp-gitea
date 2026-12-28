@@ -54,6 +54,10 @@ type Service struct {
 	migrationStepHook  func(string) error // test-only crash boundary injection
 	ownershipPreflight func(store.Mapping) error
 
+	// adoptMu serializes AdoptExisting, so two coordinates cannot both claim
+	// one existing Gitea repository. Adoption is a rare operator action.
+	adoptMu sync.Mutex
+
 	// repoMu serializes provisioning per (npub, repoID) to prevent concurrent
 	// races when multiple events for the same repo arrive simultaneously.
 	repoMu    sync.Mutex
