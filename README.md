@@ -146,6 +146,31 @@ successful provisioning. Check the log for
 `/metrics`, `/outbound-events`, `/provision`, `/signer/authorize`,
 `/admin/*`) return `503` when `ADMIN_API_TOKEN` is empty.
 
+### Adopting an existing repository
+
+Provisioning creates repositories and never reuses one it has no stored
+mapping for, so an announcement for a repository that already exists in Gitea
+fails. To put an existing repository under the bridge, link it once:
+
+```bash
+curl -fsS -X POST "$BRIDGE_URL/admin/repositories/adopt" \
+  -H "Authorization: Bearer $ADMIN_API_TOKEN" -H 'Content-Type: application/json' \
+  -d '{"npub":"npub1...","repo_id":"my-repo","owner":"my-org","repo":"my-repo"}'
+```
+
+`npub` and `repo_id` are the Nostr repository coordinate; `owner` and `repo`
+name the Gitea repository. The call stores the mapping against the
+repository's immutable Gitea id, installs the pre-receive hook and returns the
+mapping. It creates nothing, changes no visibility, and can be repeated. It
+refuses a repository that is private (unless the bridge runs in GRASP-08
+private mode), archived, a mirror, or already linked, and a coordinate already
+linked to another repository.
+
+After adoption the repository behaves like any other the bridge manages:
+ordinary pushes need matching signed repository state, pushes Gitea accepts are
+published as state through the owner's signer grant, and CI follows the
+`ci.trigger_repos` policy. Add the repository to that policy separately.
+
 Use the same `ADMIN_API_TOKEN` in the second shell as in the bridge process.
 A clean `/mappings` response is not a provisioning test.
 
@@ -368,6 +393,8 @@ replace or prevent serving the last valid local projection.
   - `GET /outbound-events` (pending/retry/dead-letter user-signed queue items)
   - `POST /signer/authorize` (NIP-46 bunker grant creation)
   - `POST /provision`
+  - `POST /admin/repositories/adopt` (link an existing Gitea repository; see
+    [Adopting an existing repository](#adopting-an-existing-repository))
   - `GET /admin/policy`; `GET` or `PUT /admin/policy/{group}`
   - `GET /admin/tenants/{host}`; `POST` for tenant actions; `GET` or `POST`
     for `package-policy` and `package-allocations`
