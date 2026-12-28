@@ -2,6 +2,7 @@ package proactivesync
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os/exec"
 	"slices"
@@ -97,6 +98,18 @@ func (s *Service) applyAdmittedState(ctx context.Context, path string, ev nostr.
 	git := func(args ...string) *exec.Cmd {
 		return exec.CommandContext(ctx, "git", append([]string{"--git-dir", path}, args...)...)
 	}
+	// The merge bot's branch is written by the bot alone. A signed state is
+	// its author's view of the refs at the time of signing; applied here it
+	// would put that branch back and undo what the bot has merged since.
+	protected, err := mergeBotProtectedRef(ctx, path)
+	if err != nil {
+		return err
+	}
+	wanted := ""
+	if protected != "" {
+		wanted = desired[protected]
+		delete(desired, protected)
+	}
 	for ref, oid := range desired {
 		if ownedByReflector(ref) {
 			delete(desired, ref)
@@ -128,6 +141,13 @@ func (s *Service) applyAdmittedState(ctx context.Context, path string, ev nostr.
 			return fmt.Errorf("unexpected symbolic or invalid branch/tag ref: %q", line)
 		}
 		if ownedByReflector(parts[0]) {
+			continue
+		}
+		if protected != "" && parts[0] == protected {
+			if wanted != parts[1] {
+				s.logger.Info("admitted repository state left the merge bot's branch as it is", "repo", path, "event", ev.ID.Hex(),
+					"ref", protected, "have", parts[1], "state", wanted)
+			}
 			continue
 		}
 		old[parts[0]] = parts[1]
@@ -178,4 +198,25 @@ func (s *Service) applyAdmittedState(ctx context.Context, path string, ev nostr.
 		return s.git.SetSymbolicHEAD(ctx, path, head)
 	}
 	return nil
+}
+
+// mergeBotProtectedRef returns the full ref that only the merge bot may write
+// in this repository, or "" when the repository has none. It reads the same
+// repository-local setting as the receive hook and the bot.
+func mergeBotProtectedRef(ctx context.Context, path string) (string, error) {
+	out, err := exec.CommandContext(ctx, "git", "--git-dir", path, "config", "--local", "--get", "grasp.mergeBotProtectedRef").Output()
+	if err != nil {
+		var exit *exec.ExitError
+		if errors.As(err, &exit) && exit.ExitCode() == 1 {
+			return "", nil
+		}
+		return "", fmt.Errorf("read the merge bot's protected ref: %w", err)
+	}
+	ref := strings.TrimSpace(string(out))
+	if ref != "" && (!strings.HasPrefix(ref, "refs/heads/") || ref == "refs/heads/") {
+		// The hook and the bot take this value as a branch. Anything else
+		// is a misconfiguration; do not guess which ref was meant.
+		return "", fmt.Errorf("grasp.mergeBotProtectedRef is %q, not a full branch ref", ref)
+	}
+	return ref, nil
 }

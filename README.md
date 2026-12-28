@@ -775,7 +775,10 @@ hook checks still apply. The bot refuses to land if this setting does not
 match its configuration. It writes through the shared Git volume, so the
 bridge's service UID needs ref write access. Disable Gitea native merges
 and other writers (including mirrors and hydration) for the protected ref:
-a receive hook does not fence direct filesystem writes. Remove the local
+a receive hook does not fence direct filesystem writes. The bridge's own
+state application (admission and proactive sync) reads the same setting and
+never updates or deletes the protected ref, so a signed state whose author
+was behind cannot rewind what the bot merged. Remove the local
 Git setting only if intentionally restoring normal protected-ref pushes.
 
 A push to `refs/heads/task/<id>` must still be current, come from a linked

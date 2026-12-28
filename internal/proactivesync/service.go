@@ -54,6 +54,7 @@ type gitRunner interface {
 	SetSymbolicHEAD(ctx context.Context, repoPath string, ref string) error
 	ListRefs(ctx context.Context, repoPath string, prefix string) ([]string, error)
 	DeleteRef(ctx context.Context, repoPath string, ref string) error
+	ProtectedRef(ctx context.Context, repoPath string) (string, error)
 	Fetch(ctx context.Context, repoPath string, remoteURL string, refspecs []string) error
 }
 
@@ -645,8 +646,16 @@ func (s *Service) fetchPRTip(ctx context.Context, repoPath string, ev *nostr.Eve
 
 func (s *Service) applyStateEvent(ctx context.Context, repoPath string, ev *nostr.Event) error {
 	state := nip34.ParseRepositoryState(*ev)
+	// See applyAdmittedState: the merge bot's branch is not ours to move.
+	protected, err := s.git.ProtectedRef(ctx, repoPath)
+	if err != nil {
+		return err
+	}
 	for branch, sha := range state.Branches {
 		ref := "refs/heads/" + branch
+		if protected != "" && ref == protected {
+			continue
+		}
 		if !validRef.MatchString(ref) || !validHex.MatchString(sha) {
 			s.logger.Warn("proactive sync skipped invalid ref or sha", "repo", repoPath, "ref", ref, "sha", sha)
 			continue
@@ -670,7 +679,7 @@ func (s *Service) applyStateEvent(ctx context.Context, repoPath string, ev *nost
 	}
 
 	s.reconcileHEAD(ctx, repoPath, state)
-	s.reconcileDeletedRefs(ctx, repoPath, state)
+	s.reconcileDeletedRefs(ctx, repoPath, state, protected)
 
 	s.logger.Info("proactive sync applied state event", "repo", repoPath, "event", ev.ID.Hex())
 	return nil
@@ -681,7 +690,7 @@ func (s *Service) applyStateEvent(ctx context.Context, repoPath string, ev *nost
 // deletion by omission, so a ref present locally but absent from the latest
 // state has been deleted upstream. Other namespaces (refs/nostr, refs/pull,
 // internal refs) are never touched.
-func (s *Service) reconcileDeletedRefs(ctx context.Context, repoPath string, state nip34.RepositoryState) {
+func (s *Service) reconcileDeletedRefs(ctx context.Context, repoPath string, state nip34.RepositoryState, protected string) {
 	prune := func(prefix string, declared func(name string) bool) {
 		refs, err := s.git.ListRefs(ctx, repoPath, prefix)
 		if err != nil {
@@ -690,7 +699,7 @@ func (s *Service) reconcileDeletedRefs(ctx context.Context, repoPath string, sta
 		}
 		for _, ref := range refs {
 			name := strings.TrimPrefix(ref, prefix)
-			if name == "" || declared(name) {
+			if name == "" || declared(name) || (protected != "" && ref == protected) {
 				continue
 			}
 			if err := s.git.DeleteRef(ctx, repoPath, ref); err != nil {
@@ -910,7 +919,7 @@ func (execGitRunner) ObjectExists(ctx context.Context, repoPath string, sha stri
 }
 
 func (execGitRunner) UpdateRef(ctx context.Context, repoPath string, ref string, sha string) error {
-	if out, err := exec.CommandContext(ctx, "git", "--git-dir", repoPath, "update-ref", ref, sha).CombinedOutput(); err != nil {
+	if out, err := exec.CommandContext(ctx, "git", "--git-dir", repoPath, "update-ref", "--no-deref", ref, sha).CombinedOutput(); err != nil {
 		return fmt.Errorf("update-ref failed: %s", strings.TrimSpace(string(out)))
 	}
 	return nil
@@ -930,8 +939,12 @@ func (execGitRunner) ListRefs(ctx context.Context, repoPath string, prefix strin
 	return refs, nil
 }
 
+func (execGitRunner) ProtectedRef(ctx context.Context, repoPath string) (string, error) {
+	return mergeBotProtectedRef(ctx, repoPath)
+}
+
 func (execGitRunner) DeleteRef(ctx context.Context, repoPath string, ref string) error {
-	if out, err := exec.CommandContext(ctx, "git", "--git-dir", repoPath, "update-ref", "-d", ref).CombinedOutput(); err != nil {
+	if out, err := exec.CommandContext(ctx, "git", "--git-dir", repoPath, "update-ref", "--no-deref", "-d", ref).CombinedOutput(); err != nil {
 		return fmt.Errorf("update-ref -d failed: %s", strings.TrimSpace(string(out)))
 	}
 	return nil
