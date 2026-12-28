@@ -9,6 +9,8 @@ import (
 	"testing"
 
 	"fiatjaf.com/nostr"
+
+	"github.com/sharegap/grasp-gitea/internal/nostrstate"
 )
 
 func TestApplyAdmittedStateValidatesAllRefsBeforeMutation(t *testing.T) {
@@ -70,5 +72,41 @@ func TestApplyAdmittedStateValidatesAllRefsBeforeMutation(t *testing.T) {
 	}
 	if got := run("", "symbolic-ref", "HEAD"); got != "refs/heads/main" {
 		t.Fatalf("HEAD: %s", got)
+	}
+}
+
+type fixedSnapshots map[string]bool
+
+func (f fixedSnapshots) IsBridgeStateSnapshot(_ context.Context, coordinate, digest string) (bool, error) {
+	return f[coordinate+" "+digest], nil
+}
+
+// After a plain push the bridge publishes a state built from the repository's
+// own refs. When that state comes back, a later push may already have moved a
+// ref; the snapshot must be recognised so that it is not applied over it.
+func TestOwnSnapshotIsRecognisedByDigestAndRepository(t *testing.T) {
+	ctx := context.Background()
+	oid := strings.Repeat("a", 40)
+	ev := nostr.Event{Kind: nostr.KindRepositoryState, Tags: nostr.Tags{
+		{"d", "repo"}, {"refs/heads/main", oid}, {"HEAD", "ref: refs/heads/main"}}}
+	digest, err := nostrstate.EventStateDigest(&ev)
+	if err != nil {
+		t.Fatal(err)
+	}
+	svc := New("", nil, slog.Default())
+	if svc.OwnSnapshot(ctx, "30617:owner:repo", ev) {
+		t.Fatal("a state was taken for an own snapshot without a ledger")
+	}
+	svc.SetSnapshotLedger(fixedSnapshots{"30617:owner:repo " + digest: true})
+	if !svc.OwnSnapshot(ctx, "30617:owner:repo", ev) {
+		t.Fatal("the bridge's own snapshot was not recognised")
+	}
+	if svc.OwnSnapshot(ctx, "30617:other:repo", ev) {
+		t.Fatal("a snapshot of one repository was recognised for another")
+	}
+	moved := ev
+	moved.Tags = nostr.Tags{{"d", "repo"}, {"refs/heads/main", strings.Repeat("b", 40)}, {"HEAD", "ref: refs/heads/main"}}
+	if svc.OwnSnapshot(ctx, "30617:owner:repo", moved) {
+		t.Fatal("a state from elsewhere was taken for an own snapshot")
 	}
 }

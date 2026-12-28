@@ -498,6 +498,7 @@ func main() {
 	}
 
 	proactiveSyncSvc := proactivesync.New(cfg.GiteaRepositoriesDir, st, logger)
+	proactiveSyncSvc.SetSnapshotLedger(st)
 
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
@@ -1242,6 +1243,9 @@ func main() {
 					return nil // the Git feed worker hydrates before applying the view
 				}
 				return admission.WithCurrentState(ctx, item, func(path string) error {
+					if proactiveSyncSvc.OwnSnapshot(ctx, item.Coordinate.String(), item.Event) {
+						return nil
+					}
 					return proactiveSyncSvc.ApplyAdmittedState(ctx, path, item.Event)
 				})
 			}

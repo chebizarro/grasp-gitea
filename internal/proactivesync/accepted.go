@@ -21,6 +21,9 @@ func (s *Service) ApplyGitFeed(ctx context.Context, admission *repoadmission.Ser
 	switch item.Event.Kind {
 	case nostr.KindRepositoryState:
 		return admission.WithCurrentState(ctx, item, func(path string) error {
+			if s.OwnSnapshot(ctx, item.Coordinate.String(), item.Event) {
+				return nil
+			}
 			heads, err := admission.ReflectedHeads(ctx, item.Coordinate)
 			if err != nil {
 				return err
@@ -39,6 +42,46 @@ func (s *Service) ApplyGitFeed(ctx context.Context, admission *repoadmission.Ser
 		})
 	}
 	return nil
+}
+
+// SnapshotLedger knows which repository states the bridge built itself from a
+// repository's own refs.
+type SnapshotLedger interface {
+	IsBridgeStateSnapshot(ctx context.Context, coordinate, digest string) (bool, error)
+}
+
+// SetSnapshotLedger makes the service leave refs alone for states the bridge
+// published from its own snapshot of the repository.
+func (s *Service) SetSnapshotLedger(ledger SnapshotLedger) {
+	if s != nil {
+		s.snapshots = ledger
+	}
+}
+
+// OwnSnapshot reports whether ev is a state the bridge built from this
+// repository's own refs after a push. Such a state holds nothing the Git
+// server lacks, so it is never applied: by the time it comes back through
+// admission a later push may have moved a ref, and applying the snapshot
+// would silently undo that push.
+func (s *Service) OwnSnapshot(ctx context.Context, coordinate string, ev nostr.Event) bool {
+	if s == nil || s.snapshots == nil {
+		return false
+	}
+	digest, err := nostrstate.EventStateDigest(&ev)
+	if err != nil {
+		return false
+	}
+	known, err := s.snapshots.IsBridgeStateSnapshot(ctx, coordinate, digest)
+	if err != nil {
+		s.logger.Warn("could not check whether a repository state is the bridge's own snapshot; applying it",
+			"coordinate", coordinate, "event", ev.ID.Hex(), "error", err)
+		return false
+	}
+	if known {
+		s.logger.Info("repository state is the bridge's own snapshot of the Git server; refs left as they are",
+			"coordinate", coordinate, "event", ev.ID.Hex(), "digest", digest)
+	}
+	return known
 }
 
 // ApplyAdmittedState changes branch/tag refs together, using expected-old
@@ -100,6 +143,7 @@ func (s *Service) applyAdmittedState(ctx context.Context, path string, ev nostr.
 	}
 	slices.Sort(keys)
 	var input strings.Builder
+	var changes []string
 	input.WriteString("start\n")
 	for _, ref := range keys {
 		before, after := old[ref], desired[ref]
@@ -108,10 +152,13 @@ func (s *Service) applyAdmittedState(ctx context.Context, path string, ev nostr.
 			continue
 		case after == "":
 			fmt.Fprintf(&input, "option no-deref\ndelete %s %s\n", ref, before)
+			changes = append(changes, "delete "+ref+" "+before)
 		case before == "":
 			fmt.Fprintf(&input, "option no-deref\ncreate %s %s\n", ref, after)
+			changes = append(changes, "create "+ref+" "+after)
 		default:
 			fmt.Fprintf(&input, "option no-deref\nupdate %s %s %s\n", ref, after, before)
+			changes = append(changes, "update "+ref+" "+before+".."+after)
 		}
 	}
 	input.WriteString("prepare\ncommit\n")
@@ -119,6 +166,16 @@ func (s *Service) applyAdmittedState(ctx context.Context, path string, ev nostr.
 	cmd.Stdin = strings.NewReader(input.String())
 	if out, err := cmd.CombinedOutput(); err != nil {
 		return fmt.Errorf("admitted ref transaction: %w: %s", err, out)
+	}
+	if len(changes) > 0 {
+		// A ref moved by admitted state leaves no trace in the Git server's
+		// own activity feed, so this line is the only record of it.
+		shown := changes
+		if len(shown) > 50 {
+			shown = shown[:50]
+		}
+		s.logger.Info("admitted repository state changed refs", "repo", path, "event", ev.ID.Hex(),
+			"changed", len(changes), "refs", shown)
 	}
 	if head != "" {
 		return s.git.SetSymbolicHEAD(ctx, path, head)

@@ -22,6 +22,7 @@ import (
 	"go.opentelemetry.io/otel/attribute"
 
 	"github.com/sharegap/grasp-gitea/internal/metrics"
+	"github.com/sharegap/grasp-gitea/internal/nostrauthz"
 	"github.com/sharegap/grasp-gitea/internal/nostrstate"
 	"github.com/sharegap/grasp-gitea/internal/policy"
 
@@ -188,6 +189,12 @@ func (s *Service) EnqueueProposedState(ctx context.Context, giteaRepoID int64, p
 	if err != nil {
 		return "", fmt.Errorf("build proposed state event: %w", err)
 	}
+	// A proposed state is meant to move refs, even back to a state the
+	// repository once had and the bridge snapshotted then.
+	coordinate := nostrauthz.RepositoryCoordinate{OwnerPubkey: mapping.Pubkey, RepoID: mapping.RepoID}.String()
+	if err := s.store.ForgetBridgeStateSnapshot(ctx, coordinate, digest); err != nil {
+		return "", fmt.Errorf("forget state snapshot for %s/%s: %w", mapping.Owner, mapping.RepoName, err)
+	}
 	enqueued, err := s.enqueueOwnerSignedState(ctx, &mapping, stateEvent, digest)
 	if err != nil {
 		return "", fmt.Errorf("enqueue proposed owner-signed state: %w", err)
@@ -292,6 +299,12 @@ func (s *Service) RepublishForGiteaRepo(ctx context.Context, giteaRepoID int64) 
 	}
 
 	digest := nostrstate.RepositoryStateDigest(head, branches, tags)
+	// Remember the snapshot before it can be published: when this state comes
+	// back through admission it must be recognised and not applied.
+	coordinate := nostrauthz.RepositoryCoordinate{OwnerPubkey: mapping.Pubkey, RepoID: mapping.RepoID}.String()
+	if err := s.store.RecordBridgeStateSnapshot(ctx, coordinate, digest, now); err != nil {
+		return fmt.Errorf("record state snapshot for %s/%s: %w", mapping.Owner, mapping.RepoName, err)
+	}
 	if digest == mapping.LastStateDigest {
 		s.logger.Debug("state unchanged, skipping publish", "owner", mapping.Owner, "repo", mapping.RepoID, "digest", digest)
 		return nil

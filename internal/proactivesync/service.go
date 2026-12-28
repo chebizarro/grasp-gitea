@@ -77,6 +77,7 @@ type Service struct {
 	logger          *slog.Logger
 	git             gitRunner
 	queryRelay      relayQueryFunc
+	snapshots       SnapshotLedger
 	newTicker       func(time.Duration) syncTicker
 }
 
