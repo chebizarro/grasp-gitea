@@ -3,6 +3,7 @@ package webhook
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -108,6 +109,16 @@ type mergeTestSigner struct{ key nostr.SecretKey }
 
 func (s mergeTestSigner) PublicKey() string                                 { return s.key.Public().Hex() }
 func (s mergeTestSigner) SignEvent(_ context.Context, e *nostr.Event) error { return e.Sign(s.key) }
+
+// closeDenyingSigner is a signer whose policy lacks the board close kind.
+type closeDenyingSigner struct{ mergeTestSigner }
+
+func (s closeDenyingSigner) SignEvent(ctx context.Context, e *nostr.Event) error {
+	if e.Kind == nostr.KindStatusClosed {
+		return errors.New("response error: policy.default_deny")
+	}
+	return s.mergeTestSigner.SignEvent(ctx, e)
+}
 
 func TestMergeBotBoardRelay(t *testing.T) {
 	binary := os.Getenv("BOARD_RELAY_BINARY")
@@ -223,7 +234,7 @@ func TestMergeBotBoardRelay(t *testing.T) {
 		id, status, reason                                               string
 		actor                                                            int64
 		statusCreator, trustedLogin, checks                              string
-		pusherIsBridge                                                   bool
+		pusherIsBridge, signerDeniesClose                                bool
 		stale, protected, needsHuman, wait, wrongRepo, unclaimed, closed bool
 	}{
 		{id: "holder", status: "success", actor: 1},
@@ -234,6 +245,7 @@ func TestMergeBotBoardRelay(t *testing.T) {
 		{id: "closed", status: "success", actor: 1, closed: true, reason: "not open"},
 		{id: "stale", status: "success", actor: 1, stale: true, reason: "rebase"},
 		{id: "ci-failed", status: "failure", actor: 1, reason: "did not succeed"},
+		{id: "close-not-signable", status: "success", actor: 1, signerDeniesClose: true},
 		{id: "no-checks-ci-failed", status: "failure", actor: 1, checks: "none"},
 		{id: "no-checks-ci-pending", status: "pending", actor: 1, checks: "none"},
 		{id: "no-checks-nonholder", status: "success", actor: 2, checks: "none", reason: "live board grant"},
@@ -365,6 +377,35 @@ func TestMergeBotBoardRelay(t *testing.T) {
 			p := PushPayload{Ref: branch, After: sha, Pusher: User{ID: tt.actor, Login: fmt.Sprintf("user%d", tt.actor)}}
 			raw, _ := json.Marshal(p)
 			at := time.Now()
+			if tt.signerDeniesClose {
+				// The refusal must be visible on the commit, land nothing, and
+				// be returned so the delivery is retried.
+				b.signer = closeDenyingSigner{mergeTestSigner{bot}}
+				err := b.push(ctx, store.Mapping{Owner: "fleet", RepoName: tt.id}, p, raw, at)
+				if err == nil || !strings.Contains(err.Error(), "policy.default_deny") {
+					t.Fatalf("got %v; want the signer's refusal", err)
+				}
+				select {
+				case status := <-writes:
+					if status.Context != mergeContext || status.State != "error" || !strings.Contains(status.Description, "refused to sign") {
+						t.Fatalf("unexpected status %+v", status)
+					}
+				default:
+					t.Fatal("a refused close signature left no commit status")
+				}
+				if got := git("--git-dir", bare, "rev-parse", "main"); got != old {
+					t.Fatal("candidate landed without a signed close")
+				}
+				// Once the signer allows the kind, the retried delivery lands.
+				b.signer = mergeTestSigner{bot}
+				if err := b.push(ctx, store.Mapping{Owner: "fleet", RepoName: tt.id}, p, raw, at); err != nil {
+					t.Fatal(err)
+				}
+				if got := git("--git-dir", bare, "rev-parse", "main"); got != sha {
+					t.Fatalf("retry after the signer was fixed did not land: %s", got)
+				}
+				return
+			}
 			push := func() {
 				t.Helper()
 				if err := b.push(ctx, store.Mapping{Owner: "fleet", RepoName: tt.id}, p, raw, at); err != nil {

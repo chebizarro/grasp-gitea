@@ -347,7 +347,13 @@ func (b *MergeBot) evaluate(ctx context.Context, a store.MergeAttempt, p PushPay
 		return err
 	}
 	if err = b.signer.SignEvent(ctx, &event); err != nil {
-		return err
+		// Every check has passed and nothing has landed. Without this the
+		// only trace is the webhook queue retrying: no decision line, no
+		// status, no stored attempt. A signer whose policy lacks the close
+		// kind ends here.
+		b.logger.Warn("merge bot could not sign the task close; nothing landed", "repo", a.Repo, "ref", a.Ref, "commit", a.SHA, "error", err)
+		return errors.Join(fmt.Errorf("sign the board close for %s: %w", a.SHA, err),
+			b.forge.CreateCommitStatus(ctx, owner, repo, a.SHA, gitea.CommitStatus{Context: mergeContext, State: "error", Description: "Bridge signer refused to sign the task close"}))
 	}
 	a.Close, err = json.Marshal(event)
 	if err != nil {
