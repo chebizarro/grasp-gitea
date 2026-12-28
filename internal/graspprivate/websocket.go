@@ -10,6 +10,7 @@ import (
 	"net"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	"fiatjaf.com/nostr"
@@ -220,16 +221,35 @@ func (g Gate) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		})
 	}()
 	var neg *negserver.Conn
-	// Runs before the deferred client close: leases are released by the time
-	// a revoked or disconnected client sees its socket end.
-	defer func() {
-		cancel()
+	var negMu sync.Mutex // guards writes to neg, and ended
+	ended := false
+	// The client socket is read under its own context, which ends only after
+	// the session's leases are released. coder/websocket closes a socket the
+	// moment its read context ends, so reading under ctx let a revoked or
+	// expired client see its socket end while it still held its leases. (A
+	// client that is being written to when the session ends can still see the
+	// end first: stopping that write is what closes the socket.)
+	readCtx, endRead := context.WithCancel(context.WithoutCancel(ctx))
+	released := make(chan struct{})
+	go func() {
+		defer close(released)
+		defer endRead()
+		<-ctx.Done()
 		upstream.CloseNow()
 		<-readDone
 		<-writeDone
-		if neg != nil {
-			<-neg.Done()
+		negMu.Lock()
+		ended = true
+		open := neg
+		negMu.Unlock()
+		if open != nil {
+			<-open.Done()
 		}
+	}()
+	// Runs before the deferred client close.
+	defer func() {
+		cancel()
+		<-released
 	}()
 	negReply := func(frame []byte) error {
 		if !output.add(message{typ: websocket.MessageText, data: frame}) {
@@ -239,7 +259,7 @@ func (g Gate) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return nil
 	}
 	for {
-		typ, message, err := ws.Read(ctx)
+		typ, message, err := ws.Read(readCtx)
 		if err != nil {
 			return
 		}
@@ -266,7 +286,14 @@ func (g Gate) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		if g.Negentropy != nil && (label == "NEG-OPEN" || label == "NEG-MSG" || label == "NEG-CLOSE") {
 			if neg == nil {
-				neg = g.Negentropy.Open(ctx, negserver.Peer{Client: "member:" + key.Hex(), Send: negReply, Close: cancel, Authorize: g.NegentropyPolicy})
+				negMu.Lock()
+				if !ended { // a session that has ended opens nothing new
+					neg = g.Negentropy.Open(ctx, negserver.Peer{Client: "member:" + key.Hex(), Send: negReply, Close: cancel, Authorize: g.NegentropyPolicy})
+				}
+				negMu.Unlock()
+				if neg == nil {
+					return
+				}
 			}
 			if neg.Submit(message, true) != nil {
 				return
