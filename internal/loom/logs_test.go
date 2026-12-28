@@ -31,6 +31,11 @@ func TestBlossomFetcherVerifiesDigestCapAndTail(t *testing.T) {
 		artifact.Tail != "first line last log line" {
 		t.Fatalf("artifact = %#v", artifact)
 	}
+	// Workers publish logs as <sha256>.txt; the extension is part of the URL only.
+	withExt, err := fetcher.Fetch(context.Background(), rawURL+".txt")
+	if err != nil || withExt.Digest != artifact.Digest || withExt.Tail != artifact.Tail {
+		t.Fatalf("digest URL with extension: %#v, %v", withExt, err)
+	}
 
 	if _, err := newBlossomFetcher(client, int64(len(body)-1)).Fetch(context.Background(), rawURL); err == nil {
 		t.Fatal("oversized Blossom body accepted")
@@ -55,9 +60,24 @@ func TestBlossomDigestRequiresCanonicalReference(t *testing.T) {
 		"http://blossom.example/" + strings.Repeat("0", 64),
 		"https://blossom.example/not-a-digest",
 		"https://user@blossom.example/" + strings.Repeat("0", 64),
+		"https://blossom.example/" + strings.Repeat("0", 64) + ".",
+		"https://blossom.example/" + strings.Repeat("0", 64) + ".tar.gz",
+		"https://blossom.example/" + strings.Repeat("0", 64) + ".t%2Fx",
+		"https://blossom.example/" + strings.Repeat("0", 63) + ".txt",
+		"https://blossom.example/" + strings.Repeat("0", 64) + "/log.txt",
 	} {
 		if _, err := blossomDigest(raw); err == nil {
 			t.Fatalf("unsafe/noncanonical URL accepted: %s", raw)
+		}
+	}
+	want := strings.Repeat("a", 64)
+	for _, raw := range []string{
+		"https://blossom.example/" + want,
+		"https://blossom.example/" + strings.ToUpper(want) + ".txt",
+		"https://blossom.example/" + want + ".log",
+	} {
+		if got, err := blossomDigest(raw); err != nil || got != want {
+			t.Fatalf("canonical URL %s: %q, %v", raw, got, err)
 		}
 	}
 }

@@ -205,6 +205,10 @@ func (s *Service) processEvent(ctx context.Context, ev *nostr.Event) error {
 	if rawLogURL := resultLogURL(ev.Kind, ev.Tags); rawLogURL != "" && s.logs != nil {
 		artifact, fetchErr := s.logs.Fetch(ctx, rawLogURL)
 		if fetchErr != nil {
+			// The status hides the result behind this error by design, so the
+			// reason must be findable in the bridge's own log.
+			s.logger.Warn("Hive CI log artifact rejected", "job", job.JobRequestID, "repo", job.Owner+"/"+job.RepoName,
+				"commit", job.CommitSHA, "workflow", job.WorkflowPath, "event", ev.ID.Hex(), "error", fetchErr)
 			state, description = store.LoomStatusError, "hive-ci: log artifact rejected"
 		} else {
 			if artifact.Tail != "" {

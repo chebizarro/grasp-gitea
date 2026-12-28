@@ -54,7 +54,7 @@ func newBlossomFetcher(client *http.Client, maxBytes int64) *BlossomFetcher {
 }
 
 // Fetch accepts only canonical Blossom URLs whose final path segment is the
-// expected 32-byte SHA-256 digest.
+// expected 32-byte SHA-256 digest, optionally followed by a file extension.
 func (f *BlossomFetcher) Fetch(ctx context.Context, rawURL string) (LogArtifact, error) {
 	if f == nil || f.client == nil {
 		return LogArtifact{}, fmt.Errorf("Blossom fetcher is not configured")
@@ -104,7 +104,16 @@ func blossomDigest(rawURL string) (string, error) {
 	}
 	digest := path.Base(u.EscapedPath())
 	decoded, err := url.PathUnescape(digest)
-	if err != nil || len(decoded) != 64 {
+	if err != nil {
+		return "", fmt.Errorf("Blossom URL must reference a SHA-256 digest")
+	}
+	// BUD-01 serves a blob at /<sha256> with an optional file extension, and
+	// workers publish logs as <sha256>.txt. The extension does not weaken the
+	// check: the body must still hash to the digest.
+	if name, ext, found := strings.Cut(decoded, "."); found && len(name) == 64 && blossomExtension(ext) {
+		decoded = name
+	}
+	if len(decoded) != 64 {
 		return "", fmt.Errorf("Blossom URL must reference a SHA-256 digest")
 	}
 	raw, err := hex.DecodeString(decoded)
@@ -112,6 +121,18 @@ func blossomDigest(rawURL string) (string, error) {
 		return "", fmt.Errorf("Blossom URL must reference a SHA-256 digest")
 	}
 	return strings.ToLower(decoded), nil
+}
+
+func blossomExtension(ext string) bool {
+	if len(ext) == 0 || len(ext) > 16 {
+		return false
+	}
+	for _, r := range ext {
+		if !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9') {
+			return false
+		}
+	}
+	return true
 }
 
 func logTail(body []byte, limit int) string {
