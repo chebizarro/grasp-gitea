@@ -836,4 +836,27 @@ func TestDispatcherKeepsATriggerUntilAWorkerIsFree(t *testing.T) {
 	if len(*published) != 2 {
 		t.Fatal("a trigger was dispatched twice")
 	}
+
+	// A retry of an older commit, read before a newer push replaced it, takes
+	// the free slot. The newer commit must stay waiting, not be discarded.
+	d, st, pool, published = newDispatcher(true, full)
+	for _, r := range []DispatchRequest{req, newer} {
+		if handled, err := d.Dispatch(ctx, r); !handled || err != nil {
+			t.Fatalf("Dispatch with waiting = %v, %v", handled, err)
+		}
+	}
+	if err := pool.HandleEvent(signedCurrentWorkerAdWithQueue(t, worker, now.Add(time.Second), 3, 4), now.Add(time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	if handled, err := d.dispatch(ctx, req); !handled || err != nil || len(*published) != 2 {
+		t.Fatalf("stale retry = %v, %v; published %d", handled, err, len(*published))
+	}
+	left, err := st.ListDueWaitingLoomDispatches(ctx, now.Add(time.Hour), 0)
+	if err != nil || len(left) != 1 || left[0].CommitSHA != newer.CommitSHA {
+		t.Fatalf("after a stale retry, waiting = %+v, %v", left, err)
+	}
+	d.dispatchWaiting(ctx) // the stale retry took the worker's last slot
+	if len(*published) != 2 {
+		t.Fatal("a job was sent past the worker's advertised capacity")
+	}
 }

@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"log/slog"
 	"strings"
+	"sync"
 	"time"
 
 	"fiatjaf.com/nostr"
@@ -40,6 +41,7 @@ type waitingStore interface {
 	ListDueWaitingLoomDispatches(context.Context, time.Time, int) ([]store.WaitingLoomDispatch, error)
 	DeferWaitingLoomDispatch(context.Context, string, time.Time) error
 	DeleteWaitingLoomDispatch(context.Context, string) error
+	WaitingLoomDispatchExists(context.Context, string) (bool, error)
 }
 
 var errNoLoomWorker = errors.New("no eligible Loom worker")
@@ -107,6 +109,7 @@ type DispatcherConfig struct {
 
 type Dispatcher struct {
 	waiting          waitingStore
+	selectMu         sync.Mutex
 	sharedClaims     *store.CIClaims
 	enabled          bool
 	maxDuration      time.Duration
@@ -180,7 +183,19 @@ func (d *Dispatcher) Enabled() bool { return d != nil && d.enabled }
 // even if relay delivery needs retry, preventing local double execution.
 func (d *Dispatcher) Dispatch(ctx context.Context, req DispatchRequest) (handled bool, retErr error) {
 	handled, retErr = d.dispatch(ctx, req)
-	if handled || retErr != nil || !d.Enabled() || d.waiting == nil {
+	if !d.Enabled() || d.waiting == nil {
+		return handled, retErr
+	}
+	if handled {
+		// A new trigger replaces older commits still waiting on this branch.
+		// Only a new trigger does: a retried waiting one may itself be the
+		// older commit and must not discard what was pushed after it.
+		if err := d.waiting.SupersedeWaitingLoomDispatches(ctx, req.Owner, req.RepoName, req.WorkflowPath, req.Branch, req.CommitSHA); err != nil {
+			d.logger.Warn("Loom waiting-trigger cleanup failed", "error", err)
+		}
+		return handled, retErr
+	}
+	if retErr != nil {
 		return handled, retErr
 	}
 	// No free worker. Keep the trigger: a dropped one is never asked for again.
@@ -225,6 +240,10 @@ func (d *Dispatcher) dispatchWaiting(ctx context.Context) {
 			if err := d.waiting.DeleteWaitingLoomDispatch(ctx, w.DispatchKey); err != nil {
 				d.logger.Warn("Loom waiting-trigger delete failed", "error", err)
 			}
+			continue
+		}
+		// A newer push may have replaced this trigger since the list was read.
+		if still, err := d.waiting.WaitingLoomDispatchExists(ctx, w.DispatchKey); err != nil || !still {
 			continue
 		}
 		handled, err := d.dispatch(ctx, req)
@@ -288,6 +307,15 @@ func (d *Dispatcher) dispatch(ctx context.Context, req DispatchRequest) (handled
 		}
 		return nil
 	}
+	// Choosing a worker and counting the job against it is one step: the feed
+	// and the waiting-trigger loop must not both take a worker's last slot.
+	d.selectMu.Lock()
+	locked := true
+	defer func() {
+		if locked {
+			d.selectMu.Unlock()
+		}
+	}()
 	workerPub, paymentToken, err := d.preparePayment(ctx, key, now, claim)
 	if errors.Is(err, errLoomClaimOwned) {
 		return true, nil
@@ -312,11 +340,8 @@ func (d *Dispatcher) dispatch(ctx context.Context, req DispatchRequest) (handled
 		return false, err
 	}
 	d.pool.NoteDispatch(workerPub)
-	if d.waiting != nil {
-		if err := d.waiting.SupersedeWaitingLoomDispatches(ctx, req.Owner, req.RepoName, req.WorkflowPath, req.Branch, req.CommitSHA); err != nil {
-			d.logger.Warn("Loom waiting-trigger cleanup failed", "error", err)
-		}
-	}
+	d.selectMu.Unlock()
+	locked = false
 	if d.paymentMode == "cashu" {
 		if err := d.store.AttachLoomCashuSpend(ctx, key, stored.WorkflowRunID, now); err != nil {
 			return true, err

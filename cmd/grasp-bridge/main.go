@@ -727,7 +727,9 @@ func main() {
 		}
 		var earlier nostr.Event
 		if err := json.Unmarshal(raw, &earlier); err != nil {
-			return nil, tracked, err
+			// An unreadable record must not stop the feed: run every branch.
+			logger.Warn("HiveCI could not read the earlier repository state; running all branches", "repo", mapping.RepoID, "error", err)
+			return nil, false, nil
 		}
 		return &earlier, tracked, nil
 	})

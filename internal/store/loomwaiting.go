@@ -119,3 +119,10 @@ func (s *SQLiteStore) EarlierRepositoryState(ctx context.Context, coordinate, ev
 	}
 	return raw, true, err
 }
+
+// WaitingLoomDispatchExists reports whether the trigger is still waiting.
+func (s *SQLiteStore) WaitingLoomDispatchExists(ctx context.Context, dispatchKey string) (bool, error) {
+	var exists bool
+	err := s.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM loom_waiting_dispatches WHERE dispatch_key = ?)`, dispatchKey).Scan(&exists)
+	return exists, err
+}
