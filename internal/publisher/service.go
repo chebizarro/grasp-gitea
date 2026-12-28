@@ -22,7 +22,6 @@ import (
 	"go.opentelemetry.io/otel/attribute"
 
 	"github.com/sharegap/grasp-gitea/internal/metrics"
-	"github.com/sharegap/grasp-gitea/internal/nostrauthz"
 	"github.com/sharegap/grasp-gitea/internal/nostrstate"
 	"github.com/sharegap/grasp-gitea/internal/policy"
 
@@ -189,13 +188,7 @@ func (s *Service) EnqueueProposedState(ctx context.Context, giteaRepoID int64, p
 	if err != nil {
 		return "", fmt.Errorf("build proposed state event: %w", err)
 	}
-	// A proposed state is meant to move refs, even back to a state the
-	// repository once had and the bridge snapshotted then.
-	coordinate := nostrauthz.RepositoryCoordinate{OwnerPubkey: mapping.Pubkey, RepoID: mapping.RepoID}.String()
-	if err := s.store.ForgetBridgeStateSnapshot(ctx, coordinate, digest); err != nil {
-		return "", fmt.Errorf("forget state snapshot for %s/%s: %w", mapping.Owner, mapping.RepoName, err)
-	}
-	enqueued, err := s.enqueueOwnerSignedState(ctx, &mapping, stateEvent, digest)
+	enqueued, err := s.enqueueOwnerSignedState(ctx, &mapping, stateEvent, digest, false)
 	if err != nil {
 		return "", fmt.Errorf("enqueue proposed owner-signed state: %w", err)
 	}
@@ -299,12 +292,6 @@ func (s *Service) RepublishForGiteaRepo(ctx context.Context, giteaRepoID int64) 
 	}
 
 	digest := nostrstate.RepositoryStateDigest(head, branches, tags)
-	// Remember the snapshot before it can be published: when this state comes
-	// back through admission it must be recognised and not applied.
-	coordinate := nostrauthz.RepositoryCoordinate{OwnerPubkey: mapping.Pubkey, RepoID: mapping.RepoID}.String()
-	if err := s.store.RecordBridgeStateSnapshot(ctx, coordinate, digest, now); err != nil {
-		return fmt.Errorf("record state snapshot for %s/%s: %w", mapping.Owner, mapping.RepoName, err)
-	}
 	if digest == mapping.LastStateDigest {
 		s.logger.Debug("state unchanged, skipping publish", "owner", mapping.Owner, "repo", mapping.RepoID, "digest", digest)
 		return nil
@@ -317,7 +304,7 @@ func (s *Service) RepublishForGiteaRepo(ctx context.Context, giteaRepoID int64) 
 	}
 	stampTraceContext(ctx, stateEvent)
 
-	enqueued, err := s.enqueueOwnerSignedState(ctx, &mapping, stateEvent, digest)
+	enqueued, err := s.enqueueOwnerSignedState(ctx, &mapping, stateEvent, digest, true)
 	if err != nil {
 		return fmt.Errorf("enqueue owner-signed state event: %w", err)
 	}
@@ -332,7 +319,14 @@ func (s *Service) RepublishForGiteaRepo(ctx context.Context, giteaRepoID int64) 
 	return s.publishBridgeSignedState(ctx, &mapping, stateEvent, digest, now, branches, tags)
 }
 
-func (s *Service) enqueueOwnerSignedState(ctx context.Context, mapping *store.Mapping, ev *nostr.Event, digest string) (bool, error) {
+// SnapshotStateDedupePrefix marks an outbox row as a state the bridge built
+// from the repository's own refs after a push. The outbox records the signed
+// event before publishing it, and such an event is never applied back onto the
+// repository (see proactivesync.Service.OwnSnapshot). A proposed state, which
+// is meant to move refs, uses the plain "repo-state:" prefix.
+const SnapshotStateDedupePrefix = "repo-state-snapshot:"
+
+func (s *Service) enqueueOwnerSignedState(ctx context.Context, mapping *store.Mapping, ev *nostr.Event, digest string, snapshot bool) (bool, error) {
 	if mapping == nil || ev == nil {
 		return false, fmt.Errorf("state event and mapping are required")
 	}
@@ -350,7 +344,11 @@ func (s *Service) enqueueOwnerSignedState(ctx context.Context, mapping *store.Ma
 		return false, nil
 	}
 
-	dedupeKey := fmt.Sprintf("repo-state:%d:%s:%s", mapping.GiteaRepoID, mapping.RepoID, digest)
+	prefix := "repo-state:"
+	if snapshot {
+		prefix = SnapshotStateDedupePrefix
+	}
+	dedupeKey := fmt.Sprintf("%s%d:%s:%s", prefix, mapping.GiteaRepoID, mapping.RepoID, digest)
 	scope := fmt.Sprintf("repo:%s/%s", mapping.Owner, mapping.RepoName)
 	if err := s.ownerStateOutbox.Enqueue(ctx, int(nostr.KindRepositoryState), mapping.Pubkey, scope, ev, dedupeKey); err != nil {
 		return false, err
@@ -375,6 +373,11 @@ func (s *Service) publishBridgeSignedState(ctx context.Context, mapping *store.M
 	metrics.IncBridgeSignedFallback()
 	s.logger.Warn("bridge-signed fallback for NIP-34 state event", "owner", mapping.Owner, "repo", mapping.RepoID, "digest", digest)
 
+	// Before the first publish: the event must be recognised when it comes
+	// back through admission, or it would be applied over a later push.
+	if err := s.store.RecordBridgeStateSnapshotEvent(ctx, stateEvent.ID.Hex(), now); err != nil {
+		return fmt.Errorf("record state snapshot event: %w", err)
+	}
 	if err := s.publishToRelays(ctx, stateEvent); err != nil {
 		return fmt.Errorf("publish state event: %w", err)
 	}

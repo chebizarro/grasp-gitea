@@ -10,6 +10,7 @@ import (
 	"io"
 	"log/slog"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -323,4 +324,54 @@ func onlyOutboundEvent(t *testing.T, st *store.SQLiteStore) store.OutboundEvent 
 		t.Fatalf("got %d outbound rows, want 1", len(rows))
 	}
 	return rows[0]
+}
+
+// knownAtPublish records, at the moment of publication, whether the store
+// already knows the event as a snapshot.
+type knownAtPublish struct {
+	st    *store.SQLiteStore
+	known map[string]bool
+}
+
+func (p *knownAtPublish) PublishSigned(ctx context.Context, ev *nostr.Event) error {
+	known, err := p.st.IsBridgeStateSnapshotEvent(ctx, ev.ID.Hex())
+	if err != nil {
+		return err
+	}
+	p.known[ev.ID.Hex()] = known
+	return nil
+}
+
+// A state the bridge built from a repository's own refs must be recognisable
+// before anyone can see it; a proposed state must never be marked that way.
+func TestSnapshotStateIsRecordedBeforeItIsPublished(t *testing.T) {
+	ctx := context.Background()
+	st := openTestStore(t)
+	clock := &fakeClock{now: time.Date(2026, 12, 28, 4, 0, 0, 0, time.UTC)}
+	signer := &fakeSigner{ids: []string{"snapshot-event", "proposed-event"}}
+	publisher := &knownAtPublish{st: st, known: map[string]bool{}}
+	worker := New(st, signer, publisher, testLogger(), WithClock(clock), WithConfig(testConfig()))
+
+	state := func() *nostr.Event {
+		return &nostr.Event{Tags: nostr.Tags{{"d", "repo"}, {"refs/heads/main", strings.Repeat("a", 40)}, {"HEAD", "ref: refs/heads/main"}}}
+	}
+	if err := worker.Enqueue(ctx, int(nostr.KindRepositoryState), testAuthorPubkey, "repo:owner/name", state(), SnapshotStateDedupePrefix+"1:repo:d1"); err != nil {
+		t.Fatal(err)
+	}
+	worker.DrainOnce(ctx)
+	if err := worker.Enqueue(ctx, int(nostr.KindRepositoryState), testAuthorPubkey, "repo:owner/name", state(), "repo-state:1:repo:d1"); err != nil {
+		t.Fatal(err)
+	}
+	worker.DrainOnce(ctx)
+
+	snapshot, proposed := fakeEventID("snapshot-event").Hex(), fakeEventID("proposed-event").Hex()
+	if len(publisher.known) != 2 {
+		t.Fatalf("published %d events, want 2: %v", len(publisher.known), publisher.known)
+	}
+	if !publisher.known[snapshot] {
+		t.Fatal("a snapshot state was published before it was recorded")
+	}
+	if publisher.known[proposed] {
+		t.Fatal("a proposed state was recorded as a snapshot")
+	}
 }

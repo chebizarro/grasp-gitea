@@ -2,6 +2,7 @@ package proactivesync
 
 import (
 	"context"
+	"errors"
 	"log/slog"
 	"os/exec"
 	"path/filepath"
@@ -9,8 +10,6 @@ import (
 	"testing"
 
 	"fiatjaf.com/nostr"
-
-	"github.com/sharegap/grasp-gitea/internal/nostrstate"
 )
 
 func TestApplyAdmittedStateValidatesAllRefsBeforeMutation(t *testing.T) {
@@ -75,38 +74,37 @@ func TestApplyAdmittedStateValidatesAllRefsBeforeMutation(t *testing.T) {
 	}
 }
 
-type fixedSnapshots map[string]bool
+type fixedSnapshots struct {
+	known map[string]bool
+	err   error
+}
 
-func (f fixedSnapshots) IsBridgeStateSnapshot(_ context.Context, coordinate, digest string) (bool, error) {
-	return f[coordinate+" "+digest], nil
+func (f fixedSnapshots) IsBridgeStateSnapshotEvent(_ context.Context, eventID string) (bool, error) {
+	return f.known[eventID], f.err
 }
 
 // After a plain push the bridge publishes a state built from the repository's
 // own refs. When that state comes back, a later push may already have moved a
-// ref; the snapshot must be recognised so that it is not applied over it.
-func TestOwnSnapshotIsRecognisedByDigestAndRepository(t *testing.T) {
+// ref; the event must be recognised so that it is not applied over it.
+func TestOwnSnapshotIsRecognisedByEvent(t *testing.T) {
 	ctx := context.Background()
-	oid := strings.Repeat("a", 40)
-	ev := nostr.Event{Kind: nostr.KindRepositoryState, Tags: nostr.Tags{
-		{"d", "repo"}, {"refs/heads/main", oid}, {"HEAD", "ref: refs/heads/main"}}}
-	digest, err := nostrstate.EventStateDigest(&ev)
-	if err != nil {
-		t.Fatal(err)
-	}
+	own := nostr.Event{ID: nostr.ID{1}, Kind: nostr.KindRepositoryState}
+	// The same refs published by someone else are a request to move refs.
+	other := nostr.Event{ID: nostr.ID{2}, Kind: nostr.KindRepositoryState}
 	svc := New("", nil, slog.Default())
-	if svc.OwnSnapshot(ctx, "30617:owner:repo", ev) {
-		t.Fatal("a state was taken for an own snapshot without a ledger")
+	if known, err := svc.OwnSnapshot(ctx, own); known || err != nil {
+		t.Fatalf("without a ledger: %v, %v", known, err)
 	}
-	svc.SetSnapshotLedger(fixedSnapshots{"30617:owner:repo " + digest: true})
-	if !svc.OwnSnapshot(ctx, "30617:owner:repo", ev) {
-		t.Fatal("the bridge's own snapshot was not recognised")
+	svc.SetSnapshotLedger(fixedSnapshots{known: map[string]bool{own.ID.Hex(): true}})
+	if known, err := svc.OwnSnapshot(ctx, own); !known || err != nil {
+		t.Fatalf("the bridge's own snapshot was not recognised: %v, %v", known, err)
 	}
-	if svc.OwnSnapshot(ctx, "30617:other:repo", ev) {
-		t.Fatal("a snapshot of one repository was recognised for another")
+	if known, err := svc.OwnSnapshot(ctx, other); known || err != nil {
+		t.Fatalf("a state from elsewhere was taken for an own snapshot: %v, %v", known, err)
 	}
-	moved := ev
-	moved.Tags = nostr.Tags{{"d", "repo"}, {"refs/heads/main", strings.Repeat("b", 40)}, {"HEAD", "ref: refs/heads/main"}}
-	if svc.OwnSnapshot(ctx, "30617:owner:repo", moved) {
-		t.Fatal("a state from elsewhere was taken for an own snapshot")
+	// Not knowing is reported, so that the caller leaves refs alone.
+	svc.SetSnapshotLedger(fixedSnapshots{err: errors.New("database is locked")})
+	if known, err := svc.OwnSnapshot(ctx, own); known || err == nil {
+		t.Fatalf("a failed lookup was not reported: %v, %v", known, err)
 	}
 }

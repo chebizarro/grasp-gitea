@@ -21,8 +21,8 @@ func (s *Service) ApplyGitFeed(ctx context.Context, admission *repoadmission.Ser
 	switch item.Event.Kind {
 	case nostr.KindRepositoryState:
 		return admission.WithCurrentState(ctx, item, func(path string) error {
-			if s.OwnSnapshot(ctx, item.Coordinate.String(), item.Event) {
-				return nil
+			if own, err := s.OwnSnapshot(ctx, item.Event); err != nil || own {
+				return err
 			}
 			heads, err := admission.ReflectedHeads(ctx, item.Coordinate)
 			if err != nil {
@@ -44,10 +44,10 @@ func (s *Service) ApplyGitFeed(ctx context.Context, admission *repoadmission.Ser
 	return nil
 }
 
-// SnapshotLedger knows which repository states the bridge built itself from a
-// repository's own refs.
+// SnapshotLedger knows which repository-state events the bridge built itself
+// from a repository's own refs.
 type SnapshotLedger interface {
-	IsBridgeStateSnapshot(ctx context.Context, coordinate, digest string) (bool, error)
+	IsBridgeStateSnapshotEvent(ctx context.Context, eventID string) (bool, error)
 }
 
 // SetSnapshotLedger makes the service leave refs alone for states the bridge
@@ -62,26 +62,23 @@ func (s *Service) SetSnapshotLedger(ledger SnapshotLedger) {
 // repository's own refs after a push. Such a state holds nothing the Git
 // server lacks, so it is never applied: by the time it comes back through
 // admission a later push may have moved a ref, and applying the snapshot
-// would silently undo that push.
-func (s *Service) OwnSnapshot(ctx context.Context, coordinate string, ev nostr.Event) bool {
+// would silently undo that push. On an error the caller must not apply the
+// state either: not knowing is not permission to move refs.
+//
+// Consequence: a repository re-created under the same coordinate is not
+// refilled from a state this bridge once published as a snapshot.
+func (s *Service) OwnSnapshot(ctx context.Context, ev nostr.Event) (bool, error) {
 	if s == nil || s.snapshots == nil {
-		return false
+		return false, nil
 	}
-	digest, err := nostrstate.EventStateDigest(&ev)
+	known, err := s.snapshots.IsBridgeStateSnapshotEvent(ctx, ev.ID.Hex())
 	if err != nil {
-		return false
-	}
-	known, err := s.snapshots.IsBridgeStateSnapshot(ctx, coordinate, digest)
-	if err != nil {
-		s.logger.Warn("could not check whether a repository state is the bridge's own snapshot; applying it",
-			"coordinate", coordinate, "event", ev.ID.Hex(), "error", err)
-		return false
+		return false, fmt.Errorf("check whether state %s is the bridge's own snapshot: %w", ev.ID.Hex(), err)
 	}
 	if known {
-		s.logger.Info("repository state is the bridge's own snapshot of the Git server; refs left as they are",
-			"coordinate", coordinate, "event", ev.ID.Hex(), "digest", digest)
+		s.logger.Info("repository state is the bridge's own snapshot of the Git server; refs left as they are", "event", ev.ID.Hex())
 	}
-	return known
+	return known, nil
 }
 
 // ApplyAdmittedState changes branch/tag refs together, using expected-old

@@ -1243,8 +1243,8 @@ func main() {
 					return nil // the Git feed worker hydrates before applying the view
 				}
 				return admission.WithCurrentState(ctx, item, func(path string) error {
-					if proactiveSyncSvc.OwnSnapshot(ctx, item.Coordinate.String(), item.Event) {
-						return nil
+					if own, err := proactiveSyncSvc.OwnSnapshot(ctx, item.Event); err != nil || own {
+						return err
 					}
 					return proactiveSyncSvc.ApplyAdmittedState(ctx, path, item.Event)
 				})

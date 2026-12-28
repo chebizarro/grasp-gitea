@@ -61,10 +61,15 @@ type Store interface {
 	ClaimDueOutboundEvents(ctx context.Context, now time.Time, limit int, lease time.Duration) ([]store.OutboundEvent, error)
 	MarkOutboundPublished(ctx context.Context, id int64, publishedEventID string) error
 	RecordStatePublished(ctx context.Context, npub, repoID, digest, stateEventID string, at time.Time) error
+	RecordBridgeStateSnapshotEvent(ctx context.Context, eventID string, at time.Time) error
 	MarkOutboundRetry(ctx context.Context, id int64, nextAttemptAt time.Time, lastErr string) error
 	MarkOutboundDead(ctx context.Context, id int64, lastErr string) error
 	OutboundQueueCounts(ctx context.Context) (store.OutboundQueueCounts, error)
 }
+
+// SnapshotStateDedupePrefix marks a repository-state row the bridge built from
+// a repository's own refs; the publisher uses the same value.
+const SnapshotStateDedupePrefix = "repo-state-snapshot:"
 
 // Config controls queue draining behavior.
 type Config struct {
@@ -296,6 +301,16 @@ func (w *Worker) process(ctx context.Context, row store.OutboundEvent) (retErr e
 	signCancel()
 	if err != nil {
 		return w.fail(ctx, row, err)
+	}
+
+	if ev.Kind == nostr.KindRepositoryState && strings.HasPrefix(row.DedupeKey, SnapshotStateDedupePrefix) {
+		// The bridge built this state from the repository's own refs. Record
+		// the signed event before it is first published, so that it is
+		// recognised and not applied when it comes back through admission.
+		// Each attempt may sign a different event (trace tags change).
+		if err := w.store.RecordBridgeStateSnapshotEvent(ctx, ev.ID.Hex(), w.clock.Now()); err != nil {
+			return w.fail(ctx, row, fmt.Errorf("record state snapshot event: %w", err))
+		}
 	}
 
 	publishCtx, publishCancel := context.WithTimeout(ctx, w.cfg.PublishTimeout)
