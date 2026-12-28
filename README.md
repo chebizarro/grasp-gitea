@@ -161,10 +161,19 @@ curl -fsS -X POST "$BRIDGE_URL/admin/repositories/adopt" \
 `npub` and `repo_id` are the Nostr repository coordinate; `owner` and `repo`
 name the Gitea repository. The call stores the mapping against the
 repository's immutable Gitea id, installs the pre-receive hook and returns the
-mapping. It creates nothing, changes no visibility, and can be repeated. It
+mapping. It creates no repository, changes no visibility, and can be repeated. It
 refuses a repository that is private (unless the bridge runs in GRASP-08
 private mode), archived, a mirror, or already linked, and a coordinate already
 linked to another repository.
+
+**Before adopting, make the repository's signed state match Gitea.** Once the
+mapping exists, the bridge applies the latest signed repository state to the
+Gitea repository: every branch and tag the state declares is moved to the
+state's commit, and branches and tags the state omits are deleted. Commits that
+were pushed to Gitea directly and never signed are left unreferenced. Compare
+`git ls-remote` of the Gitea repository with the signed state first, and
+publish a signed state that matches before calling adopt. The call does not
+check this yet.
 
 After adoption the repository behaves like any other the bridge manages:
 ordinary pushes need matching signed repository state, pushes Gitea accepts are
