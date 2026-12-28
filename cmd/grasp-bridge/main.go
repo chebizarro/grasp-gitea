@@ -694,6 +694,7 @@ func main() {
 		ContextPrefix: cfg.LoomStatusContextPrefix, RelayURLs: loomRelayURLs,
 		JobTTL: cfg.LoomJobTTL, MaxJobs: cfg.LoomMaxJobs,
 		CloneCredentials: cloneCredentials,
+		WaitForWorker:    cfg.LoomDispatchMode == "remote",
 	}, workerPool, st, dispatchSigner, logger, loomWallet)
 	if remoteRequested && !loomDispatcher.Enabled() {
 		if cfg.LoomDispatchMode == "remote" {
@@ -718,6 +719,18 @@ func main() {
 	hiveRunner.SetStatusSink(statusSink, cfg.LoomStatusContextPrefix)
 	hiveRunner.SetWorkflowAuthorizer(proactiveSyncSvc)
 	hiveRunner.SetRemoteDispatcher(loomDispatcher, cfg.LoomDispatchMode)
+	hiveRunner.SetEarlierState(func(ctx context.Context, mapping store.Mapping, ev *nostr.Event) (*nostr.Event, bool, error) {
+		coordinate := nostrauthz.RepositoryCoordinate{OwnerPubkey: mapping.Pubkey, RepoID: mapping.RepoID}.String()
+		raw, tracked, err := st.EarlierRepositoryState(ctx, coordinate, ev.ID.Hex(), int64(ev.CreatedAt))
+		if err != nil || raw == nil {
+			return nil, tracked, err
+		}
+		var earlier nostr.Event
+		if err := json.Unmarshal(raw, &earlier); err != nil {
+			return nil, tracked, err
+		}
+		return &earlier, tracked, nil
+	})
 	if err := hiveRunner.RecoverInterruptedLocalRuns(ctx); err != nil {
 		logger.Error("failed to recover interrupted local HiveCI runs", "error", err)
 		os.Exit(1)

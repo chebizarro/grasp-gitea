@@ -192,6 +192,19 @@ func (s *SQLiteStore) EnsureLoomTables(ctx context.Context) error {
 			updated_at INTEGER NOT NULL
 		)`,
 		`CREATE INDEX IF NOT EXISTS idx_loom_cashu_workflow ON loom_cashu_spends(workflow_run_id)`,
+		`CREATE TABLE IF NOT EXISTS loom_waiting_dispatches (
+			dispatch_key TEXT PRIMARY KEY,
+			request TEXT NOT NULL,
+			owner TEXT NOT NULL,
+			repo_name TEXT NOT NULL,
+			workflow_path TEXT NOT NULL,
+			branch TEXT NOT NULL,
+			commit_sha TEXT NOT NULL,
+			attempts INTEGER NOT NULL DEFAULT 0,
+			next_attempt_at INTEGER NOT NULL,
+			created_at INTEGER NOT NULL
+		)`,
+		`CREATE INDEX IF NOT EXISTS idx_loom_waiting_due ON loom_waiting_dispatches(next_attempt_at, created_at)`,
 	}
 	for _, stmt := range stmts {
 		if _, err := s.db.ExecContext(ctx, stmt); err != nil {

@@ -26,6 +26,22 @@ import (
 
 const defaultDispatchRetry = 5 * time.Second
 
+// A trigger that finds no free worker is tried again every workerWaitRetry
+// and given up after workerWaitLimit.
+const (
+	workerWaitRetry = 15 * time.Second
+	workerWaitLimit = 2 * time.Hour
+)
+
+// waitingStore is the part of the store that holds triggers waiting for a worker.
+type waitingStore interface {
+	SaveWaitingLoomDispatch(context.Context, store.WaitingLoomDispatch, time.Time) error
+	SupersedeWaitingLoomDispatches(ctx context.Context, owner, repoName, workflowPath, branch, commitSHA string) error
+	ListDueWaitingLoomDispatches(context.Context, time.Time, int) ([]store.WaitingLoomDispatch, error)
+	DeferWaitingLoomDispatch(context.Context, string, time.Time) error
+	DeleteWaitingLoomDispatch(context.Context, string) error
+}
+
 var errNoLoomWorker = errors.New("no eligible Loom worker")
 
 // DispatchRequest is an already-authorized workflow trigger from the shared
@@ -83,9 +99,14 @@ type DispatcherConfig struct {
 	JobTTL             time.Duration
 	MaxJobs            int
 	CloneCredentials   CloneCredentialResolver
+	// WaitForWorker keeps a trigger that finds no free worker and dispatches
+	// it when one is free. Set it where nothing else would run the workflow
+	// (remote-only dispatch); otherwise such a trigger is reported unhandled.
+	WaitForWorker bool
 }
 
 type Dispatcher struct {
+	waiting          waitingStore
 	sharedClaims     *store.CIClaims
 	enabled          bool
 	maxDuration      time.Duration
@@ -143,6 +164,9 @@ func NewDispatcher(cfg DispatcherConfig, pool *WorkerPool, st DispatchStore, sig
 		pool:             pool, store: st, signer: signer, logger: logger, wake: make(chan struct{}, 1),
 	}
 	d.publish = d.publishToRelays
+	if queue, ok := st.(waitingStore); ok && cfg.WaitForWorker {
+		d.waiting = queue
+	}
 	if d.paymentMode == "cashu" && (d.wallet == nil || d.mintURL == "" || d.maxPayment == 0) {
 		d.enabled = false
 	}
@@ -155,6 +179,76 @@ func (d *Dispatcher) Enabled() bool { return d != nil && d.enabled }
 // whether remote execution owns the workflow; once persisted it remains true
 // even if relay delivery needs retry, preventing local double execution.
 func (d *Dispatcher) Dispatch(ctx context.Context, req DispatchRequest) (handled bool, retErr error) {
+	handled, retErr = d.dispatch(ctx, req)
+	if handled || retErr != nil || !d.Enabled() || d.waiting == nil {
+		return handled, retErr
+	}
+	// No free worker. Keep the trigger: a dropped one is never asked for again.
+	key, err := dispatchKey(req)
+	if err != nil {
+		return false, err
+	}
+	raw, err := json.Marshal(req)
+	if err != nil {
+		return false, err
+	}
+	if err := d.waiting.SaveWaitingLoomDispatch(ctx, store.WaitingLoomDispatch{
+		DispatchKey: key, Request: string(raw), Owner: req.Owner, RepoName: req.RepoName,
+		WorkflowPath: req.WorkflowPath, Branch: req.Branch, CommitSHA: req.CommitSHA,
+	}, time.Now().UTC()); err != nil {
+		return false, fmt.Errorf("keep Loom trigger waiting for a worker: %w", err)
+	}
+	d.logger.Info("Loom workflow waits for a free worker", "repo", req.RepoID, "branch", req.Branch,
+		"commit", req.CommitSHA, "workflow", req.WorkflowPath)
+	return true, nil
+}
+
+// dispatchWaiting tries the triggers that are waiting for a worker.
+func (d *Dispatcher) dispatchWaiting(ctx context.Context) {
+	if d.waiting == nil {
+		return
+	}
+	now := time.Now().UTC()
+	due, err := d.waiting.ListDueWaitingLoomDispatches(ctx, now, 25)
+	if err != nil {
+		d.logger.Warn("Loom waiting-trigger query failed", "error", err)
+		return
+	}
+	for _, w := range due {
+		if ctx.Err() != nil {
+			return
+		}
+		var req DispatchRequest
+		if err := json.Unmarshal([]byte(w.Request), &req); err != nil || now.Sub(w.CreatedAt) > workerWaitLimit {
+			d.logger.Warn("Loom workflow gave up waiting for a worker", "repo", w.RepoName, "branch", w.Branch,
+				"commit", w.CommitSHA, "workflow", w.WorkflowPath, "waited", now.Sub(w.CreatedAt).Round(time.Second).String(), "error", err)
+			if err := d.waiting.DeleteWaitingLoomDispatch(ctx, w.DispatchKey); err != nil {
+				d.logger.Warn("Loom waiting-trigger delete failed", "error", err)
+			}
+			continue
+		}
+		handled, err := d.dispatch(ctx, req)
+		if handled {
+			if err != nil {
+				d.logger.Warn("durable Loom dispatch awaits retry", "repo", req.RepoID, "workflow", req.WorkflowPath, "error", err)
+			}
+			if err := d.waiting.DeleteWaitingLoomDispatch(ctx, w.DispatchKey); err != nil {
+				d.logger.Warn("Loom waiting-trigger delete failed", "error", err)
+			}
+			continue
+		}
+		if err != nil {
+			d.logger.Warn("Loom waiting trigger failed; will retry", "repo", req.RepoID, "workflow", req.WorkflowPath, "error", err)
+		}
+		if err := d.waiting.DeferWaitingLoomDispatch(ctx, w.DispatchKey, now.Add(workerWaitRetry)); err != nil {
+			d.logger.Warn("Loom waiting-trigger update failed", "error", err)
+		}
+	}
+}
+
+// dispatch makes one attempt. handled is false with a nil error when no
+// worker is free.
+func (d *Dispatcher) dispatch(ctx context.Context, req DispatchRequest) (handled bool, retErr error) {
 	started := time.Now()
 	ctx, span := telemetry.Start(ctx, "grasp.hiveci.trigger", attribute.String("repo.id", req.RepoID), attribute.String("git.commit", req.CommitSHA))
 	defer func() { telemetry.RecordTrigger(ctx, started, retErr); telemetry.End(span, retErr) }()
@@ -216,6 +310,12 @@ func (d *Dispatcher) Dispatch(ctx context.Context, req DispatchRequest) (handled
 	stored, _, err := d.store.ClaimLoomOutbound(ctx, job, update, now, d.ttl, d.maxJobs)
 	if err != nil {
 		return false, err
+	}
+	d.pool.NoteDispatch(workerPub)
+	if d.waiting != nil {
+		if err := d.waiting.SupersedeWaitingLoomDispatches(ctx, req.Owner, req.RepoName, req.WorkflowPath, req.Branch, req.CommitSHA); err != nil {
+			d.logger.Warn("Loom waiting-trigger cleanup failed", "error", err)
+		}
 	}
 	if d.paymentMode == "cashu" {
 		if err := d.store.AttachLoomCashuSpend(ctx, key, stored.WorkflowRunID, now); err != nil {
@@ -537,6 +637,7 @@ func (d *Dispatcher) Run(ctx context.Context) {
 	ticker := time.NewTicker(defaultDispatchRetry)
 	defer ticker.Stop()
 	for {
+		d.dispatchWaiting(ctx)
 		d.publishDue(ctx)
 		select {
 		case <-ctx.Done():

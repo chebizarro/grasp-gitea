@@ -729,3 +729,111 @@ func TestDispatchersShareExecutionClaim(t *testing.T) {
 		t.Fatalf("publication kinds = %d, %d", first, second)
 	}
 }
+
+func TestWorkerPoolCountsJobsSentSinceTheAd(t *testing.T) {
+	now := time.Now().UTC().Truncate(time.Second)
+	worker := nostr.Generate()
+	pool := NewWorkerPool(WorkerPoolConfig{
+		Allowlist: []string{worker.Public().Hex()}, RequiredSoftware: []string{"act"}, AdTTL: time.Hour, FutureSkew: time.Minute,
+	})
+	if err := pool.HandleEvent(signedCurrentWorkerAdWithQueue(t, worker, now, 1, 3), now); err != nil {
+		t.Fatal(err)
+	}
+	for sent := 0; sent < 2; sent++ {
+		if _, ok := pool.Select(now, 30*time.Minute, false); !ok {
+			t.Fatalf("worker with a free slot was refused after %d jobs", sent)
+		}
+		pool.NoteDispatch(worker.Public().Hex())
+	}
+	if _, ok := pool.Select(now, 30*time.Minute, false); ok {
+		t.Fatal("a third job was offered to a worker with three slots, one already in use when it advertised")
+	}
+	// The worker's next ad carries its own count; the bridge's is dropped.
+	if err := pool.HandleEvent(signedCurrentWorkerAdWithQueue(t, worker, now.Add(time.Second), 2, 3), now.Add(time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := pool.Select(now.Add(time.Second), 30*time.Minute, false); !ok {
+		t.Fatal("worker advertising a free slot was refused")
+	}
+}
+
+func TestDispatcherKeepsATriggerUntilAWorkerIsFree(t *testing.T) {
+	ctx := context.Background()
+	now := time.Now().UTC().Truncate(time.Second)
+	worker, operator := nostr.Generate(), nostr.Generate()
+	quiet := slog.New(slog.NewTextHandler(io.Discard, nil))
+	newDispatcher := func(wait bool, ads ...*nostr.Event) (*Dispatcher, *store.SQLiteStore, *WorkerPool, *[]nostr.Event) {
+		t.Helper()
+		st, err := store.Open(filepath.Join(t.TempDir(), "loom.db"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { st.Close() })
+		pool := NewWorkerPool(WorkerPoolConfig{
+			Allowlist: []string{worker.Public().Hex()}, RequiredSoftware: []string{"act"}, AdTTL: time.Hour, FutureSkew: time.Minute,
+		})
+		for _, ad := range ads {
+			if err := pool.HandleEvent(ad, now); err != nil {
+				t.Fatal(err)
+			}
+		}
+		d := NewDispatcher(DispatcherConfig{
+			Enabled: true, MaxDuration: 15 * time.Minute, RelayURLs: []string{"wss://relay.invalid"},
+			JobTTL: time.Hour, MaxJobs: 20, WaitForWorker: wait,
+		}, pool, st, testDispatchSigner{operator}, quiet)
+		published := &[]nostr.Event{}
+		d.publish = func(_ context.Context, ev *nostr.Event) error { *published = append(*published, *ev); return nil }
+		return d, st, pool, published
+	}
+	full := signedCurrentWorkerAdWithQueue(t, worker, now, 4, 4)
+	req := testDispatchRequest(operator.Public().Hex())
+
+	// Without waiting, a trigger that finds no free worker is unhandled, as before.
+	d, st, _, published := newDispatcher(false, full)
+	if handled, err := d.Dispatch(ctx, req); handled || err != nil {
+		t.Fatalf("Dispatch without waiting = %v, %v", handled, err)
+	}
+	if waiting, _ := st.ListDueWaitingLoomDispatches(ctx, now.Add(time.Hour), 0); len(waiting) != 0 || len(*published) != 0 {
+		t.Fatalf("trigger kept without WaitForWorker: %+v", waiting)
+	}
+
+	// With waiting, the trigger is kept, a newer commit of the branch replaces
+	// it, and it is dispatched once a worker advertises a free slot.
+	d, st, pool, published := newDispatcher(true, full)
+	if handled, err := d.Dispatch(ctx, req); !handled || err != nil {
+		t.Fatalf("Dispatch with waiting = %v, %v", handled, err)
+	}
+	newer := req
+	newer.CommitSHA, newer.SourceEventID = stringsOf('c', 40), stringsOf('d', 64)
+	if handled, err := d.Dispatch(ctx, newer); !handled || err != nil {
+		t.Fatalf("Dispatch of the newer commit = %v, %v", handled, err)
+	}
+	waiting, err := st.ListDueWaitingLoomDispatches(ctx, now.Add(time.Hour), 0)
+	if err != nil || len(waiting) != 1 || waiting[0].CommitSHA != newer.CommitSHA || len(*published) != 0 {
+		t.Fatalf("waiting = %+v, %v; published %d", waiting, err, len(*published))
+	}
+	d.dispatchWaiting(ctx) // still no free worker
+	if len(*published) != 0 {
+		t.Fatal("a waiting trigger was dispatched to a full worker")
+	}
+	if err := pool.HandleEvent(signedCurrentWorkerAdWithQueue(t, worker, now.Add(time.Second), 3, 4), now.Add(time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.ListDueWaitingLoomDispatches(ctx, now, 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.DeferWaitingLoomDispatch(ctx, waiting[0].DispatchKey, now.Add(-time.Second)); err != nil { // make it due now
+		t.Fatal(err)
+	}
+	d.dispatchWaiting(ctx)
+	if len(*published) != 2 || (*published)[0].Kind != relay.KindHiveWorkflowRun || (*published)[1].Kind != relay.KindLoomJobRequest {
+		t.Fatalf("published after a slot came free = %d events", len(*published))
+	}
+	if left, _ := st.ListDueWaitingLoomDispatches(ctx, now.Add(time.Hour), 0); len(left) != 0 {
+		t.Fatalf("dispatched trigger still waiting: %+v", left)
+	}
+	d.dispatchWaiting(ctx)
+	if len(*published) != 2 {
+		t.Fatal("a trigger was dispatched twice")
+	}
+}
