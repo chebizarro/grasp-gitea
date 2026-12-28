@@ -27,11 +27,16 @@ import (
 
 const mergeContext = "grasp/merge-bot"
 
+// checksNone lands a branch on the grant and task rules alone, without
+// reading commit statuses. The pusher is expected to have run the tests.
+const checksNone = "none"
+
 type mergeRepo struct {
 	ProtectedBranch  string   `yaml:"protected_branch"`
 	RequiredContexts []string `yaml:"required_contexts"`
 	StatusCreators   []string `yaml:"status_creators"`
 	ProtectedPaths   []string `yaml:"protected_paths"`
+	Checks           string   `yaml:"checks"`
 }
 
 type mergeConfig struct {
@@ -104,6 +109,15 @@ func NewMergeBot(ctx context.Context, configPath, dir string, st *store.SQLiteSt
 			if required == "" || required == mergeContext {
 				return nil, fmt.Errorf("invalid required status context for %s", name)
 			}
+		}
+		switch cfg.Checks {
+		case "", "statuses":
+		case checksNone:
+			if len(cfg.RequiredContexts) != 0 || len(cfg.StatusCreators) != 0 {
+				return nil, fmt.Errorf("checks: none cannot be combined with required_contexts or status_creators for %s", name)
+			}
+		default:
+			return nil, fmt.Errorf("invalid checks setting for %s: use statuses or none", name)
 		}
 	}
 	account, err := forge.CurrentUser(ctx)
@@ -313,13 +327,15 @@ func (b *MergeBot) evaluate(ctx context.Context, a store.MergeAttempt, p PushPay
 			}
 		}
 	}
-	statuses, err := b.forge.ListCommitStatuses(ctx, owner, repo, a.SHA)
-	if err != nil {
-		return err
-	}
-	state, reason := mergeGate(statuses, cfg.RequiredContexts, b.statusAccountID, cfg.StatusCreators)
-	if state != "success" {
-		return record(state, reason)
+	if cfg.Checks != checksNone {
+		statuses, err := b.forge.ListCommitStatuses(ctx, owner, repo, a.SHA)
+		if err != nil {
+			return err
+		}
+		state, reason := mergeGate(statuses, cfg.RequiredContexts, b.statusAccountID, cfg.StatusCreators)
+		if state != "success" {
+			return record(state, reason)
+		}
 	}
 	if view.Expires <= nostr.Timestamp(time.Now().Unix()) {
 		return refuse("Board grant expired before landing")

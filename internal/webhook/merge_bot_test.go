@@ -54,6 +54,28 @@ func TestMergeGate(t *testing.T) {
 	}
 }
 
+func TestMergeBotChecksSetting(t *testing.T) {
+	owner, grant, bot := nostr.Generate(), nostr.Generate(), nostr.Generate()
+	for _, tt := range []struct{ name, gate, want string }{
+		{"unknown value", "checks: sometimes", "invalid checks setting"},
+		{"none with required contexts", "checks: none\n    required_contexts: [test]", "cannot be combined"},
+		{"none with status creators", "checks: none\n    status_creators: [ci]", "cannot be combined"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			file := filepath.Join(t.TempDir(), "bot.yaml")
+			body := fmt.Sprintf("board_relay: ws://127.0.0.1:1\nboard_owner: %q\ngrant_author: %q\nrepositories:\n  fleet/example:\n    protected_branch: main\n    %s\n",
+				owner.Public().Hex(), grant.Public().Hex(), tt.gate)
+			if err := os.WriteFile(file, []byte(body), 0600); err != nil {
+				t.Fatal(err)
+			}
+			_, err := NewMergeBot(context.Background(), file, t.TempDir(), nil, nil, gitea.NewClient("http://127.0.0.1:1", ""), mergeTestSigner{bot}, slog.New(slog.NewTextHandler(io.Discard, nil)))
+			if err == nil || !strings.Contains(err.Error(), tt.want) {
+				t.Fatalf("got %v; want an error containing %q", err, tt.want)
+			}
+		})
+	}
+}
+
 func TestMergeTaskRefusal(t *testing.T) {
 	open := board.TaskView{Status: nostr.KindStatusOpen, Holder: "holder", Expires: 2}
 	for _, tt := range []struct {
@@ -200,7 +222,7 @@ func TestMergeBotBoardRelay(t *testing.T) {
 	for _, tt := range []struct {
 		id, status, reason                                               string
 		actor                                                            int64
-		statusCreator, trustedLogin                                      string
+		statusCreator, trustedLogin, checks                              string
 		pusherIsBridge                                                   bool
 		stale, protected, needsHuman, wait, wrongRepo, unclaimed, closed bool
 	}{
@@ -212,6 +234,10 @@ func TestMergeBotBoardRelay(t *testing.T) {
 		{id: "closed", status: "success", actor: 1, closed: true, reason: "not open"},
 		{id: "stale", status: "success", actor: 1, stale: true, reason: "rebase"},
 		{id: "ci-failed", status: "failure", actor: 1, reason: "did not succeed"},
+		{id: "no-checks-ci-failed", status: "failure", actor: 1, checks: "none"},
+		{id: "no-checks-ci-pending", status: "pending", actor: 1, checks: "none"},
+		{id: "no-checks-nonholder", status: "success", actor: 2, checks: "none", reason: "live board grant"},
+		{id: "no-checks-protected", status: "success", actor: 1, checks: "none", protected: true, reason: "Protected path"},
 		{id: "protected", status: "success", actor: 1, protected: true, reason: "Protected path"},
 		{id: "needs-human", status: "success", actor: 1, needsHuman: true, reason: "Protected task"},
 		{id: "wait", status: "pending", actor: 1, wait: true},
@@ -327,7 +353,11 @@ func TestMergeBotBoardRelay(t *testing.T) {
 				}
 			}))
 			defer api.Close()
-			cfg := write(tt.id+".yaml", fmt.Sprintf("board_relay: %q\nboard_owner: %q\ngrant_author: %q\nrepositories:\n  %s:\n    protected_branch: main\n    required_contexts: [test]\n    status_creators: [%q]\n    protected_paths: ['protected.*']\n", relayURL, owner.Public().Hex(), grant.Public().Hex(), repoName, tt.trustedLogin))
+			gate := fmt.Sprintf("required_contexts: [test]\n    status_creators: [%q]", tt.trustedLogin)
+			if tt.checks != "" {
+				gate = "checks: " + tt.checks
+			}
+			cfg := write(tt.id+".yaml", fmt.Sprintf("board_relay: %q\nboard_owner: %q\ngrant_author: %q\nrepositories:\n  %s:\n    protected_branch: main\n    %s\n    protected_paths: ['protected.*']\n", relayURL, owner.Public().Hex(), grant.Public().Hex(), repoName, gate))
 			b, err := NewMergeBot(ctx, cfg, dir, st, st, gitea.NewClient(api.URL, ""), mergeTestSigner{bot}, slog.New(slog.NewTextHandler(io.Discard, nil)))
 			if err != nil {
 				t.Fatal(err)

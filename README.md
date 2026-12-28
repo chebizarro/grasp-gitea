@@ -793,6 +793,14 @@ after Gitea accepts the status. The authenticated webhook also accepts
 `status` notifications with `sha`, `context`, and `repository.full_name`
 from a status producer that delivers those notifications.
 
+Set `checks: none` on a repository to land a task branch on the grant and
+task rules alone: the bot then reads no commit statuses, so a failing or
+missing CI status neither blocks nor delays the merge, and the worker is the
+one who runs the tests before pushing. It cannot be combined with
+`required_contexts` or `status_creators`. Every other rule still applies
+(live grant, open task for this repository, current base, protected paths,
+`needs-human`). The default, `checks: statuses`, is the behavior above.
+
 `needs-human` tasks require a human; the bot also honors the board's
 `protected-class` label. `protected_paths` is optional and defaults to no
 patterns; it is operator-set gate policy, and changing it is protected-class
