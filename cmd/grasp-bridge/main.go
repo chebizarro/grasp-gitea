@@ -746,7 +746,7 @@ func main() {
 	loomSvc := loom.New(loom.Config{
 		Enabled: cfg.LoomEnabled && !cfg.GRASP08Enabled, ContextPrefix: cfg.LoomStatusContextPrefix,
 		FutureSkew: cfg.LoomFutureSkew, ResultGrace: cfg.LoomResultGrace,
-		LogFetcher: logFetcher, Wallet: loomWallet,
+		LogFetcher: logFetcher, LogLinkOrigins: cfg.LoomLogLinkOrigins, Wallet: loomWallet,
 	}, st, statusSink, logger)
 	loomSvc.Run(ctx)
 

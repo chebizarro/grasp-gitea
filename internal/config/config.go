@@ -106,6 +106,7 @@ type Config struct {
 	LoomCashuMaxPayment     uint64
 	LoomLogMaxBytes         int64
 	LoomLogInternalOrigins  []string
+	LoomLogLinkOrigins      []string
 	LoomJobTTL              time.Duration
 	LoomMaxJobs             int
 	LoomFutureSkew          time.Duration
@@ -244,6 +245,7 @@ func Load() (Config, error) {
 		LoomCashuMaxPayment:         uint64Env("LOOM_CASHU_MAX_PAYMENT", 0),
 		LoomLogMaxBytes:             int64(boundedIntEnv("LOOM_LOG_MAX_BYTES", 1<<20, 1024, 10<<20)),
 		LoomLogInternalOrigins:      csvEnv("LOOM_LOG_INTERNAL_ORIGINS"),
+		LoomLogLinkOrigins:          csvEnv("LOOM_LOG_LINK_ORIGINS"),
 		LoomJobTTL:                  boundedDurationEnv("LOOM_JOB_TTL", 7*24*time.Hour, time.Hour, 30*24*time.Hour),
 		LoomMaxJobs:                 boundedIntEnv("LOOM_MAX_JOBS", 4096, 1, 100000),
 		LoomFutureSkew:              boundedDurationEnv("LOOM_FUTURE_SKEW", 5*time.Minute, time.Second, time.Hour),

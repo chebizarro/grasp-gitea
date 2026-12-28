@@ -272,6 +272,26 @@ func TestProcessEventSurfacesOnlyVerifiedLog(t *testing.T) {
 		t.Fatalf("verified log status = %#v", sink.statuses)
 	}
 
+	// The verified URL is linked only when the operator named its origin.
+	for origin, want := range map[string]string{
+		"https://blossom.example":       "https://blossom.example/digest",
+		"https://BLOSSOM.example.:443/": "https://blossom.example/digest",
+		"https://blossom.example:8443":  "",
+		"https://blossom.example/logs":  "",
+		"http://blossom.example":        "",
+		"https://other.example":         "",
+	} {
+		sink.statuses = nil
+		linked := New(Config{Enabled: true, LogLinkOrigins: []string{origin}, LogFetcher: fixedLogFetcher{artifact: LogArtifact{
+			URL: "https://blossom.example/digest", Tail: "tests passed"}}}, fixedJobStore{job}, sink, nil)
+		if err := linked.processEvent(context.Background(), ev); err != nil {
+			t.Fatal(err)
+		}
+		if len(sink.statuses) != 1 || sink.statuses[0].TargetURL != want {
+			t.Fatalf("origin %q: status link = %#v, want %q", origin, sink.statuses, want)
+		}
+	}
+
 	sink.statuses = nil
 	svc.logs = fixedLogFetcher{err: errors.New("digest mismatch")}
 	if err := svc.processEvent(context.Background(), ev); err != nil {

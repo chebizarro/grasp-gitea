@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
@@ -32,7 +33,11 @@ type Config struct {
 	ResultGrace   time.Duration
 	QueueSize     int
 	LogFetcher    LogFetcher
-	Wallet        cashu.Wallet
+	// LogLinkOrigins are HTTPS origins (https://host[:port]) the operator
+	// trusts to be linked from a commit status. A verified log URL on one of
+	// them becomes the status link; any other log URL is never linked.
+	LogLinkOrigins []string
+	Wallet         cashu.Wallet
 }
 
 type JobStore interface {
@@ -54,6 +59,7 @@ type Service struct {
 	logger                  *slog.Logger
 	queue                   chan nostr.Event
 	logs                    LogFetcher
+	linkOrigins             map[string]struct{}
 	wallet                  cashu.Wallet
 	changeStore             CashuChangeStore
 }
@@ -81,7 +87,7 @@ func New(cfg Config, st JobStore, sink StatusSink, logger *slog.Logger) *Service
 		enabled: cfg.Enabled && st != nil && sink != nil, store: st, sink: sink,
 		contextPrefix: cfg.ContextPrefix, futureSkew: cfg.FutureSkew,
 		resultGrace: cfg.ResultGrace, logger: logger, queue: make(chan nostr.Event, cfg.QueueSize),
-		logs: cfg.LogFetcher, wallet: cfg.Wallet, changeStore: changeStore,
+		logs: cfg.LogFetcher, linkOrigins: logLinkOrigins(cfg.LogLinkOrigins), wallet: cfg.Wallet, changeStore: changeStore,
 	}
 }
 
@@ -202,6 +208,7 @@ func (s *Service) processEvent(ctx context.Context, ev *nostr.Event) error {
 			}
 		}
 	}
+	targetURL := ""
 	if rawLogURL := resultLogURL(ev.Kind, ev.Tags); rawLogURL != "" && s.logs != nil {
 		artifact, fetchErr := s.logs.Fetch(ctx, rawLogURL)
 		if fetchErr != nil {
@@ -213,6 +220,9 @@ func (s *Service) processEvent(ctx context.Context, ev *nostr.Event) error {
 		} else {
 			if artifact.Tail != "" {
 				description = description + " — log: " + artifact.Tail
+			}
+			if _, trusted := s.linkOrigins[httpsOrigin(artifact.URL)]; trusted {
+				targetURL = artifact.URL
 			}
 		}
 	}
@@ -229,7 +239,8 @@ func (s *Service) processEvent(ctx context.Context, ev *nostr.Event) error {
 			WorkflowRunEvent: job.WorkflowRunEvent, JobRequestEvent: job.JobRequestEvent,
 		},
 		State: state, Description: description, Context: Context(s.contextPrefix, job.WorkflowPath),
-		Source: sourceForKind(ev.Kind), ProtocolEventID: ev.ID.Hex(),
+		TargetURL: targetURL,
+		Source:    sourceForKind(ev.Kind), ProtocolEventID: ev.ID.Hex(),
 		EventCreatedAt: int64(ev.CreatedAt), AvailableAt: availableAt,
 	})
 }
@@ -375,4 +386,32 @@ func tagValue(tags nostr.Tags, key string) string {
 		return ""
 	}
 	return strings.TrimSpace(tag[1])
+}
+
+// httpsOrigin returns "host:port" of an absolute HTTPS URL without userinfo,
+// in lower case with the default port made explicit, or "" for anything else.
+func httpsOrigin(raw string) string {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || !strings.EqualFold(u.Scheme, "https") || u.Hostname() == "" || u.User != nil {
+		return ""
+	}
+	port := u.Port()
+	if port == "" {
+		port = "443"
+	}
+	return strings.ToLower(strings.TrimSuffix(u.Hostname(), ".")) + ":" + port
+}
+
+func logLinkOrigins(origins []string) map[string]struct{} {
+	out := map[string]struct{}{}
+	for _, origin := range origins {
+		// An origin has no path: "https://host/x" is a mistake, not a prefix rule.
+		if u, err := url.Parse(strings.TrimSpace(origin)); err != nil || strings.Trim(u.Path, "/") != "" || u.RawQuery != "" {
+			continue
+		}
+		if o := httpsOrigin(origin); o != "" {
+			out[o] = struct{}{}
+		}
+	}
+	return out
 }

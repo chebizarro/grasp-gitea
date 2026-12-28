@@ -208,6 +208,9 @@ Terminal mapping to Gitea commit-status `state`:
 
 `target_url` should point at a **bridge-owned job-details URL** (validated),
 not an unvalidated worker/Blossom URL pasted straight into the Gitea UI.
+Until that exists, `LOOM_LOG_LINK_ORIGINS` names HTTPS origins the operator
+runs; a log URL that passed the digest check and is on one of them is linked,
+and no other URL ever is.
 Optionally (Phase 3) fetch the Blossom log via `internal/safefetch` (size + SHA-256
 validated) and attach a tail.
 
