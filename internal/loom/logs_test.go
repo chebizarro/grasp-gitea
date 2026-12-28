@@ -49,9 +49,17 @@ func TestBlossomFetcherVerifiesDigestCapAndTail(t *testing.T) {
 func TestBlossomFetcherUsesSSRFEgressGuard(t *testing.T) {
 	sum := sha256.Sum256([]byte("log"))
 	rawURL := "https://127.0.0.1/" + hex.EncodeToString(sum[:])
-	if _, err := NewBlossomFetcher(1024).Fetch(context.Background(), rawURL); err == nil ||
-		!strings.Contains(err.Error(), "unsafe") {
-		t.Fatalf("private Blossom target was not rejected by safefetch: %v", err)
+	for _, origins := range [][]string{nil, {"https://blossom.example"}} {
+		fetcher, err := NewBlossomFetcher(1024, origins...)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := fetcher.Fetch(context.Background(), rawURL); err == nil || !strings.Contains(err.Error(), "unsafe") {
+			t.Fatalf("private Blossom target was not rejected by safefetch: %v", err)
+		}
+	}
+	if _, err := NewBlossomFetcher(1024, "https://10.0.0.5"); err == nil || !strings.Contains(err.Error(), "LOOM_LOG_INTERNAL_ORIGINS") {
+		t.Fatalf("an address was accepted as an internal origin: %v", err)
 	}
 }
 

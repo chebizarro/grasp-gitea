@@ -723,10 +723,15 @@ func main() {
 		os.Exit(1)
 	}
 	go hiveRunner.RunTerminalRetries(ctx)
+	logFetcher, err := loom.NewBlossomFetcher(cfg.LoomLogMaxBytes, cfg.LoomLogInternalOrigins...)
+	if err != nil {
+		logger.Error("invalid Hive CI log settings", "error", err)
+		os.Exit(1)
+	}
 	loomSvc := loom.New(loom.Config{
 		Enabled: cfg.LoomEnabled && !cfg.GRASP08Enabled, ContextPrefix: cfg.LoomStatusContextPrefix,
 		FutureSkew: cfg.LoomFutureSkew, ResultGrace: cfg.LoomResultGrace,
-		LogFetcher: loom.NewBlossomFetcher(cfg.LoomLogMaxBytes), Wallet: loomWallet,
+		LogFetcher: logFetcher, Wallet: loomWallet,
 	}, st, statusSink, logger)
 	loomSvc.Run(ctx)
 

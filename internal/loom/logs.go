@@ -39,11 +39,16 @@ type BlossomFetcher struct {
 	tailSize int
 }
 
-func NewBlossomFetcher(maxBytes int64) *BlossomFetcher {
-	if maxBytes <= 0 {
-		maxBytes = defaultBlossomMaxBytes
+// NewBlossomFetcher fetches logs from public HTTPS addresses only.
+// internalOrigins names Blossom servers the operator runs on the bridge's own
+// network: their names may resolve to private addresses (see
+// safefetch.NewClientWithInternal). The SHA-256 check applies to every log.
+func NewBlossomFetcher(maxBytes int64, internalOrigins ...string) (*BlossomFetcher, error) {
+	client, err := safefetch.NewClientWithInternal(internalOrigins...)
+	if err != nil {
+		return nil, fmt.Errorf("LOOM_LOG_INTERNAL_ORIGINS: %w", err)
 	}
-	return &BlossomFetcher{client: safefetch.NewClient(), maxBytes: maxBytes, tailSize: defaultLogTailBytes}
+	return newBlossomFetcher(client, maxBytes), nil
 }
 
 func newBlossomFetcher(client *http.Client, maxBytes int64) *BlossomFetcher {

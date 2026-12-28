@@ -423,6 +423,7 @@ All new keys default OFF so existing deployments are unaffected. Reuse existing
 | `LOOM_CASHU_WALLET_PATH` | path | `<DB_PATH>.cashu-wallet` | Persistent owner-only gonuts wallet directory. |
 | `LOOM_CASHU_MAX_PAYMENT` | uint64 sats | – | Required in `cashu` mode; hard per-job spend ceiling after checked price × duration math. |
 | `LOOM_LOG_MAX_BYTES` | bytes | `1048576` | Maximum guarded Blossom log response size. |
+| `LOOM_LOG_INTERNAL_ORIGINS` | comma-separated HTTPS origins | – | Blossom servers on the bridge's own network whose names may resolve to private addresses. Everything else is fetched from public addresses only. |
 
 `internal/config/config.go` gains a `Loom*` block loaded with the same helpers
 (`boolEnv`, `csvEnv`, `boundedDurationEnv`) and a `Config.LoomEnabled()` guard,

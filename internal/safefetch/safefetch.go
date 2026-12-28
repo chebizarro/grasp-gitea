@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/netip"
 	"net/url"
+	"slices"
 	"strings"
 	"time"
 )
@@ -25,6 +26,10 @@ type guard struct {
 	resolver  ipResolver
 	dialer    net.Dialer
 	denyHosts []string
+	// internal holds "host:port" endpoints the operator runs beside this
+	// service. Their names may resolve to private addresses; HTTPS, the
+	// certificate check and every other rule still apply to them.
+	internal []string
 }
 
 type guardedTransport struct {
@@ -68,6 +73,41 @@ func NewClient() *http.Client {
 	return newClient(net.DefaultResolver)
 }
 
+// NewClientWithInternal is NewClient, except that the named HTTPS origins may
+// resolve to private addresses. It is for a service the operator runs on the
+// same network under a public name, such as a Blossom server that split DNS
+// points at a LAN address. Only the exact host and port are relaxed: loopback,
+// link-local, metadata and reserved addresses stay refused, and a redirect to
+// any other host must still be public. With no origins it equals NewClient.
+func NewClientWithInternal(origins ...string) (*http.Client, error) {
+	internal, err := internalEndpoints(origins)
+	if err != nil {
+		return nil, err
+	}
+	return newPolicyClient(net.DefaultResolver, nil, nil, internal), nil
+}
+
+func internalEndpoints(origins []string) ([]string, error) {
+	var endpoints []string
+	for _, origin := range origins {
+		u, err := parseURL(origin)
+		if err != nil || !strings.EqualFold(u.Scheme, "https") || u.User != nil ||
+			(u.Path != "" && u.Path != "/") || u.RawQuery != "" || u.Fragment != "" {
+			return nil, fmt.Errorf("internal origin %q must be an HTTPS origin such as https://blossom.example", origin)
+		}
+		host := canonicalHost(u.Hostname())
+		if _, err := netip.ParseAddr(host); err == nil || ValidatePublicHost(host) != nil {
+			return nil, fmt.Errorf("internal origin %q must name a host by its public DNS name", origin)
+		}
+		port := u.Port()
+		if port == "" {
+			port = "443"
+		}
+		endpoints = append(endpoints, net.JoinHostPort(host, port))
+	}
+	return endpoints, nil
+}
+
 // NewClientExcluding blocks deployment origins by hostname and by every
 // literal or resolved address, including aliases. roots optionally supplies
 // the trust store; it never weakens URL or dial policy.
@@ -83,15 +123,16 @@ func NewClientExcluding(roots *x509.CertPool, origins ...string) (*http.Client, 
 		}
 		hosts = append(hosts, canonicalHost(u.Hostname()))
 	}
-	return newPolicyClient(net.DefaultResolver, roots, hosts), nil
+	return newPolicyClient(net.DefaultResolver, roots, hosts, nil), nil
 }
 
-func newClient(resolver ipResolver) *http.Client { return newPolicyClient(resolver, nil, nil) }
+func newClient(resolver ipResolver) *http.Client { return newPolicyClient(resolver, nil, nil, nil) }
 
-func newPolicyClient(resolver ipResolver, roots *x509.CertPool, hosts []string) *http.Client {
+func newPolicyClient(resolver ipResolver, roots *x509.CertPool, hosts, internal []string) *http.Client {
 	g := &guard{
 		resolver:  resolver,
 		denyHosts: hosts,
+		internal:  internal,
 		dialer: net.Dialer{
 			Timeout:   10 * time.Second,
 			KeepAlive: 30 * time.Second,
@@ -212,10 +253,35 @@ func (g *guard) validateURL(ctx context.Context, u *url.URL) error {
 	if u.User != nil {
 		return fmt.Errorf("%w: URL credentials are not allowed", ErrPolicy)
 	}
-	if _, err := g.resolvePublicIPs(ctx, u.Hostname()); err != nil {
+	port := u.Port()
+	if port == "" {
+		port = "443"
+	}
+	if _, err := g.resolveIPs(ctx, u.Hostname(), port); err != nil {
 		return fmt.Errorf("%w: %w", ErrPolicy, err)
 	}
 	return nil
+}
+
+// resolveIPs returns the addresses a request to host:port may dial: public
+// ones, or for an operator-named internal endpoint, public or private ones.
+func (g *guard) resolveIPs(ctx context.Context, host, port string) ([]netip.Addr, error) {
+	if !slices.Contains(g.internal, net.JoinHostPort(canonicalHost(host), port)) {
+		return g.resolvePublicIPs(ctx, host)
+	}
+	ips, err := g.resolver.LookupNetIP(ctx, "ip", host)
+	if err != nil {
+		return nil, fmt.Errorf("%w: resolve host %q: %v", ErrDNS, host, err)
+	}
+	if len(ips) == 0 {
+		return nil, fmt.Errorf("host %q resolved to no addresses", host)
+	}
+	for _, ip := range ips {
+		if err := validateAddr(ip, true); err != nil {
+			return nil, fmt.Errorf("host %q resolved to unsafe address %s: %w", host, ip, err)
+		}
+	}
+	return ips, nil
 }
 
 // ErrPolicy marks a URL/host rejected by safefetch policy (non-HTTPS,
@@ -299,12 +365,14 @@ func ValidatePublicHost(host string) error {
 	return nil
 }
 
-func validateIP(addr netip.Addr) error {
+func validateIP(addr netip.Addr) error { return validateAddr(addr, false) }
+
+func validateAddr(addr netip.Addr, privateAllowed bool) error {
 	addr = addr.Unmap()
 	if !addr.IsGlobalUnicast() {
 		return fmt.Errorf("non-global-unicast address is not allowed")
 	}
-	if addr.IsPrivate() {
+	if addr.IsPrivate() && !privateAllowed {
 		return fmt.Errorf("private, loopback, link-local, multicast, or unspecified address is not allowed")
 	}
 	for _, prefix := range deniedPrefixes {
@@ -320,7 +388,7 @@ func (g *guard) dialContext(ctx context.Context, network, address string) (net.C
 	if err != nil {
 		return nil, fmt.Errorf("split dial address %q: %w", address, err)
 	}
-	ips, err := g.resolvePublicIPs(ctx, host)
+	ips, err := g.resolveIPs(ctx, host, port)
 	if err != nil {
 		return nil, err
 	}
