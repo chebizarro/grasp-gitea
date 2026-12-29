@@ -77,11 +77,21 @@ type MergeBot struct {
 // admittedPR is a pull request the bridge has admitted: its signed event is
 // accepted and its tip is in the repository under refs/nostr/<event-id>.
 type admittedPR struct {
-	m     store.Mapping
-	event nostr.Event
-	tip   string
-	tries int
+	m      store.Mapping
+	event  nostr.Event
+	tip    string
+	tries  int
+	judged int
 }
+
+// errJudgmentUnavailable marks a decision that waits for the models. It is
+// retried every judgmentRetryStep, judgmentRetries times (a day), and again
+// by the sweep at the next start.
+var errJudgmentUnavailable = errors.New("judgment unavailable")
+
+var judgmentRetryStep = 5 * time.Minute
+
+const judgmentRetries = 288
 
 // A pull request's event and its tip arrive separately and in either order.
 // The bot waits this long for the tip to be under refs/nostr/<event-id>.
@@ -195,7 +205,14 @@ func (b *MergeBot) run(ctx context.Context) {
 			}
 			// Past the wait the decision is made anyway: a tip that never
 			// came is refused in the open instead of dropped in silence.
-			if err := b.admit(ctx, pr.m, &pr.event, id, pr.tip, time.Now()); err != nil && ctx.Err() == nil {
+			err := b.admit(ctx, pr.m, &pr.event, id, pr.tip, time.Now())
+			if errors.Is(err, errJudgmentUnavailable) && pr.judged < judgmentRetries {
+				pr.judged++
+				b.logger.Warn("merge bot: judgment unavailable, pull request will be judged again", "repo", repo, "event", id, "attempt", pr.judged)
+				time.AfterFunc(judgmentRetryStep, func() { b.enqueue(pr, true) })
+				continue
+			}
+			if err != nil && ctx.Err() == nil {
 				b.logger.Error("merge bot: pull request not decided", "repo", repo, "event", id, "error", err)
 			}
 			b.queueMu.Lock()
@@ -331,6 +348,11 @@ func (b *MergeBot) admit(ctx context.Context, m store.Mapping, event *nostr.Even
 		// A landed merge is not repeated: the next delivery finds the tip
 		// contained and writes the status then.
 		return err
+	}
+	if d.Code == "judgment_unavailable" {
+		// The models being down says nothing about the change. The status
+		// shows the wait; the decision is not final and is made again.
+		return errJudgmentUnavailable
 	}
 	a.State = "done"
 	if err := b.st.PutMergeAttempt(ctx, a); err != nil {

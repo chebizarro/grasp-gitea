@@ -260,11 +260,27 @@ func TestMergeBotJudgmentSwitch(t *testing.T) {
 	// A judge that cannot answer is a reason to escalate, never to merge.
 	f.judge.verdict, f.judge.err = verdict{}, errors.New("unreachable")
 	silent := f.commit("d.txt", "d\n", "add d")
-	if _, err := f.submit(f.maintainer, silent, nil); err != nil {
-		t.Fatal(err)
+	// It is not a final answer either: nothing is recorded as decided, so
+	// the same revision is judged again when the models are back.
+	if _, err := f.submit(f.maintainer, silent, nil); !errors.Is(err, errJudgmentUnavailable) {
+		t.Fatalf("silent judge: %v", err)
 	}
 	if f.head() != roadmap || f.last() != "pending escalated: judgment_unavailable" {
 		t.Fatalf("silent judge: status %q", f.last())
+	}
+	if rows, _ := f.bot.st.MergeAttempts(context.Background(), "acme/widget", silent); len(rows) != 0 {
+		t.Fatalf("unavailable judgment recorded as decided: %+v", rows)
+	}
+	f.judge.verdict, f.judge.err = verdict{}, nil
+	if err := f.bot.pullRequest(context.Background(), f.mapping, PushPayload{Ref: "refs/nostr/" + func() string {
+		for id, ev := range f.events {
+			if ev.Tags.Find("c")[1] == silent {
+				return id
+			}
+		}
+		return ""
+	}(), After: silent}, time.Now()); err != nil || f.head() != silent {
+		t.Fatalf("not merged once the judge answered: %v, head %s", err, f.head())
 	}
 }
 
