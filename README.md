@@ -743,79 +743,67 @@ legacy topology (nginx fronts Gitea, external relay). `make phase3-e2e` runs
 token, so it fails with `401` or `503`; check mappings by hand as shown in
 [Verify that it is running](#verify-that-it-is-running).
 
-### Optional task merge bot (v1)
+### Optional pull request merge bot (v2)
+
+The pull request is the merge unit. Anyone with a Nostr key may submit one: a
+signed kind 1618 (or a 1619 update) whose tip is pushed to
+`refs/nostr/<event-id>`, which is what an ngit `pr/` push does. Submitting
+needs no board task, grant, role or forge account, and no CI result. Whether
+it merges is the bot's decision.
 
 Off by default. Set `MERGE_BOT_ENABLED=true` and `MERGE_BOT_CONFIG` to the
 absolute path of a YAML file such as:
 
 ```yaml
-board_relay: wss://board.example.invalid
-board_owner: "<owner hex pubkey>"
-grant_author: "<relay grant-signing hex pubkey>"
+decider_url: http://llm.example.invalid:8081    # decision service, /v1/decide
+reviewer_url: http://llm.example.invalid:8082   # OpenAI-compatible chat model
 repositories:
   fleet/example:
     protected_branch: main
-    required_contexts: [test, lint]
-    status_creators: [external-ci]
     protected_paths: ['auth/*.go', 'deploy/policy.yaml']
+    judgment: on          # default off
+    roadmap: ROADMAP.md   # file on the protected branch; default ROADMAP.md
 ```
 
-Use a managed repository on the shared Gitea Git volume, authenticated Gitea
-push deliveries (configure `GITEA_WEBHOOK_SECRET`), and the existing bridge
-server signer. The board owner must enroll the signer on a board role list
-(an existing `clerk` role suffices for ordinary closes and comments); do not
-grant reviewer or owner authority for this feature. The bridge needs board
-read access and permission to publish comments and NIP-34 statuses.
+A v1 file (board relay, status contexts, `checks`) is refused at startup.
+
+The decision, in order. Each outcome is written as commit status
+`grasp/merge-bot` on the tip and logged as `merge bot decision`.
+
+| # | Check | Outcome |
+|---|---|---|
+| 1 | The event verifies, is a 1618 or 1619, names this repository and exactly this tip | `refused: invalid_submission` |
+| 2 | The tip is already on the protected branch | `contained: already_contained` |
+| 3 | The protected head is an ancestor of the tip (fast-forward only) | `refused: stale_base` |
+| 4 | No credential in an added line (nsec, bunker URL, private key block, Grasp, AWS or GitHub token) | `refused: secret_found (<file>)` |
+| 5 | No protected path in any new commit, reverted or not | `escalated: protected_path (<file>)` |
+| 6 | The signer is the repository's owner or a maintainer in its announcement (service accounts are maintainers like any other) | `escalated: not_maintainer` |
+| 7 | With `judgment: on`: the models raise no objection | `escalated: judgment_hold (<why>)` or `escalated: judgment_unavailable` |
+| 8 | Fast-forward, verified in one Git transaction | `merged: merged` |
+
+Judgment asks the decision service whether the change is badly written or off
+the roadmap, and the chat model whether it is malicious, with a one-sentence
+reason. Every answer is logged as `merge bot judgment`, so thresholds can be
+set from real pull requests. A model can stop a merge; it cannot undo a
+refusal, and a model that cannot be reached escalates. The submitter's text is
+fenced and labelled as material, never as instruction. The interface
+(`changeJudge`) is where Drydock takes over.
+
+`escalated` means not merged and waiting for a person or a senior agent.
+Today that is visible only as the pending commit status and the log line.
+
+Not in this version: batch merging and a hot-fix override (every admitted
+pull request lands at once), the web of trust beyond maintainers, a signed
+decision event, a kind 1631 on merge, and a dependency allowlist. CI is not
+consulted at all; run it on the protected branch.
 
 Install the current `grasp-pre-receive` hook and set the repository-local Git
-config `grasp.mergeBotProtectedRef` to the full ref, e.g.
-`refs/heads/main`. The hook refuses all receive-pack writes to that ref and
-permits `task/*` without a matching kind 30618 for the task ref; all other
-hook checks still apply. The bot refuses to land if this setting does not
-match its configuration. It writes through the shared Git volume, so the
-bridge's service UID needs ref write access. Disable Gitea native merges
-and other writers (including mirrors and hydration) for the protected ref:
-a receive hook does not fence direct filesystem writes. The bridge's own
-state application (admission and proactive sync) reads the same setting and
-never updates or deletes the protected ref, so a signed state whose author
-was behind cannot rewind what the bot merged. Remove the local
-Git setting only if intentionally restoring normal protected-ref pushes.
+config `grasp.mergeBotProtectedRef` to the full ref, e.g. `refs/heads/main`.
+The hook refuses all receive-pack writes to that ref. The bot does not land
+if this setting does not match its configuration. It writes through the
+shared Git volume, so the bridge's service UID needs ref write access. Disable
+Gitea native merges on enrolled repositories.
 
-A push to `refs/heads/task/<id>` must still be current, come from a linked
-Gitea user holding the live relay-signed grant, and target an open task
-labelled `repo:<owner>/<repo>`. The bridge reads the board through EOSE and
-uses the shared board projection. By default, only statuses created by the
-bridge's Gitea API account count; add other CI account logins to the repository's
-optional `status_creators` list. The bot checks the latest trusted status per
-required context, or all trusted contexts except `grasp/merge-bot` if none
-are configured. Trusted status writers cannot land their own pushes.
-No statuses, a missing required context, or
-a pending context waits. Configure explicit contexts if CI can report an
-initial subset. Loom and Hive CI status deliveries wake waiting submissions
-after Gitea accepts the status. The authenticated webhook also accepts
-`status` notifications with `sha`, `context`, and `repository.full_name`
-from a status producer that delivers those notifications.
-
-Set `checks: none` on a repository to land a task branch on the grant and
-task rules alone: the bot then reads no commit statuses, so a failing or
-missing CI status neither blocks nor delays the merge, and the worker is the
-one who runs the tests before pushing. It cannot be combined with
-`required_contexts` or `status_creators`. Every other rule still applies
-(live grant, open task for this repository, current base, protected paths,
-`needs-human`). The default, `checks: statuses`, is the behavior above.
-
-`needs-human` tasks require a human; the bot also honors the board's
-`protected-class` label. `protected_paths` is optional and defaults to no
-patterns; it is operator-set gate policy, and changing it is protected-class
-work. The patterns use Go's slash-separated `path.Match` syntax (including
-`*` within one path component, not recursive `**`). The bot does not derive
-patterns from the fleet's descriptive protected-class policy file.
-
-The bot fast-forwards the protected ref to the exact tested commit using
-Git compare-and-update, verifies the resulting head, then closes the task
-with `commit:<sha>` evidence. A stale parent must be rebased and pushed
-again. Waits and refusals produce a `grasp/merge-bot` commit status and a
-board comment when the task can be identified; decisions are logged and
-submission state is stored in the bridge's SQLite database. Run one bridge
-writer for an enabled repository. V1 does not build squash candidates,
-gate on Drydock verdicts, use short-lived merge grants, or queue merges.
+A push to `refs/nostr/<event-id>` that names a pull request no longer
+publishes a kind 1631 "applied" status: the push is the request, not its
+application.

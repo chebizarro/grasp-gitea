@@ -2,7 +2,6 @@ package webhook
 
 import (
 	"context"
-	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -12,91 +11,89 @@ import (
 	"path"
 	"path/filepath"
 	"regexp"
-	"slices"
 	"strings"
 	"sync"
 	"time"
 
 	"fiatjaf.com/nostr"
-	"git.sharegap.net/cascadia/cascadia-go/board"
 	"github.com/sharegap/grasp-gitea/internal/gitea"
-	"github.com/sharegap/grasp-gitea/internal/publisher"
+	"github.com/sharegap/grasp-gitea/internal/refsnostr"
 	"github.com/sharegap/grasp-gitea/internal/store"
 	"gopkg.in/yaml.v3"
 )
 
 const mergeContext = "grasp/merge-bot"
 
-// checksNone lands a branch on the grant and task rules alone, without
-// reading commit statuses. The pusher is expected to have run the tests.
-const checksNone = "none"
-
+// The pull request is the merge unit. Anyone with a Nostr key may submit one;
+// the bot decides from the signed event, the code floors below and, when the
+// repository switches it on, a model's judgment of the change. A board task,
+// a forge account and a CI result are not inputs.
 type mergeRepo struct {
-	ProtectedBranch  string   `yaml:"protected_branch"`
-	RequiredContexts []string `yaml:"required_contexts"`
-	StatusCreators   []string `yaml:"status_creators"`
-	ProtectedPaths   []string `yaml:"protected_paths"`
-	Checks           string   `yaml:"checks"`
+	ProtectedBranch string   `yaml:"protected_branch"`
+	ProtectedPaths  []string `yaml:"protected_paths"`
+	// Judgment is "on" or "off" (default). On, a change the models flag, or
+	// that they cannot be asked about, is escalated instead of merged.
+	Judgment string `yaml:"judgment"`
+	// Roadmap is a file on the protected branch given to the models as the
+	// roadmap. Default ROADMAP.md; a repository without the file has none.
+	Roadmap string `yaml:"roadmap"`
 }
 
 type mergeConfig struct {
-	BoardRelay   string               `yaml:"board_relay"`
-	BoardOwner   string               `yaml:"board_owner"`
-	GrantAuthor  string               `yaml:"grant_author"`
+	// DeciderURL and ReviewerURL are the base URLs of the decision service
+	// and of an OpenAI-compatible chat model. Both are needed by any
+	// repository with judgment on.
+	DeciderURL   string               `yaml:"decider_url"`
+	ReviewerURL  string               `yaml:"reviewer_url"`
 	Repositories map[string]mergeRepo `yaml:"repositories"`
 }
 
 type mergeForge interface {
-	ListCommitStatuses(context.Context, string, string, string) ([]gitea.CommitStatus, error)
 	CreateCommitStatus(context.Context, string, string, string, gitea.CommitStatus) error
 }
 
-// MergeBot uses the bridge's authenticated webhook and CI status delivery paths.
+// MaintainerCheck reports whether a key is the repository's owner or one of
+// its maintainers, from the signed repository announcements.
+type MaintainerCheck func(ctx context.Context, m store.Mapping, pubkey string) (bool, error)
+
+// MergeBot is the one writer of each enrolled repository's protected branch.
 type MergeBot struct {
-	mu                      sync.Mutex
-	cfg                     mergeConfig
-	owner, grantAuthor, key nostr.PubKey
-	st                      *store.SQLiteStore
-	identities              ActorIdentityLookup
-	forge                   mergeForge
-	statusAccountID         int64
-	signer                  publisher.ServerSigner
-	dir                     string
-	logger                  *slog.Logger
-	republish               func(context.Context, int64) error
+	mu         sync.Mutex
+	cfg        mergeConfig
+	st         *store.SQLiteStore
+	forge      mergeForge
+	events     refsnostr.EventFetcher
+	maintainer MaintainerCheck
+	judge      changeJudge
+	dir        string
+	logger     *slog.Logger
+	republish  func(context.Context, int64) error
 }
 
 var mergeRepoName = regexp.MustCompile(`^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$`)
 var mergeSHA = regexp.MustCompile(`^([a-f0-9]{40}|[a-f0-9]{64})$`)
 
-func NewMergeBot(ctx context.Context, configPath, dir string, st *store.SQLiteStore, identities ActorIdentityLookup, forge *gitea.Client, signer publisher.ServerSigner, logger *slog.Logger) (*MergeBot, error) {
+func NewMergeBot(ctx context.Context, configPath, dir string, st *store.SQLiteStore, forge mergeForge, events refsnostr.EventFetcher, maintainer MaintainerCheck, logger *slog.Logger) (*MergeBot, error) {
 	raw, err := os.Open(configPath)
 	if err != nil {
 		return nil, err
 	}
 	defer raw.Close()
-	b := &MergeBot{st: st, identities: identities, forge: forge, signer: signer, dir: dir, logger: logger}
+	b := &MergeBot{st: st, forge: forge, events: events, maintainer: maintainer, dir: dir, logger: logger}
 	dec := yaml.NewDecoder(raw)
+	// A v1 file names board and status settings this bot does not have.
+	// Refusing it keeps old configuration from running under new rules.
 	dec.KnownFields(true)
 	if err := dec.Decode(&b.cfg); err != nil {
 		return nil, err
 	}
-	if signer == nil || b.cfg.BoardRelay == "" || len(b.cfg.Repositories) == 0 {
-		return nil, errors.New("merge bot requires a server signer, board relay, and repositories")
+	if forge == nil || events == nil || maintainer == nil || len(b.cfg.Repositories) == 0 {
+		return nil, errors.New("merge bot requires a forge client, an event source, a maintainer check, and repositories")
 	}
-	if b.owner, err = nostr.PubKeyFromHex(b.cfg.BoardOwner); err != nil {
-		return nil, err
-	}
-	if b.grantAuthor, err = nostr.PubKeyFromHex(b.cfg.GrantAuthor); err != nil {
-		return nil, err
-	}
-	if b.key, err = nostr.PubKeyFromHex(signer.PublicKey()); err != nil {
-		return nil, err
-	}
+	judged := false
 	for name, cfg := range b.cfg.Repositories {
 		owner, repo, _ := strings.Cut(name, "/")
 		if !mergeRepoName.MatchString(name) || owner == "." || owner == ".." || repo == "." || repo == ".." ||
-			strings.HasPrefix(cfg.ProtectedBranch, "task/") ||
 			exec.CommandContext(ctx, "git", "check-ref-format", "refs/heads/"+cfg.ProtectedBranch).Run() != nil {
 			return nil, fmt.Errorf("invalid merge bot repository or protected branch: %s", name)
 		}
@@ -105,29 +102,22 @@ func NewMergeBot(ctx context.Context, configPath, dir string, st *store.SQLiteSt
 				return nil, fmt.Errorf("invalid protected path glob for %s", name)
 			}
 		}
-		for _, required := range cfg.RequiredContexts {
-			if required == "" || required == mergeContext {
-				return nil, fmt.Errorf("invalid required status context for %s", name)
-			}
-		}
-		switch cfg.Checks {
-		case "", "statuses":
-		case checksNone:
-			if len(cfg.RequiredContexts) != 0 || len(cfg.StatusCreators) != 0 {
-				return nil, fmt.Errorf("checks: none cannot be combined with required_contexts or status_creators for %s", name)
-			}
+		switch cfg.Judgment {
+		case "", "off":
+		case "on":
+			judged = true
 		default:
-			return nil, fmt.Errorf("invalid checks setting for %s: use statuses or none", name)
+			return nil, fmt.Errorf("invalid judgment setting for %s: use on or off", name)
+		}
+		if cfg.Roadmap != "" && (path.IsAbs(cfg.Roadmap) || path.Clean(cfg.Roadmap) != cfg.Roadmap || strings.HasPrefix(cfg.Roadmap, "..")) {
+			return nil, fmt.Errorf("invalid roadmap path for %s", name)
 		}
 	}
-	account, err := forge.CurrentUser(ctx)
-	if err != nil {
-		return nil, fmt.Errorf("resolve merge bot Gitea API account: %w", err)
+	if judged {
+		if b.judge, err = newModelJudge(b.cfg.DeciderURL, b.cfg.ReviewerURL); err != nil {
+			return nil, err
+		}
 	}
-	if account.ID <= 0 || strings.TrimSpace(account.Login) == "" {
-		return nil, errors.New("could not resolve merge bot Gitea API account: missing user ID or login")
-	}
-	b.statusAccountID = account.ID
 	return b, st.InitMergeAttempts(ctx)
 }
 
@@ -138,10 +128,33 @@ func (b *MergeBot) SetStatePublisher(republish func(context.Context, int64) erro
 	b.republish = republish
 }
 
-func (b *MergeBot) push(ctx context.Context, m store.Mapping, p PushPayload, raw []byte, at time.Time) error {
+// decision is what the bot concluded about one pull request revision.
+// Code is stable and safe to match on; Detail is for people.
+type decision struct {
+	Outcome string // merged, refused, escalated or contained
+	Code    string
+	Detail  string
+}
+
+func (d decision) status() gitea.CommitStatus {
+	state := map[string]string{"merged": "success", "contained": "success", "refused": "failure", "escalated": "pending"}[d.Outcome]
+	text := d.Outcome + ": " + d.Code
+	if d.Detail != "" {
+		text += " (" + d.Detail + ")"
+	}
+	if len(text) > 140 {
+		text = text[:140]
+	}
+	return gitea.CommitStatus{Context: mergeContext, State: state, Description: text}
+}
+
+// pullRequest decides a push to refs/nostr/<event-id>: the ref a signed pull
+// request (kind 1618) or its update (kind 1619) puts its tip under.
+func (b *MergeBot) pullRequest(ctx context.Context, m store.Mapping, p PushPayload, at time.Time) error {
 	repo := m.Owner + "/" + m.RepoName
-	if _, ok := b.cfg.Repositories[repo]; !ok || !strings.HasPrefix(p.Ref, "refs/heads/task/") ||
-		!mergeSHA.MatchString(p.After) || strings.Trim(p.After, "0") == "" || exec.CommandContext(ctx, "git", "check-ref-format", p.Ref).Run() != nil {
+	cfg, ok := b.cfg.Repositories[repo]
+	id, isPR := strings.CutPrefix(p.Ref, "refs/nostr/")
+	if !ok || !isPR || len(id) != 64 || !mergeSHA.MatchString(p.After) || strings.Trim(p.After, "0") == "" {
 		return nil
 	}
 	b.mu.Lock()
@@ -151,325 +164,211 @@ func (b *MergeBot) push(ctx context.Context, m store.Mapping, p PushPayload, raw
 		return err
 	}
 	for _, a := range rows {
-		if a.Ref == p.Ref && a.At == at.UnixNano() {
-			if a.State == "done" || a.State == "waiting" {
-				return nil
-			}
-			return b.evaluate(ctx, a, p)
+		if a.Ref == p.Ref && a.State == "done" {
+			return nil
 		}
 	}
-	a := store.MergeAttempt{Repo: repo, Ref: p.Ref, SHA: p.After, Push: raw, At: at.UnixNano()}
-	return b.evaluate(ctx, a, p)
-}
+	a := store.MergeAttempt{Repo: repo, Ref: p.Ref, SHA: p.After, At: at.UnixNano()}
 
-// CreateCommitStatus wakes waiting submissions only after the existing CI sink
-// has persisted a status at Gitea. The bot's own statuses use the bare client.
-func (b *MergeBot) CreateCommitStatus(ctx context.Context, owner, repo, sha string, status gitea.CommitStatus) error {
-	if err := b.forge.CreateCommitStatus(ctx, owner, repo, sha, status); err != nil {
-		return err
+	event, err := b.events.FetchEvent(ctx, id)
+	if err != nil || event == nil {
+		// The push can arrive before the event reaches the relays. The
+		// delivery is retried; nothing is decided on a guess.
+		b.logger.Warn("merge bot: pull request event not available yet", "repo", repo, "event", id)
+		return errors.Join(fmt.Errorf("pull request event %s not available", id), err)
 	}
-	return b.StatusArrived(ctx, owner+"/"+repo, sha)
-}
+	a.Push, _ = json.Marshal(event)
 
-func (b *MergeBot) StatusArrived(ctx context.Context, repo, sha string) error {
-	if _, ok := b.cfg.Repositories[repo]; !ok {
-		return nil
-	}
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	rows, err := b.st.MergeAttempts(ctx, repo, sha)
+	d, err := b.decide(ctx, m, cfg, repo, *event, id, p.After)
 	if err != nil {
+		owner, name, _ := strings.Cut(repo, "/")
+		return errors.Join(err, b.forge.CreateCommitStatus(ctx, owner, name, p.After,
+			gitea.CommitStatus{Context: mergeContext, State: "error", Description: "Merge bot could not decide; it will retry"}))
+	}
+	b.logger.Info("merge bot decision", "repo", repo, "event", id, "author", event.PubKey.Hex(), "commit", p.After,
+		"outcome", d.Outcome, "code", d.Code, "detail", d.Detail)
+	owner, name, _ := strings.Cut(repo, "/")
+	if err := b.forge.CreateCommitStatus(ctx, owner, name, p.After, d.status()); err != nil {
+		// A landed merge is not repeated: the next delivery finds the tip
+		// contained and writes the status then.
 		return err
 	}
-	for _, a := range rows {
-		if a.State == "done" {
-			continue
-		}
-		var p PushPayload
-		if err := json.Unmarshal(a.Push, &p); err != nil {
-			return err
-		}
-		if err := b.evaluate(ctx, a, p); err != nil {
-			return err
-		}
+	a.State = "done"
+	if err := b.st.PutMergeAttempt(ctx, a); err != nil {
+		return err
+	}
+	if d.Outcome == "merged" && b.republish != nil {
+		return b.republish(ctx, m.GiteaRepoID)
 	}
 	return nil
 }
 
-func (b *MergeBot) evaluate(ctx context.Context, a store.MergeAttempt, p PushPayload) error {
-	cfg := b.cfg.Repositories[a.Repo]
-	owner, repo, _ := strings.Cut(a.Repo, "/")
+func (b *MergeBot) decide(ctx context.Context, m store.Mapping, cfg mergeRepo, repo string, event nostr.Event, id, tip string) (decision, error) {
 	git := func(args ...string) (string, error) {
-		out, err := exec.CommandContext(ctx, "git", append([]string{"--git-dir", filepath.Join(b.dir, a.Repo+".git")}, args...)...).Output()
+		out, err := exec.CommandContext(ctx, "git", append([]string{"--git-dir", filepath.Join(b.dir, repo+".git")}, args...)...).Output()
 		return strings.TrimSpace(string(out)), err
 	}
+	missing := func(err error) bool {
+		var exit *exec.ExitError
+		return errors.As(err, &exit) && exit.ExitCode() == 1
+	}
+
+	// 1. The submission is what it claims to be.
+	if reason := invalidSubmission(event, id, repoAddr(m), tip); reason != "" {
+		return decision{"refused", "invalid_submission", reason}, nil
+	}
+	if kind, err := git("cat-file", "-t", tip); err != nil || kind != "commit" {
+		return decision{"refused", "invalid_submission", "tip is not a commit in this repository"}, nil
+	}
+
+	// 2. Nothing to do, or not based on the protected branch as it is now.
 	ref := "refs/heads/" + cfg.ProtectedBranch
-	stamp := nostr.Timestamp(time.Unix(0, a.At).Unix())
-	boardRef := ""
-	var relay *nostr.Relay
-	record := func(state, reason string) error {
-		b.logger.Info("merge bot decision", "repo", a.Repo, "ref", a.Ref, "commit", a.SHA, "state", state, "reason", reason)
-		if a.State == "waiting" && state == "pending" {
-			return nil
-		}
-		statusErr := b.forge.CreateCommitStatus(ctx, owner, repo, a.SHA, gitea.CommitStatus{Context: mergeContext, State: state, Description: reason})
-		var commentErr error
-		if boardRef != "" && relay != nil {
-			event, err := board.NewComment(stamp, boardRef, "Merge bot ("+a.SHA+"): "+reason)
-			if err == nil {
-				err = b.publish(ctx, relay, event)
-			}
-			commentErr = err
-		}
-		if err := errors.Join(statusErr, commentErr); err != nil {
-			return err
-		}
-		a.State = "done"
-		if state == "pending" {
-			a.State = "waiting"
-		}
-		return b.st.PutMergeAttempt(ctx, a)
-	}
-	refuse := func(reason string) error { return record("failure", reason) }
-	boardError := func(err error) error {
-		b.logger.Warn("merge bot board unavailable", "repo", a.Repo, "commit", a.SHA)
-		return errors.Join(err, b.forge.CreateCommitStatus(ctx, owner, repo, a.SHA, gitea.CommitStatus{Context: mergeContext, State: "error", Description: "Board read or close unavailable"}))
-	}
-
-	if a.State == "prepared" || a.State == "landed" {
-		head, err := git("show-ref", "--verify", "--hash", ref)
-		if err != nil {
-			return err
-		}
-		if a.State == "landed" || head == a.SHA {
-			if a.State != "landed" {
-				a.State = "landed"
-				if err := b.st.PutMergeAttempt(ctx, a); err != nil {
-					return err
-				}
-			}
-			relay, err = b.connect(ctx)
-			if err != nil {
-				return boardError(err)
-			}
-			defer relay.Close()
-			return b.closeAttempt(ctx, a, relay)
-		}
-	}
-
-	relay, err := b.connect(ctx)
-	if err != nil {
-		return boardError(err)
-	}
-	defer relay.Close()
-	boardRef, view, members, err := b.readTask(ctx, relay, strings.TrimPrefix(a.Ref, "refs/heads/task/"), a.Repo)
-	if err != nil {
-		return boardError(err)
-	}
-	if trustedStatusCreator(p.Pusher.ID, p.Pusher.Login, b.statusAccountID, cfg.StatusCreators) {
-		return refuse("Trusted Gitea status writers may not land their own pushes")
-	}
-	actor := ""
-	if view != nil && p.Pusher.ID != 0 {
-		link, err := b.identities.GetIdentityLinkByGiteaUserID(ctx, p.Pusher.ID)
-		if err != nil && !errors.Is(err, sql.ErrNoRows) {
-			return err
-		}
-		actor = link.Pubkey
-	}
-	if reason := mergeTaskRefusal(view, actor, nostr.Now()); reason != "" {
-		return refuse(reason)
-	}
-	if b.key != b.owner && len(members[b.key]) == 0 {
-		return refuse("Bridge signer needs a board role to close tasks")
-	}
-	marker, err := git("config", "--local", "--get", "grasp.mergeBotProtectedRef")
-	if err != nil || marker != ref {
-		return refuse("Protected branch hook is not configured for the bot")
-	}
-	if tip, err := git("show-ref", "--verify", "--hash", a.Ref); err != nil || tip != a.SHA {
-		return refuse("Task branch no longer points at this commit")
-	}
 	old, err := git("show-ref", "--verify", "--hash", ref)
 	if err != nil {
-		return refuse("Protected branch head is unavailable")
+		return decision{}, fmt.Errorf("protected branch head unavailable: %w", err)
 	}
-	if old == a.SHA {
-		return refuse("Candidate already matches the protected branch")
+	if _, err := git("merge-base", "--is-ancestor", tip, old); err == nil {
+		return decision{"contained", "already_contained", ""}, nil
+	} else if !missing(err) {
+		return decision{}, err
 	}
-	if kind, err := git("cat-file", "-t", a.SHA); err != nil || kind != "commit" {
-		return refuse("Candidate is not a commit")
-	}
-	if _, err := git("merge-base", "--is-ancestor", old, a.SHA); err != nil {
-		var exit *exec.ExitError
-		if errors.As(err, &exit) && exit.ExitCode() == 1 {
-			return refuse("Stale parent: rebase onto the protected branch and push again")
+	if _, err := git("merge-base", "--is-ancestor", old, tip); err != nil {
+		if missing(err) {
+			return decision{"refused", "stale_base", "rebase onto " + cfg.ProtectedBranch + " and update the pull request"}, nil
 		}
-		return err
-	}
-	if len(cfg.ProtectedPaths) != 0 {
-		// Inspect every newly reachable commit, not just the final tree:
-		// changing a protected file then reverting it still lands that history.
-		// A NUL delimiter and disabled rename detection preserve both paths.
-		out, err := exec.CommandContext(ctx, "git", "--git-dir", filepath.Join(b.dir, a.Repo+".git"),
-			"log", "--format=", "--diff-merges=first-parent", "--name-only", "--no-renames", "-z", old+".."+a.SHA, "--").Output()
-		if err != nil {
-			return err
-		}
-		for _, file := range strings.Split(string(out), "\x00") {
-			if file == "" {
-				continue
-			}
-			for _, pattern := range cfg.ProtectedPaths {
-				if matched, _ := path.Match(pattern, file); matched {
-					return refuse("Protected path requires a reviewer or the operator")
-				}
-			}
-		}
-	}
-	if cfg.Checks != checksNone {
-		statuses, err := b.forge.ListCommitStatuses(ctx, owner, repo, a.SHA)
-		if err != nil {
-			return err
-		}
-		state, reason := mergeGate(statuses, cfg.RequiredContexts, b.statusAccountID, cfg.StatusCreators)
-		if state != "success" {
-			return record(state, reason)
-		}
-	}
-	if view.Expires <= nostr.Timestamp(time.Now().Unix()) {
-		return refuse("Board grant expired before landing")
+		return decision{}, err
 	}
 
-	event, err := board.NewStatus(nostr.Timestamp(time.Now().Unix()), nostr.KindStatusClosed, boardRef,
-		"Merged by the bridge", nostr.Tag{"t", "commit:" + a.SHA})
+	// 3. Code floors over everything the pull request adds.
+	diff, err := exec.CommandContext(ctx, "git", "--git-dir", filepath.Join(b.dir, repo+".git"),
+		"log", "--format=", "--diff-merges=first-parent", "--no-renames", "--no-color", "-p", "--unified=3", old+".."+tip, "--").Output()
 	if err != nil {
-		return err
+		return decision{}, err
 	}
-	if err = b.signer.SignEvent(ctx, &event); err != nil {
-		// Every check has passed and nothing has landed. Without this the
-		// only trace is the webhook queue retrying: no decision line, no
-		// status, no stored attempt. A signer whose policy lacks the close
-		// kind ends here.
-		b.logger.Warn("merge bot could not sign the task close; nothing landed", "repo", a.Repo, "ref", a.Ref, "commit", a.SHA, "error", err)
-		return errors.Join(fmt.Errorf("sign the board close for %s: %w", a.SHA, err),
-			b.forge.CreateCommitStatus(ctx, owner, repo, a.SHA, gitea.CommitStatus{Context: mergeContext, State: "error", Description: "Bridge signer refused to sign the task close"}))
+	if file := secretIn(string(diff)); file != "" {
+		return decision{"refused", "secret_found", file}, nil
 	}
-	a.Close, err = json.Marshal(event)
+	// Every newly reachable commit counts, not the final tree: a protected
+	// file changed and then reverted still lands that history.
+	names, err := exec.CommandContext(ctx, "git", "--git-dir", filepath.Join(b.dir, repo+".git"),
+		"log", "--format=", "--diff-merges=first-parent", "--name-only", "--no-renames", "-z", old+".."+tip, "--").Output()
 	if err != nil {
-		return err
+		return decision{}, err
 	}
-	a.State = "prepared"
-	if err = b.st.PutMergeAttempt(ctx, a); err != nil {
-		return err
+	for _, file := range strings.Split(string(names), "\x00") {
+		for _, pattern := range cfg.ProtectedPaths {
+			if matched, _ := path.Match(pattern, file); file != "" && matched {
+				return decision{"escalated", "protected_path", file}, nil
+			}
+		}
 	}
 
-	if view.Expires <= nostr.Now() {
-		return refuse("Board grant expired before landing")
+	// 4. Who signed. Submitting is open; merging without a second look is
+	// for the repository's own maintainers, service accounts included.
+	trusted, err := b.maintainer(ctx, m, event.PubKey.Hex())
+	if err != nil {
+		return decision{}, fmt.Errorf("maintainers unavailable: %w", err)
+	}
+	if !trusted {
+		return decision{"escalated", "not_maintainer", ""}, nil
 	}
 
-	// Verify the submission ref and compare-and-update the protected ref in
-	// one Git transaction. Neither an intervening push nor a stale head wins.
-	cmd := exec.CommandContext(ctx, "git", "--git-dir", filepath.Join(b.dir, a.Repo+".git"), "update-ref", "--no-deref", "--stdin")
-	cmd.Stdin = strings.NewReader("verify " + a.Ref + " " + a.SHA + "\nupdate " + ref + " " + a.SHA + " " + old + "\n")
-	if err = cmd.Run(); err != nil {
-		head, headErr := git("show-ref", "--verify", "--hash", ref)
-		tip, tipErr := git("show-ref", "--verify", "--hash", a.Ref)
-		if headErr == nil && head != old {
-			return refuse("Protected branch changed: rebase and push again")
+	// 5. Judgment, when switched on. It can stop a merge; it cannot undo a
+	// refusal above, and silence from a model is not a pass.
+	if cfg.Judgment == "on" {
+		roadmapFile := cfg.Roadmap
+		if roadmapFile == "" {
+			roadmapFile = "ROADMAP.md"
 		}
-		if tipErr != nil || tip != a.SHA {
-			return refuse("Task branch changed before landing")
+		roadmap, _ := git("show", old+":"+roadmapFile)
+		verdict, err := b.judge.Review(ctx, change{Title: prTitle(event), Body: event.Content, Diff: string(diff), Roadmap: roadmap})
+		b.logger.Info("merge bot judgment", "repo", repo, "event", id, "commit", tip, "answers", verdict.Record, "error", err)
+		if err != nil {
+			return decision{"escalated", "judgment_unavailable", ""}, nil
 		}
-		return err
+		if verdict.Hold != "" {
+			return decision{"escalated", "judgment_hold", verdict.Hold}, nil
+		}
 	}
-	head, err := git("show-ref", "--verify", "--hash", ref)
-	if err != nil || head != a.SHA {
-		return errors.New("could not verify protected branch after update")
+
+	// 6. Land. The pre-receive hook must be fencing this branch, or the
+	// bot would not be its only writer.
+	if marker, err := git("config", "--local", "--get", "grasp.mergeBotProtectedRef"); err != nil || marker != ref {
+		return decision{}, errors.New("protected branch hook is not configured for the bot")
 	}
-	a.State = "landed"
-	if err := b.st.PutMergeAttempt(ctx, a); err != nil {
-		return err
+	// Verify the pull request ref and compare-and-update the
+	// protected ref in one Git transaction, so neither a moved tip nor a
+	// moved head wins.
+	cmd := exec.CommandContext(ctx, "git", "--git-dir", filepath.Join(b.dir, repo+".git"), "update-ref", "--no-deref", "--stdin")
+	cmd.Stdin = strings.NewReader("verify refs/nostr/" + id + " " + tip + "\nupdate " + ref + " " + tip + " " + old + "\n")
+	if err := cmd.Run(); err != nil {
+		if head, headErr := git("show-ref", "--verify", "--hash", ref); headErr == nil && head != old {
+			return decision{"refused", "stale_base", "the protected branch moved; update the pull request"}, nil
+		}
+		if now, tipErr := git("show-ref", "--verify", "--hash", "refs/nostr/"+id); tipErr != nil || now != tip {
+			return decision{"refused", "superseded", "the pull request changed before landing"}, nil
+		}
+		return decision{}, err
 	}
-	return b.closeAttempt(ctx, a, relay)
+	if head, err := git("show-ref", "--verify", "--hash", ref); err != nil || head != tip {
+		return decision{}, errors.New("could not verify the protected branch after update")
+	}
+	return decision{"merged", "merged", cfg.ProtectedBranch}, nil
 }
 
-func (b *MergeBot) closeAttempt(ctx context.Context, a store.MergeAttempt, r *nostr.Relay) error {
-	var event nostr.Event
-	if err := json.Unmarshal(a.Close, &event); err != nil {
-		return err
-	}
-	if err := r.Publish(ctx, event); err != nil {
-		return err
-	}
-	owner, repo, _ := strings.Cut(a.Repo, "/")
-	if err := b.forge.CreateCommitStatus(ctx, owner, repo, a.SHA, gitea.CommitStatus{Context: mergeContext, State: "success", Description: "Merged and task closed"}); err != nil {
-		return err
-	}
-	if b.republish != nil {
-		var p PushPayload
-		if err := json.Unmarshal(a.Push, &p); err != nil {
-			return err
-		}
-		if err := b.republish(ctx, p.Repository.ID); err != nil {
-			return err
-		}
-	}
-	b.logger.Info("merge bot decision", "repo", a.Repo, "ref", a.Ref, "commit", a.SHA, "state", "merged")
-	a.State = "done"
-	return b.st.PutMergeAttempt(ctx, a)
-}
-
-func mergeTaskRefusal(view *board.TaskView, actor string, now nostr.Timestamp) string {
+// invalidSubmission checks the signed event against the push it arrived with.
+func invalidSubmission(event nostr.Event, id, repoAddress, tip string) string {
 	switch {
-	case view == nil:
-		return "No unambiguous task for this repository"
-	case actor == "":
-		return "Pusher has no linked Nostr identity"
-	case view.Status != nostr.KindStatusOpen:
-		return "Task is not open"
-	case view.Holder != actor || view.Expires <= now:
-		return "Pusher does not hold the live board grant"
-	case slices.Contains(view.Labels, "needs-human") || slices.Contains(view.Labels, "protected-class"):
-		return "Protected task requires a reviewer or the operator"
-	default:
-		return ""
+	case event.ID.Hex() != id || !event.CheckID() || !event.VerifySignature():
+		return "event id or signature does not verify"
+	case event.Kind != nostr.KindGitPullRequest && event.Kind != nostr.KindGitPullRequestUpdate:
+		return "not a pull request or pull request update"
 	}
-}
-
-func trustedStatusCreator(id int64, login string, bridgeID int64, logins []string) bool {
-	return id > 0 && (id == bridgeID || login != "" && slices.ContainsFunc(logins, func(trusted string) bool {
-		return strings.EqualFold(trusted, login)
-	}))
-}
-
-func mergeGate(statuses []gitea.CommitStatus, required []string, bridgeID int64, logins []string) (string, string) {
-	latest := make(map[string]string)
-	for _, s := range statuses {
-		if s.Context == mergeContext || s.Creator == nil || !trustedStatusCreator(s.Creator.ID, s.Creator.Login, bridgeID, logins) {
+	var tips, repos int
+	for _, tag := range event.Tags {
+		if len(tag) < 2 {
 			continue
 		}
-		if _, ok := latest[s.Context]; !ok {
-			latest[s.Context] = s.State
+		switch tag[0] {
+		case "c":
+			tips++
+			if tag[1] != tip {
+				return "the event names a different tip"
+			}
+		case "a":
+			if tag[1] == repoAddress {
+				repos++
+			}
 		}
 	}
-	if len(required) == 0 {
-		for name := range latest {
-			required = append(required, name)
+	if tips != 1 || repos != 1 {
+		return "the event must name one tip and this repository"
+	}
+	return ""
+}
+
+func prTitle(event nostr.Event) string {
+	for _, tag := range event.Tags {
+		if len(tag) >= 2 && tag[0] == "subject" {
+			return tag[1]
 		}
 	}
-	wait := len(required) == 0
-	for _, name := range required {
-		switch latest[name] {
-		case "success":
-		case "", "pending":
-			wait = true
-		default:
-			return "failure", "A required commit status did not succeed"
+	return ""
+}
+
+// secretPatterns are credentials that must never enter history. This is a
+// floor, not a scanner: it catches the forms this fleet has leaked before.
+var secretPatterns = regexp.MustCompile(`nsec1[02-9ac-hj-np-z]{58}|bunker://[0-9a-f]{64}\?|-----BEGIN [A-Z ]*PRIVATE KEY-----|grasp_v1_[A-Za-z0-9_-]{16,}|AKIA[0-9A-Z]{16}|gh[pousr]_[A-Za-z0-9]{36}`)
+
+// secretIn returns the file whose added lines carry a credential, or "".
+func secretIn(diff string) string {
+	file := ""
+	for _, line := range strings.Split(diff, "\n") {
+		if rest, ok := strings.CutPrefix(line, "+++ b/"); ok {
+			file = rest
+		} else if strings.HasPrefix(line, "+") && secretPatterns.MatchString(line) {
+			return file
 		}
 	}
-	if wait {
-		return "pending", "Waiting for required commit statuses"
-	}
-	return "success", "Required commit statuses succeeded"
+	return ""
 }

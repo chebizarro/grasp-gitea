@@ -636,13 +636,12 @@ func main() {
 			os.Exit(1)
 		}
 		mergeBot, err = webhook.NewMergeBot(ctx, os.Getenv("MERGE_BOT_CONFIG"), cfg.GiteaRepositoriesDir,
-			st, sharedStore, giteaClient, serverSigner, logger)
+			st, giteaClient, publisherSvc, proactiveSyncSvc.IsWorkflowAuthorAuthorized, logger)
 		if err != nil {
 			logger.Error("invalid merge bot configuration", "error", err)
 			os.Exit(1)
 		}
 		mergeBot.SetStatePublisher(publisherSvc.RepublishForGiteaRepo)
-		statusWriter = mergeBot
 	}
 	statusSink := loom.NewDurableStatusSink(st, statusWriter, cfg.LoomJobTTL, cfg.LoomMaxJobs, logger)
 	go statusSink.Run(ctx)

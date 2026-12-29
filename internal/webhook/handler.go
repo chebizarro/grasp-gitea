@@ -194,21 +194,6 @@ func (h *Handler) handleWebhookEvent(ctx context.Context, eventType string, body
 	switch eventType {
 	case "push":
 		return h.handlePush(ctx, body)
-	case "status":
-		if h.mergeBot != nil {
-			var p struct {
-				SHA        string     `json:"sha"`
-				Context    string     `json:"context"`
-				Repository Repository `json:"repository"`
-			}
-			if err := json.Unmarshal(body, &p); err != nil {
-				return err
-			}
-			if p.Context != mergeContext {
-				return h.mergeBot.StatusArrived(ctx, p.Repository.FullName, p.SHA)
-			}
-		}
-		return nil
 	case "create":
 		return h.handleCreate(ctx, body)
 	case "delete":
@@ -360,7 +345,7 @@ func (h *Handler) handlePush(ctx context.Context, body []byte) (retErr error) {
 	}
 
 	if h.mergeBot != nil {
-		if err := h.mergeBot.push(ctx, mapping, p, body, h.deliveryCreatedAt); err != nil {
+		if err := h.mergeBot.pullRequest(ctx, mapping, p, h.deliveryCreatedAt); err != nil {
 			return err
 		}
 	}
@@ -1020,6 +1005,12 @@ func (h *Handler) handlePatchPush(ctx context.Context, eventID string, p PushPay
 		}); err != nil {
 			return fmt.Errorf("record pending refs/nostr ref: %w", err)
 		}
+	}
+
+	// A pull request's tip under refs/nostr is the request, not its
+	// application. Only a patch push is evidence that something was applied.
+	if fetched != nil && (fetched.Kind == nostr.KindGitPullRequest || fetched.Kind == nostr.KindGitPullRequestUpdate) {
+		return nil
 	}
 
 	if h.pub == nil && !h.actorSigningEnabled() {
