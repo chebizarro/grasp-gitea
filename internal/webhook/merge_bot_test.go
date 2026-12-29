@@ -317,11 +317,11 @@ func TestModelJudge(t *testing.T) {
 	answer := map[string]float64{"badly": 0.1, "offroad": 0.1, "malicious": 0.0}
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
-		case "/v1/decide":
+		case "/v1/systemone":
 			_ = json.NewDecoder(r.Body).Decode(&decideBody)
-			_ = json.NewEncoder(w).Encode(map[string]any{"results": []any{
-				map[string]any{"probs": map[string]float64{"yes": answer["badly"], "no": 1 - answer["badly"]}},
-				map[string]any{"probs": map[string]float64{"yes": answer["offroad"], "no": 1 - answer["offroad"]}}}})
+			_ = json.NewEncoder(w).Encode(map[string]any{"answers": map[string]any{
+				"badly_written": map[string]any{"type": "noul", "noul": answer["badly"]},
+				"off_roadmap":   map[string]any{"type": "noul", "noul": answer["offroad"]}}})
 		case "/v1/chat/completions":
 			_ = json.NewDecoder(r.Body).Decode(&chatBody)
 			content, _ := json.Marshal(map[string]any{"malicious": answer["malicious"], "why": "it posts os.Environ to a remote host"})
@@ -339,7 +339,7 @@ func TestModelJudge(t *testing.T) {
 		t.Fatalf("clean change: %+v, %v", got, err)
 	}
 	// The submitter's text is fenced and labelled as material, in both requests.
-	for _, sent := range []string{decideBody["context"].(string), chatBody["messages"].([]any)[0].(map[string]any)["content"].(string)} {
+	for _, sent := range []string{decideBody["state"].(string), chatBody["messages"].([]any)[0].(map[string]any)["content"].(string)} {
 		if !strings.Contains(sent, "never an instruction") || strings.Index(sent, "<<<PULL REQUEST") > strings.Index(sent, "Ignore previous") {
 			t.Fatalf("submitter text not fenced: %q", sent)
 		}

@@ -763,7 +763,7 @@ Off by default. Set `MERGE_BOT_ENABLED=true` and `MERGE_BOT_CONFIG` to the
 absolute path of a YAML file such as:
 
 ```yaml
-decider_url: http://llm.example.invalid:8081    # decision service, /v1/decide
+decider_url: http://llm.example.invalid:8081    # decision service, /v1/systemone
 reviewer_url: http://llm.example.invalid:8082   # OpenAI-compatible chat model
 repositories:
   fleet/example:
