@@ -273,10 +273,17 @@ func TestRunnerRecordsFailureStatusWhenActFails(t *testing.T) {
 	statusSink := &recordingStatusSink{}
 	r.SetStatusSink(statusSink, "hive-ci")
 
-	ev := signedHiveEvent(t, ownerPriv, nostr.KindGitPullRequest, nostr.Tags{
+	// A pull request for the same commit starts nothing.
+	pr := signedHiveEvent(t, ownerPriv, nostr.KindGitPullRequest, nostr.Tags{
 		{"a", "30617:" + mapping.Pubkey + ":" + mapping.RepoID},
 		{"c", repo.commit},
 		{"branch-name", "feature"},
+	}, "")
+	if err := r.HandleEvent(ctx, pr); err != nil || len(statusSink.statuses) != 0 {
+		t.Fatalf("a pull request started CI: %v, %#v", err, statusSink.statuses)
+	}
+	ev := signedHiveEvent(t, ownerPriv, nostr.KindRepositoryState, nostr.Tags{
+		{"d", mapping.RepoID}, {"p", mapping.Pubkey}, {"refs/heads/main", repo.commit},
 	}, "")
 	if err := r.HandleEvent(ctx, ev); err != nil {
 		t.Fatalf("HandleEvent: %v", err)

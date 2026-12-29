@@ -261,9 +261,12 @@ func (r *Runner) handleEvent(ctx context.Context, ev *nostr.Event, coordinate *n
 		return nil
 	}
 	ctx = telemetry.ContextWithTraceTags(ctx, tagValue(ev.Tags, "traceparent"), tagValue(ev.Tags, "tracestate"))
-	switch ev.Kind {
-	case nostr.KindRepositoryState, nostr.KindPatch, nostr.KindGitPullRequest, nostr.KindGitPullRequestUpdate:
-	default:
+	// CI never runs on a pull request or a patch. A merge does not wait for
+	// it, and a pull request is merged within seconds, so a run started for
+	// the pull request only competes with the run its merge starts for the
+	// same commit. The repository state a push or a merge publishes is the
+	// one trigger.
+	if ev.Kind != nostr.KindRepositoryState {
 		return nil
 	}
 	var mapping store.Mapping
@@ -280,38 +283,25 @@ func (r *Runner) handleEvent(ctx context.Context, ev *nostr.Event, coordinate *n
 			return fmt.Errorf("HiveCI mapping does not match admitted repository %s", coordinate)
 		}
 	} else {
-		if ev.Kind == nostr.KindRepositoryState {
-			repoID := ev.Tags.GetD()
-			if repoID == "" {
-				return nil
-			}
-			mapping, ok, err = r.mappingForState(ctx, ev, repoID)
-		} else {
-			mapping, ok, err = r.mappingForAddress(ctx, ev)
+		repoID := ev.Tags.GetD()
+		if repoID == "" {
+			return nil
 		}
+		mapping, ok, err = r.mappingForState(ctx, ev, repoID)
 		if err != nil || !ok {
 			return err
 		}
 	}
-	if ev.Kind == nostr.KindRepositoryState {
-		tips, err := r.changedTips(ctx, mapping, ev)
-		if err != nil {
+	tips, err := r.changedTips(ctx, mapping, ev)
+	if err != nil {
+		return err
+	}
+	for _, tip := range tips {
+		if err := r.runForCommit(ctx, mapping, ev, "push", tip.Branch, tip.Commit); err != nil {
 			return err
 		}
-		for _, tip := range tips {
-			if err := r.runForCommit(ctx, mapping, ev, "push", tip.Branch, tip.Commit); err != nil {
-				return err
-			}
-		}
-		return nil
 	}
-	commit := strings.TrimSpace(tagValue(ev.Tags, "c"))
-	if !validCommitSHA.MatchString(commit) {
-		r.logger.Debug("HiveCI: PR event has no usable c commit", "event", ev.ID.Hex(), "kind", ev.Kind)
-		return nil
-	}
-	branch := firstNonEmpty(tagValue(ev.Tags, "branch-name"), tagValue(ev.Tags, "branch"), "pr")
-	return r.runForCommit(ctx, mapping, ev, "pull_request", branch, commit)
+	return nil
 }
 
 func (r *Runner) runForCommit(ctx context.Context, mapping store.Mapping, ev *nostr.Event, trigger, branch, commit string) error {
@@ -489,21 +479,6 @@ func (r *Runner) mappingForState(ctx context.Context, ev *nostr.Event, repoID st
 		}
 	}
 	return store.Mapping{}, false, nil
-}
-
-func (r *Runner) mappingForAddress(ctx context.Context, ev *nostr.Event) (store.Mapping, bool, error) {
-	coord, err := nostrauthz.ParseRepositoryCoordinate(tagValue(ev.Tags, "a"))
-	if err != nil {
-		return store.Mapping{}, false, nil
-	}
-	mapping, err := r.store.GetProvisionedMappingByRepoAddr(ctx, coord.OwnerPubkey, coord.RepoID)
-	if err == sql.ErrNoRows {
-		return store.Mapping{}, false, nil
-	}
-	if err != nil {
-		return store.Mapping{}, false, err
-	}
-	return mapping, true, nil
 }
 
 func (r *Runner) isRepoCIAllowed(mapping store.Mapping) bool {
