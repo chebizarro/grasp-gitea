@@ -1,4 +1,4 @@
-From bfb42f6038679bb7e25c73a16cac31f30ba7ec12 Mon Sep 17 00:00:00 2001
+From ce1b177778befd143153e7a634ee217dd8fd63c7 Mon Sep 17 00:00:00 2001
 From: Biz <chebizarro@gmail.com>
 Date: Sat, 5 Dec 2026 09:38:36 -0800
 Subject: [PATCH] khatru: fix data race between broadcasts and listener changes
@@ -40,7 +40,7 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  create mode 100644 khatru/listener_race_test.go
 
 diff --git a/khatru/listener.go b/khatru/listener.go
-index dac68fa..f306546 100644
+index fa02dee..9356316 100644
 --- a/khatru/listener.go
 +++ b/khatru/listener.go
 @@ -4,7 +4,7 @@ import (
