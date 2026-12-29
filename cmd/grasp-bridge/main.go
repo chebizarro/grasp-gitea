@@ -642,6 +642,14 @@ func main() {
 			os.Exit(1)
 		}
 		mergeBot.SetStatePublisher(publisherSvc.RepublishForGiteaRepo)
+		proactiveSyncSvc.SetPRAdmitted(func(c nostrauthz.RepositoryCoordinate, ev nostr.Event, tip string) {
+			m, err := st.GetProvisionedMappingByRepoAddr(ctx, c.OwnerPubkey, c.RepoID)
+			if err != nil {
+				logger.Error("merge bot: admitted pull request has no repository mapping", "event", ev.ID.Hex(), "error", err)
+				return
+			}
+			mergeBot.PullRequestAdmitted(m, ev, tip)
+		})
 	}
 	statusSink := loom.NewDurableStatusSink(st, statusWriter, cfg.LoomJobTTL, cfg.LoomMaxJobs, logger)
 	go statusSink.Run(ctx)

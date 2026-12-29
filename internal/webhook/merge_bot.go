@@ -68,6 +68,17 @@ type MergeBot struct {
 	dir        string
 	logger     *slog.Logger
 	republish  func(context.Context, int64) error
+	admitted   chan admittedPR
+	queued     map[string]bool
+	queueMu    sync.Mutex
+}
+
+// admittedPR is a pull request the bridge has admitted: its signed event is
+// accepted and its tip is in the repository under refs/nostr/<event-id>.
+type admittedPR struct {
+	m     store.Mapping
+	event nostr.Event
+	tip   string
 }
 
 var mergeRepoName = regexp.MustCompile(`^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$`)
@@ -79,7 +90,8 @@ func NewMergeBot(ctx context.Context, configPath, dir string, st *store.SQLiteSt
 		return nil, err
 	}
 	defer raw.Close()
-	b := &MergeBot{st: st, forge: forge, events: events, maintainer: maintainer, dir: dir, logger: logger}
+	b := &MergeBot{st: st, forge: forge, events: events, maintainer: maintainer, dir: dir, logger: logger,
+		admitted: make(chan admittedPR, 256), queued: map[string]bool{}}
 	dec := yaml.NewDecoder(raw)
 	// A v1 file names board and status settings this bot does not have.
 	// Refusing it keeps old configuration from running under new rules.
@@ -118,7 +130,55 @@ func NewMergeBot(ctx context.Context, configPath, dir string, st *store.SQLiteSt
 			return nil, err
 		}
 	}
-	return b, st.InitMergeAttempts(ctx)
+	if err := st.InitMergeAttempts(ctx); err != nil {
+		return nil, err
+	}
+	go b.run(ctx)
+	return b, nil
+}
+
+// PullRequestAdmitted is how the bot hears of a pull request: the bridge
+// calls it when it has admitted the signed event and holds its tip, whether
+// the commits came by push or were fetched for an event seen on a relay.
+// Gitea sends no webhook for refs/nostr, so the webhook cannot be the only
+// way in. The call never blocks; the decision is made by the bot's worker.
+// Admission can repeat for the same revision, which is also the retry.
+func (b *MergeBot) PullRequestAdmitted(m store.Mapping, event nostr.Event, tip string) {
+	if b == nil {
+		return
+	}
+	if _, ok := b.cfg.Repositories[m.Owner+"/"+m.RepoName]; !ok {
+		return
+	}
+	id := event.ID.Hex()
+	b.queueMu.Lock()
+	defer b.queueMu.Unlock()
+	if b.queued[id] {
+		return
+	}
+	select {
+	case b.admitted <- admittedPR{m, event, tip}:
+		b.queued[id] = true
+	default:
+		b.logger.Error("merge bot: queue full, pull request not decided now", "repo", m.Owner+"/"+m.RepoName, "event", id)
+	}
+}
+
+func (b *MergeBot) run(ctx context.Context) {
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case pr := <-b.admitted:
+			id := pr.event.ID.Hex()
+			if err := b.admit(ctx, pr.m, &pr.event, id, pr.tip, time.Now()); err != nil && ctx.Err() == nil {
+				b.logger.Error("merge bot: admitted pull request not decided", "repo", pr.m.Owner+"/"+pr.m.RepoName, "event", id, "error", err)
+			}
+			b.queueMu.Lock()
+			delete(b.queued, id)
+			b.queueMu.Unlock()
+		}
+	}
 }
 
 func (h *Handler) SetMergeBot(b *MergeBot) { h.mergeBot = b }
@@ -151,44 +211,56 @@ func (d decision) status() gitea.CommitStatus {
 // pullRequest decides a push to refs/nostr/<event-id>: the ref a signed pull
 // request (kind 1618) or its update (kind 1619) puts its tip under.
 func (b *MergeBot) pullRequest(ctx context.Context, m store.Mapping, p PushPayload, at time.Time) error {
-	repo := m.Owner + "/" + m.RepoName
-	cfg, ok := b.cfg.Repositories[repo]
 	id, isPR := strings.CutPrefix(p.Ref, "refs/nostr/")
-	if !ok || !isPR || len(id) != 64 || !mergeSHA.MatchString(p.After) || strings.Trim(p.After, "0") == "" {
+	if !isPR {
 		return nil
 	}
+	return b.admit(ctx, m, nil, id, p.After, at)
+}
+
+// admit decides one pull request revision once. event is nil when only the
+// ref is known, and is then fetched.
+func (b *MergeBot) admit(ctx context.Context, m store.Mapping, event *nostr.Event, id, tip string, at time.Time) error {
+	repo := m.Owner + "/" + m.RepoName
+	cfg, ok := b.cfg.Repositories[repo]
+	if !ok || len(id) != 64 || !mergeSHA.MatchString(tip) || strings.Trim(tip, "0") == "" {
+		return nil
+	}
+	ref := "refs/nostr/" + id
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	rows, err := b.st.MergeAttempts(ctx, repo, p.After)
+	rows, err := b.st.MergeAttempts(ctx, repo, tip)
 	if err != nil {
 		return err
 	}
 	for _, a := range rows {
-		if a.Ref == p.Ref && a.State == "done" {
+		if a.Ref == ref && a.State == "done" {
 			return nil
 		}
 	}
-	a := store.MergeAttempt{Repo: repo, Ref: p.Ref, SHA: p.After, At: at.UnixNano()}
+	a := store.MergeAttempt{Repo: repo, Ref: ref, SHA: tip, At: at.UnixNano()}
 
-	event, err := b.events.FetchEvent(ctx, id)
-	if err != nil || event == nil {
-		// The push can arrive before the event reaches the relays. The
-		// delivery is retried; nothing is decided on a guess.
-		b.logger.Warn("merge bot: pull request event not available yet", "repo", repo, "event", id)
-		return errors.Join(fmt.Errorf("pull request event %s not available", id), err)
+	if event == nil {
+		event, err = b.events.FetchEvent(ctx, id)
+		if err != nil || event == nil {
+			// The push can arrive before the event reaches the relays. The
+			// delivery is retried; nothing is decided on a guess.
+			b.logger.Warn("merge bot: pull request event not available yet", "repo", repo, "event", id)
+			return errors.Join(fmt.Errorf("pull request event %s not available", id), err)
+		}
 	}
 	a.Push, _ = json.Marshal(event)
 
-	d, err := b.decide(ctx, m, cfg, repo, *event, id, p.After)
+	d, err := b.decide(ctx, m, cfg, repo, *event, id, tip)
 	if err != nil {
 		owner, name, _ := strings.Cut(repo, "/")
-		return errors.Join(err, b.forge.CreateCommitStatus(ctx, owner, name, p.After,
+		return errors.Join(err, b.forge.CreateCommitStatus(ctx, owner, name, tip,
 			gitea.CommitStatus{Context: mergeContext, State: "error", Description: "Merge bot could not decide; it will retry"}))
 	}
-	b.logger.Info("merge bot decision", "repo", repo, "event", id, "author", event.PubKey.Hex(), "commit", p.After,
+	b.logger.Info("merge bot decision", "repo", repo, "event", id, "author", event.PubKey.Hex(), "commit", tip,
 		"outcome", d.Outcome, "code", d.Code, "detail", d.Detail)
 	owner, name, _ := strings.Cut(repo, "/")
-	if err := b.forge.CreateCommitStatus(ctx, owner, name, p.After, d.status()); err != nil {
+	if err := b.forge.CreateCommitStatus(ctx, owner, name, tip, d.status()); err != nil {
 		// A landed merge is not repeated: the next delivery finds the tip
 		// contained and writes the status then.
 		return err

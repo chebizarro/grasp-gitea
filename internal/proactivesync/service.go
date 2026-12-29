@@ -72,6 +72,7 @@ type realTicker struct {
 func (t realTicker) C() <-chan time.Time { return t.Ticker.C }
 
 type Service struct {
+	prAdmitted      func(nostrauthz.RepositoryCoordinate, nostr.Event, string)
 	repositoriesDir string
 	orgResolver     OrgResolver
 	mappingLister   MappingLister
