@@ -26,6 +26,7 @@ import (
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 	"go.opentelemetry.io/otel/trace"
 
+	outboxpkg "github.com/sharegap/grasp-gitea/internal/outbox"
 	appstore "github.com/sharegap/grasp-gitea/internal/store"
 	"github.com/sharegap/grasp-gitea/internal/telemetry"
 )
@@ -230,8 +231,13 @@ func TestRepublishForGiteaRepoEnqueuesOwnerSignedStateWhenGrantPresent(t *testin
 	if call.scope != "repo:alice/signed" {
 		t.Fatalf("scope = %q, want repo:alice/signed", call.scope)
 	}
-	if !strings.HasPrefix(call.dedupeKey, "repo-state:4242:signed-repo-id:") {
-		t.Fatalf("dedupe key = %q, want stable repo-state prefix", call.dedupeKey)
+	// A state built from the repository's own refs is marked as a snapshot,
+	// with the prefix the outbox worker recognises.
+	if !strings.HasPrefix(call.dedupeKey, outboxpkg.SnapshotStateDedupePrefix+"4242:signed-repo-id:") {
+		t.Fatalf("dedupe key = %q, want stable snapshot prefix", call.dedupeKey)
+	}
+	if SnapshotStateDedupePrefix != outboxpkg.SnapshotStateDedupePrefix {
+		t.Fatal("publisher and outbox disagree on the snapshot prefix")
 	}
 }
 

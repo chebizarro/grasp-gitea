@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -564,3 +565,52 @@ func signedHiveEvent(t *testing.T, priv string, kind nostr.Kind, tags nostr.Tags
 }
 
 func shellQuote(s string) string { return "'" + strings.ReplaceAll(s, "'", "'\\''") + "'" }
+
+func TestStateEventRunsOnlyTheBranchesItChanged(t *testing.T) {
+	ctx := context.Background()
+	st, mapping, ownerPriv := newHiveTestStore(t)
+	repo := setupHiveRepo(t, mapping, ".github/workflows/ci.yml")
+	mapping.AnnouncedCloneURL = "https://grasp.example/" + mapping.Npub + "/" + mapping.RepoID + ".git"
+	if err := st.UpsertMapping(ctx, mapping); err != nil {
+		t.Fatal(err)
+	}
+	other := strings.Repeat("1", 40)
+	state := func(tags ...nostr.Tag) *nostr.Event {
+		return signedHiveEvent(t, ownerPriv, nostr.KindRepositoryState,
+			append(nostr.Tags{{"d", mapping.RepoID}, {"p", mapping.Pubkey}}, tags...), "")
+	}
+	earlier := state(nostr.Tag{"refs/heads/main", repo.commit}, nostr.Tag{"refs/heads/task/moved", other}, nostr.Tag{"refs/heads/task/gone", repo.commit})
+	current := state(nostr.Tag{"HEAD", "ref: refs/heads/main"}, nostr.Tag{"refs/heads/main", repo.commit},
+		nostr.Tag{"refs/heads/task/moved", repo.commit}, nostr.Tag{"refs/heads/task/new", repo.commit})
+
+	for name, tc := range map[string]struct {
+		lookup EarlierState
+		want   []string
+	}{
+		"changed and new branches only": {func(context.Context, store.Mapping, *nostr.Event) (*nostr.Event, bool, error) {
+			return earlier, true, nil
+		},
+			[]string{"task/moved", "task/new"}},
+		"first state runs HEAD only": {func(context.Context, store.Mapping, *nostr.Event) (*nostr.Event, bool, error) { return nil, true, nil },
+			[]string{"main"}},
+		"untracked event runs every branch": {func(context.Context, store.Mapping, *nostr.Event) (*nostr.Event, bool, error) { return nil, false, nil },
+			[]string{"main", "task/moved", "task/new"}},
+		"no lookup runs every branch": {nil, []string{"main", "task/moved", "task/new"}},
+	} {
+		remote := &recordingRemoteDispatcher{enabled: true}
+		r := New(Config{Enabled: false, TriggerRepos: []string{"*"}}, st, repo.repositoriesDir, slog.New(slog.NewTextHandler(io.Discard, nil)))
+		r.SetRemoteDispatcher(remote, "remote")
+		r.SetEarlierState(tc.lookup)
+		if err := r.HandleEvent(ctx, current); err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		var got []string
+		for _, req := range remote.requests {
+			got = append(got, req.Branch)
+		}
+		slices.Sort(got)
+		if !slices.Equal(got, tc.want) {
+			t.Errorf("%s: dispatched branches %v, want %v", name, got, tc.want)
+		}
+	}
+}

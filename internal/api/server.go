@@ -200,6 +200,7 @@ func (s *Server) Handler() http.Handler {
 		mux.HandleFunc("/repository-state/push-access", method(http.MethodGet, s.requireAuth(s.repositoryPushAccess)))
 	}
 	mux.HandleFunc("/provision", method(http.MethodPost, s.requireAuth(s.manualProvision)))
+	mux.HandleFunc("/admin/repositories/adopt", method(http.MethodPost, s.requireAuth(s.adoptRepository)))
 	mux.HandleFunc("/admin/policy", s.requireAuth(method(http.MethodGet, s.policyDocument)))
 	mux.HandleFunc("/admin/policy/", s.requireAuth(s.policyGroup))
 	mux.HandleFunc("/admin/tenants/", s.requireAuth(s.tenantAction))
@@ -478,6 +479,43 @@ func (s *Server) manualProvision(w http.ResponseWriter, r *http.Request) {
 	}
 
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "result": result})
+}
+
+// adoptRepository links an existing Gitea repository to a Nostr repository
+// coordinate. See provisioner.AdoptExisting.
+func (s *Server) adoptRepository(w http.ResponseWriter, r *http.Request) {
+	r.Body = http.MaxBytesReader(w, r.Body, maxRequestBodySize)
+	var req struct {
+		Npub   string `json:"npub"`
+		RepoID string `json:"repo_id"`
+		Owner  string `json:"owner"`
+		Repo   string `json:"repo"`
+	}
+	decoder := json.NewDecoder(r.Body)
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid json"})
+		return
+	}
+	if strings.TrimSpace(req.Npub) == "" || strings.TrimSpace(req.RepoID) == "" || strings.TrimSpace(req.Owner) == "" || strings.TrimSpace(req.Repo) == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "npub, repo_id, owner and repo are required"})
+		return
+	}
+	if s.provisioner == nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "provisioner is not configured"})
+		return
+	}
+	mapping, err := s.provisioner.AdoptExisting(r.Context(), req.Npub, req.RepoID, req.Owner, req.Repo)
+	if err != nil {
+		s.logger.Error("repository adoption failed", "npub", req.Npub, "repo_id", req.RepoID, "owner", req.Owner, "repo", req.Repo, "error", err)
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "mapping": map[string]any{
+		"npub": mapping.Npub, "repo_id": mapping.RepoID, "owner": mapping.Owner, "repo_name": mapping.RepoName,
+		"gitea_repo_id": mapping.GiteaRepoID, "clone_url": mapping.CloneURL, "hook_installed": mapping.HookInstalled,
+		"source_event": mapping.SourceEvent,
+	}, "notice": "The pre-receive hook is installed: ordinary pushes to this repository now need matching signed repository state."})
 }
 
 func method(expected string, h http.HandlerFunc) http.HandlerFunc {

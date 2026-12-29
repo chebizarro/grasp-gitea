@@ -667,6 +667,15 @@ func (c *Client) ReconcilePullRepository(ctx context.Context, owner, name string
 	return c.resetNativePullRepair(ctx, id)
 }
 
+// CurrentUser resolves the account authenticated by the client's API token.
+func (c *Client) CurrentUser(ctx context.Context) (User, error) {
+	resp, err := c.doJSON(ctx, http.MethodGet, "/api/v1/user", nil)
+	if err != nil {
+		return User{}, err
+	}
+	return parseUser(resp)
+}
+
 // GetUser looks up a Gitea user by login name. Returns HTTPError with 404 if not found.
 func (c *Client) GetUser(ctx context.Context, login string) (User, error) {
 	resp, err := c.doJSON(ctx, http.MethodGet, "/api/v1/users/"+url.PathEscape(login), nil)

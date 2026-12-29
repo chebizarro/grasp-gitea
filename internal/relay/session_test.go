@@ -490,3 +490,22 @@ func TestFencedSignedPublicationReleasesFenceBeforeOK(t *testing.T) {
 		t.Fatalf("ACK was not delivered outside the write fence: %v", err)
 	}
 }
+
+// A relay may answer and close at once. The answer was delivered, so the
+// session must return it rather than the close.
+func TestSessionReturnsAReplyDeliveredBeforeTheSessionEnded(t *testing.T) {
+	ended := errors.New("relay closed")
+	for i := 0; i < 500; i++ {
+		s := &Session{}
+		s.ctx, s.cancel = context.WithCancelCause(context.Background())
+		ch := make(chan Frame, 1)
+		ch <- Frame{Type: "OK", OK: true}
+		s.cancel(ended)
+		if f, err := s.next(context.Background(), ch); err != nil || !f.OK {
+			t.Fatalf("round %d: next = %+v, %v; want the delivered reply", i, f, err)
+		}
+		if _, err := s.next(context.Background(), ch); !errors.Is(err, ended) {
+			t.Fatalf("round %d: next after the reply = %v; want the session's end", i, err)
+		}
+	}
+}

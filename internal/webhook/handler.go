@@ -80,6 +80,7 @@ type Handler struct {
 	eucMu    sync.Mutex
 	eucCache map[int64]string
 
+	mergeBot          *MergeBot
 	deliveryMu        sync.Mutex
 	deliveryCreatedAt time.Time
 	retriesEnabled    bool
@@ -193,6 +194,21 @@ func (h *Handler) handleWebhookEvent(ctx context.Context, eventType string, body
 	switch eventType {
 	case "push":
 		return h.handlePush(ctx, body)
+	case "status":
+		if h.mergeBot != nil {
+			var p struct {
+				SHA        string     `json:"sha"`
+				Context    string     `json:"context"`
+				Repository Repository `json:"repository"`
+			}
+			if err := json.Unmarshal(body, &p); err != nil {
+				return err
+			}
+			if p.Context != mergeContext {
+				return h.mergeBot.StatusArrived(ctx, p.Repository.FullName, p.SHA)
+			}
+		}
+		return nil
 	case "create":
 		return h.handleCreate(ctx, body)
 	case "delete":
@@ -343,6 +359,11 @@ func (h *Handler) handlePush(ctx context.Context, body []byte) (retErr error) {
 		}
 	}
 
+	if h.mergeBot != nil {
+		if err := h.mergeBot.push(ctx, mapping, p, body, h.deliveryCreatedAt); err != nil {
+			return err
+		}
+	}
 	if err := h.pub.RepublishForGiteaRepo(ctx, p.Repository.ID); err != nil {
 		return err
 	}

@@ -229,3 +229,27 @@ func TestFetchEventNoRelays(t *testing.T) {
 		t.Fatalf("expected nil event on error, got %v", ev)
 	}
 }
+
+// The bridge recognises its own snapshots by digest when they come back
+// through admission, so the digest of the built event must equal the digest
+// of the refs it was built from.
+func TestBuiltStateEventHasTheDigestOfItsSnapshot(t *testing.T) {
+	svc := &Service{}
+	owner := nostr.Generate().Public().Hex()
+	oid := func(c string) string { return strings.Repeat(c, 40) }
+	for _, head := range []string{"main", ""} {
+		branches := map[string]string{"main": oid("a"), "task/x-1": oid("b")}
+		tags := map[string]string{"v1.0.0": oid("c")}
+		ev, err := svc.buildStateEvent(owner, "repo", head, branches, tags)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := nostrstate.EventStateDigest(ev)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if want := nostrstate.RepositoryStateDigest(head, branches, tags); got != want {
+			t.Fatalf("head %q: event digest %s, snapshot digest %s", head, got, want)
+		}
+	}
+}

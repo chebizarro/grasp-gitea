@@ -498,6 +498,7 @@ func main() {
 	}
 
 	proactiveSyncSvc := proactivesync.New(cfg.GiteaRepositoriesDir, st, logger)
+	proactiveSyncSvc.SetSnapshotLedger(st)
 
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
@@ -627,7 +628,23 @@ func main() {
 			logger.Warn("environment seed status publication deferred by relay/signer availability", "audit_id", seedImport.AuditID, "error", statusErr)
 		}
 	}
-	statusSink := loom.NewDurableStatusSink(st, giteaClient, cfg.LoomJobTTL, cfg.LoomMaxJobs, logger)
+	var mergeBot *webhook.MergeBot
+	var statusWriter loom.CommitStatusWriter = giteaClient
+	if os.Getenv("MERGE_BOT_ENABLED") == "true" {
+		if cfg.GiteaWebhookSecret == "" {
+			logger.Error("merge bot requires authenticated Gitea webhooks")
+			os.Exit(1)
+		}
+		mergeBot, err = webhook.NewMergeBot(ctx, os.Getenv("MERGE_BOT_CONFIG"), cfg.GiteaRepositoriesDir,
+			st, sharedStore, giteaClient, serverSigner, logger)
+		if err != nil {
+			logger.Error("invalid merge bot configuration", "error", err)
+			os.Exit(1)
+		}
+		mergeBot.SetStatePublisher(publisherSvc.RepublishForGiteaRepo)
+		statusWriter = mergeBot
+	}
+	statusSink := loom.NewDurableStatusSink(st, statusWriter, cfg.LoomJobTTL, cfg.LoomMaxJobs, logger)
 	go statusSink.Run(ctx)
 
 	workerPool := loom.NewWorkerPool(loom.WorkerPoolConfig{
@@ -678,6 +695,7 @@ func main() {
 		ContextPrefix: cfg.LoomStatusContextPrefix, RelayURLs: loomRelayURLs,
 		JobTTL: cfg.LoomJobTTL, MaxJobs: cfg.LoomMaxJobs,
 		CloneCredentials: cloneCredentials,
+		WaitForWorker:    cfg.LoomDispatchMode == "remote",
 	}, workerPool, st, dispatchSigner, logger, loomWallet)
 	if remoteRequested && !loomDispatcher.Enabled() {
 		if cfg.LoomDispatchMode == "remote" {
@@ -702,15 +720,34 @@ func main() {
 	hiveRunner.SetStatusSink(statusSink, cfg.LoomStatusContextPrefix)
 	hiveRunner.SetWorkflowAuthorizer(proactiveSyncSvc)
 	hiveRunner.SetRemoteDispatcher(loomDispatcher, cfg.LoomDispatchMode)
+	hiveRunner.SetEarlierState(func(ctx context.Context, mapping store.Mapping, ev *nostr.Event) (*nostr.Event, bool, error) {
+		coordinate := nostrauthz.RepositoryCoordinate{OwnerPubkey: mapping.Pubkey, RepoID: mapping.RepoID}.String()
+		raw, tracked, err := st.EarlierRepositoryState(ctx, coordinate, ev.ID.Hex(), int64(ev.CreatedAt))
+		if err != nil || raw == nil {
+			return nil, tracked, err
+		}
+		var earlier nostr.Event
+		if err := json.Unmarshal(raw, &earlier); err != nil {
+			// An unreadable record must not stop the feed: run every branch.
+			logger.Warn("HiveCI could not read the earlier repository state; running all branches", "repo", mapping.RepoID, "error", err)
+			return nil, false, nil
+		}
+		return &earlier, tracked, nil
+	})
 	if err := hiveRunner.RecoverInterruptedLocalRuns(ctx); err != nil {
 		logger.Error("failed to recover interrupted local HiveCI runs", "error", err)
 		os.Exit(1)
 	}
 	go hiveRunner.RunTerminalRetries(ctx)
+	logFetcher, err := loom.NewBlossomFetcher(cfg.LoomLogMaxBytes, cfg.LoomLogInternalOrigins...)
+	if err != nil {
+		logger.Error("invalid Hive CI log settings", "error", err)
+		os.Exit(1)
+	}
 	loomSvc := loom.New(loom.Config{
 		Enabled: cfg.LoomEnabled && !cfg.GRASP08Enabled, ContextPrefix: cfg.LoomStatusContextPrefix,
 		FutureSkew: cfg.LoomFutureSkew, ResultGrace: cfg.LoomResultGrace,
-		LogFetcher: loom.NewBlossomFetcher(cfg.LoomLogMaxBytes), Wallet: loomWallet,
+		LogFetcher: logFetcher, LogLinkOrigins: cfg.LoomLogLinkOrigins, Wallet: loomWallet,
 	}, st, statusSink, logger)
 	loomSvc.Run(ctx)
 
@@ -922,8 +959,9 @@ func main() {
 	}
 
 	// Wire webhook handler for NIP-34 events (PRs, issues, patches, labels)
-	if (publisherSvc.Enabled() || (signerSvc != nil && signerSvc.Enabled()) || (cfg.GRASP08Enabled && hydrator != nil)) && cfg.GiteaWebhookSecret != "" {
+	if (mergeBot != nil || publisherSvc.Enabled() || (signerSvc != nil && signerSvc.Enabled()) || (cfg.GRASP08Enabled && hydrator != nil)) && cfg.GiteaWebhookSecret != "" {
 		webhookHandler := webhook.New(publisherSvc, st, cfg.GiteaWebhookSecret, logger)
+		webhookHandler.SetMergeBot(mergeBot)
 		webhookHandler.SetGraspPublicURL(cfg.GraspPublicURL)
 		webhookHandler.SetRepositoriesDir(cfg.GiteaRepositoriesDir)
 		if hydrator != nil {
@@ -1205,6 +1243,9 @@ func main() {
 					return nil // the Git feed worker hydrates before applying the view
 				}
 				return admission.WithCurrentState(ctx, item, func(path string) error {
+					if own, err := proactiveSyncSvc.OwnSnapshot(ctx, item.Event); err != nil || own {
+						return err
+					}
 					return proactiveSyncSvc.ApplyAdmittedState(ctx, path, item.Event)
 				})
 			}

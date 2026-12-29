@@ -2,6 +2,7 @@ package proactivesync
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os/exec"
 	"slices"
@@ -21,6 +22,9 @@ func (s *Service) ApplyGitFeed(ctx context.Context, admission *repoadmission.Ser
 	switch item.Event.Kind {
 	case nostr.KindRepositoryState:
 		return admission.WithCurrentState(ctx, item, func(path string) error {
+			if own, err := s.OwnSnapshot(ctx, item.Event); err != nil || own {
+				return err
+			}
 			heads, err := admission.ReflectedHeads(ctx, item.Coordinate)
 			if err != nil {
 				return err
@@ -41,6 +45,43 @@ func (s *Service) ApplyGitFeed(ctx context.Context, admission *repoadmission.Ser
 	return nil
 }
 
+// SnapshotLedger knows which repository-state events the bridge built itself
+// from a repository's own refs.
+type SnapshotLedger interface {
+	IsBridgeStateSnapshotEvent(ctx context.Context, eventID string) (bool, error)
+}
+
+// SetSnapshotLedger makes the service leave refs alone for states the bridge
+// published from its own snapshot of the repository.
+func (s *Service) SetSnapshotLedger(ledger SnapshotLedger) {
+	if s != nil {
+		s.snapshots = ledger
+	}
+}
+
+// OwnSnapshot reports whether ev is a state the bridge built from this
+// repository's own refs after a push. Such a state holds nothing the Git
+// server lacks, so it is never applied: by the time it comes back through
+// admission a later push may have moved a ref, and applying the snapshot
+// would silently undo that push. On an error the caller must not apply the
+// state either: not knowing is not permission to move refs.
+//
+// Consequence: a repository re-created under the same coordinate is not
+// refilled from a state this bridge once published as a snapshot.
+func (s *Service) OwnSnapshot(ctx context.Context, ev nostr.Event) (bool, error) {
+	if s == nil || s.snapshots == nil {
+		return false, nil
+	}
+	known, err := s.snapshots.IsBridgeStateSnapshotEvent(ctx, ev.ID.Hex())
+	if err != nil {
+		return false, fmt.Errorf("check whether state %s is the bridge's own snapshot: %w", ev.ID.Hex(), err)
+	}
+	if known {
+		s.logger.Info("repository state is the bridge's own snapshot of the Git server; refs left as they are", "event", ev.ID.Hex())
+	}
+	return known, nil
+}
+
 // ApplyAdmittedState changes branch/tag refs together, using expected-old
 // checks to detect concurrent Git writers. Admission calls it with current
 // placement and while holding the repository-placement gate. No relay or
@@ -56,6 +97,18 @@ func (s *Service) applyAdmittedState(ctx context.Context, path string, ev nostr.
 	}
 	git := func(args ...string) *exec.Cmd {
 		return exec.CommandContext(ctx, "git", append([]string{"--git-dir", path}, args...)...)
+	}
+	// The merge bot's branch is written by the bot alone. A signed state is
+	// its author's view of the refs at the time of signing; applied here it
+	// would put that branch back and undo what the bot has merged since.
+	protected, err := mergeBotProtectedRef(ctx, path)
+	if err != nil {
+		return err
+	}
+	wanted := ""
+	if protected != "" {
+		wanted = desired[protected]
+		delete(desired, protected)
 	}
 	for ref, oid := range desired {
 		if ownedByReflector(ref) {
@@ -90,6 +143,13 @@ func (s *Service) applyAdmittedState(ctx context.Context, path string, ev nostr.
 		if ownedByReflector(parts[0]) {
 			continue
 		}
+		if protected != "" && parts[0] == protected {
+			if wanted != parts[1] {
+				s.logger.Info("admitted repository state left the merge bot's branch as it is", "repo", path, "event", ev.ID.Hex(),
+					"ref", protected, "have", parts[1], "state", wanted)
+			}
+			continue
+		}
 		old[parts[0]] = parts[1]
 		keys = append(keys, parts[0])
 	}
@@ -100,6 +160,7 @@ func (s *Service) applyAdmittedState(ctx context.Context, path string, ev nostr.
 	}
 	slices.Sort(keys)
 	var input strings.Builder
+	var changes []string
 	input.WriteString("start\n")
 	for _, ref := range keys {
 		before, after := old[ref], desired[ref]
@@ -108,10 +169,13 @@ func (s *Service) applyAdmittedState(ctx context.Context, path string, ev nostr.
 			continue
 		case after == "":
 			fmt.Fprintf(&input, "option no-deref\ndelete %s %s\n", ref, before)
+			changes = append(changes, "delete "+ref+" "+before)
 		case before == "":
 			fmt.Fprintf(&input, "option no-deref\ncreate %s %s\n", ref, after)
+			changes = append(changes, "create "+ref+" "+after)
 		default:
 			fmt.Fprintf(&input, "option no-deref\nupdate %s %s %s\n", ref, after, before)
+			changes = append(changes, "update "+ref+" "+before+".."+after)
 		}
 	}
 	input.WriteString("prepare\ncommit\n")
@@ -120,8 +184,39 @@ func (s *Service) applyAdmittedState(ctx context.Context, path string, ev nostr.
 	if out, err := cmd.CombinedOutput(); err != nil {
 		return fmt.Errorf("admitted ref transaction: %w: %s", err, out)
 	}
+	if len(changes) > 0 {
+		// A ref moved by admitted state leaves no trace in the Git server's
+		// own activity feed, so this line is the only record of it.
+		shown := changes
+		if len(shown) > 50 {
+			shown = shown[:50]
+		}
+		s.logger.Info("admitted repository state changed refs", "repo", path, "event", ev.ID.Hex(),
+			"changed", len(changes), "refs", shown)
+	}
 	if head != "" {
 		return s.git.SetSymbolicHEAD(ctx, path, head)
 	}
 	return nil
+}
+
+// mergeBotProtectedRef returns the full ref that only the merge bot may write
+// in this repository, or "" when the repository has none. It reads the same
+// repository-local setting as the receive hook and the bot.
+func mergeBotProtectedRef(ctx context.Context, path string) (string, error) {
+	out, err := exec.CommandContext(ctx, "git", "--git-dir", path, "config", "--local", "--get", "grasp.mergeBotProtectedRef").Output()
+	if err != nil {
+		var exit *exec.ExitError
+		if errors.As(err, &exit) && exit.ExitCode() == 1 {
+			return "", nil
+		}
+		return "", fmt.Errorf("read the merge bot's protected ref: %w", err)
+	}
+	ref := strings.TrimSpace(string(out))
+	if ref != "" && (!strings.HasPrefix(ref, "refs/heads/") || ref == "refs/heads/") {
+		// The hook and the bot take this value as a branch. Anything else
+		// is a misconfiguration; do not guess which ref was meant.
+		return "", fmt.Errorf("grasp.mergeBotProtectedRef is %q, not a full branch ref", ref)
+	}
+	return ref, nil
 }

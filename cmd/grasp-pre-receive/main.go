@@ -96,6 +96,18 @@ func main() {
 		reject(err.Error())
 	}
 
+	protected, err := exec.CommandContext(ctx, "git", "config", "--local", "--get", "grasp.mergeBotProtectedRef").Output()
+	if err != nil {
+		var exit *exec.ExitError
+		if !errors.As(err, &exit) || exit.ExitCode() != 1 {
+			reject("could not read merge bot repository policy")
+		}
+	}
+	updates, err = mergeBotPushUpdates(updates, strings.TrimSpace(string(protected)))
+	if err != nil {
+		reject(err.Error())
+	}
+
 	privateMode := os.Getenv("GRASP_HOOK_PRIVATE_MODE") == "1"
 	if coordinateState && len(updates) > 128 {
 		reject("too many Git ref updates in one receive")
@@ -152,6 +164,24 @@ func main() {
 			reject(err.Error())
 		}
 	}
+}
+
+// mergeBotPushUpdates runs before the ordinary signed-state check. It
+// never exempts an entire mixed push just because it includes a task ref.
+func mergeBotPushUpdates(updates []pushUpdate, protected string) ([]pushUpdate, error) {
+	if protected == "" {
+		return updates, nil
+	}
+	checked := make([]pushUpdate, 0, len(updates))
+	for _, update := range updates {
+		if update.refName == protected {
+			return nil, errors.New("protected branch is written by the merge bot")
+		}
+		if !strings.HasPrefix(update.refName, "refs/heads/task/") {
+			checked = append(checked, update)
+		}
+	}
+	return checked, nil
 }
 
 // nativePullHeadUpdate recognizes only the single-ref push used by Gitea

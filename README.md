@@ -146,6 +146,40 @@ successful provisioning. Check the log for
 `/metrics`, `/outbound-events`, `/provision`, `/signer/authorize`,
 `/admin/*`) return `503` when `ADMIN_API_TOKEN` is empty.
 
+### Adopting an existing repository
+
+Provisioning creates repositories and never reuses one it has no stored
+mapping for, so an announcement for a repository that already exists in Gitea
+fails. To put an existing repository under the bridge, link it once:
+
+```bash
+curl -fsS -X POST "$BRIDGE_URL/admin/repositories/adopt" \
+  -H "Authorization: Bearer $ADMIN_API_TOKEN" -H 'Content-Type: application/json' \
+  -d '{"npub":"npub1...","repo_id":"my-repo","owner":"my-org","repo":"my-repo"}'
+```
+
+`npub` and `repo_id` are the Nostr repository coordinate; `owner` and `repo`
+name the Gitea repository. The call stores the mapping against the
+repository's immutable Gitea id, installs the pre-receive hook and returns the
+mapping. It creates no repository, changes no visibility, and can be repeated. It
+refuses a repository that is private (unless the bridge runs in GRASP-08
+private mode), archived, a mirror, or already linked, and a coordinate already
+linked to another repository.
+
+**Before adopting, make the repository's signed state match Gitea.** Once the
+mapping exists, the bridge applies the latest signed repository state to the
+Gitea repository: every branch and tag the state declares is moved to the
+state's commit, and branches and tags the state omits are deleted. Commits that
+were pushed to Gitea directly and never signed are left unreferenced. Compare
+`git ls-remote` of the Gitea repository with the signed state first, and
+publish a signed state that matches before calling adopt. The call does not
+check this yet.
+
+After adoption the repository behaves like any other the bridge manages:
+ordinary pushes need matching signed repository state, pushes Gitea accepts are
+published as state through the owner's signer grant, and CI follows the
+`ci.trigger_repos` policy. Add the repository to that policy separately.
+
 Use the same `ADMIN_API_TOKEN` in the second shell as in the bridge process.
 A clean `/mappings` response is not a provisioning test.
 
@@ -368,6 +402,8 @@ replace or prevent serving the last valid local projection.
   - `GET /outbound-events` (pending/retry/dead-letter user-signed queue items)
   - `POST /signer/authorize` (NIP-46 bunker grant creation)
   - `POST /provision`
+  - `POST /admin/repositories/adopt` (link an existing Gitea repository; see
+    [Adopting an existing repository](#adopting-an-existing-repository))
   - `GET /admin/policy`; `GET` or `PUT /admin/policy/{group}`
   - `GET /admin/tenants/{host}`; `POST` for tenant actions; `GET` or `POST`
     for `package-policy` and `package-allocations`
@@ -706,3 +742,80 @@ legacy topology (nginx fronts Gitea, external relay). `make phase3-e2e` runs
 `NPUB` and `REPO_ID`. Its step 3 calls `/mappings` without the admin bearer
 token, so it fails with `401` or `503`; check mappings by hand as shown in
 [Verify that it is running](#verify-that-it-is-running).
+
+### Optional task merge bot (v1)
+
+Off by default. Set `MERGE_BOT_ENABLED=true` and `MERGE_BOT_CONFIG` to the
+absolute path of a YAML file such as:
+
+```yaml
+board_relay: wss://board.example.invalid
+board_owner: "<owner hex pubkey>"
+grant_author: "<relay grant-signing hex pubkey>"
+repositories:
+  fleet/example:
+    protected_branch: main
+    required_contexts: [test, lint]
+    status_creators: [external-ci]
+    protected_paths: ['auth/*.go', 'deploy/policy.yaml']
+```
+
+Use a managed repository on the shared Gitea Git volume, authenticated Gitea
+push deliveries (configure `GITEA_WEBHOOK_SECRET`), and the existing bridge
+server signer. The board owner must enroll the signer on a board role list
+(an existing `clerk` role suffices for ordinary closes and comments); do not
+grant reviewer or owner authority for this feature. The bridge needs board
+read access and permission to publish comments and NIP-34 statuses.
+
+Install the current `grasp-pre-receive` hook and set the repository-local Git
+config `grasp.mergeBotProtectedRef` to the full ref, e.g.
+`refs/heads/main`. The hook refuses all receive-pack writes to that ref and
+permits `task/*` without a matching kind 30618 for the task ref; all other
+hook checks still apply. The bot refuses to land if this setting does not
+match its configuration. It writes through the shared Git volume, so the
+bridge's service UID needs ref write access. Disable Gitea native merges
+and other writers (including mirrors and hydration) for the protected ref:
+a receive hook does not fence direct filesystem writes. The bridge's own
+state application (admission and proactive sync) reads the same setting and
+never updates or deletes the protected ref, so a signed state whose author
+was behind cannot rewind what the bot merged. Remove the local
+Git setting only if intentionally restoring normal protected-ref pushes.
+
+A push to `refs/heads/task/<id>` must still be current, come from a linked
+Gitea user holding the live relay-signed grant, and target an open task
+labelled `repo:<owner>/<repo>`. The bridge reads the board through EOSE and
+uses the shared board projection. By default, only statuses created by the
+bridge's Gitea API account count; add other CI account logins to the repository's
+optional `status_creators` list. The bot checks the latest trusted status per
+required context, or all trusted contexts except `grasp/merge-bot` if none
+are configured. Trusted status writers cannot land their own pushes.
+No statuses, a missing required context, or
+a pending context waits. Configure explicit contexts if CI can report an
+initial subset. Loom and Hive CI status deliveries wake waiting submissions
+after Gitea accepts the status. The authenticated webhook also accepts
+`status` notifications with `sha`, `context`, and `repository.full_name`
+from a status producer that delivers those notifications.
+
+Set `checks: none` on a repository to land a task branch on the grant and
+task rules alone: the bot then reads no commit statuses, so a failing or
+missing CI status neither blocks nor delays the merge, and the worker is the
+one who runs the tests before pushing. It cannot be combined with
+`required_contexts` or `status_creators`. Every other rule still applies
+(live grant, open task for this repository, current base, protected paths,
+`needs-human`). The default, `checks: statuses`, is the behavior above.
+
+`needs-human` tasks require a human; the bot also honors the board's
+`protected-class` label. `protected_paths` is optional and defaults to no
+patterns; it is operator-set gate policy, and changing it is protected-class
+work. The patterns use Go's slash-separated `path.Match` syntax (including
+`*` within one path component, not recursive `**`). The bot does not derive
+patterns from the fleet's descriptive protected-class policy file.
+
+The bot fast-forwards the protected ref to the exact tested commit using
+Git compare-and-update, verifies the resulting head, then closes the task
+with `commit:<sha>` evidence. A stale parent must be rebased and pushed
+again. Waits and refusals produce a `grasp/merge-bot` commit status and a
+board comment when the task can be identified; decisions are logged and
+submission state is stored in the bridge's SQLite database. Run one bridge
+writer for an enabled repository. V1 does not build squash candidates,
+gate on Drydock verdicts, use short-lived merge grants, or queue merges.

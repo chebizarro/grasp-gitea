@@ -83,6 +83,7 @@ type Runner struct {
 	statusSink   loom.StatusSink
 	statusPrefix string
 	remote       RemoteDispatcher
+	earlierState EarlierState
 	dispatchMode string
 	authorizer   WorkflowAuthorizer
 }
@@ -101,6 +102,60 @@ type WorkflowAuthorizer interface {
 type RemoteDispatcher interface {
 	Enabled() bool
 	Dispatch(context.Context, loom.DispatchRequest) (bool, error)
+}
+
+// EarlierState returns the admitted state event that preceded ev for the
+// mapped repository. tracked is false when the admission ledger does not hold
+// ev itself and so cannot say what came before it.
+type EarlierState func(ctx context.Context, mapping store.Mapping, ev *nostr.Event) (earlier *nostr.Event, tracked bool, err error)
+
+// SetEarlierState makes a state event run CI only for the branches it
+// changed. Without it every branch in every state event is run.
+func (r *Runner) SetEarlierState(lookup EarlierState) {
+	if r != nil {
+		r.earlierState = lookup
+	}
+}
+
+// changedTips returns the branch tips of ev that CI should run for: those
+// whose commit differs from the earlier state. A repository's first state
+// event runs its HEAD branch only: all its branches are new to the bridge at
+// once, and running each of them is a burst nobody asked for.
+func (r *Runner) changedTips(ctx context.Context, mapping store.Mapping, ev *nostr.Event) ([]branchTip, error) {
+	tips := branchTips(ev.Tags)
+	if r.earlierState == nil {
+		return tips, nil
+	}
+	earlier, tracked, err := r.earlierState(ctx, mapping, ev)
+	if err != nil {
+		return nil, fmt.Errorf("look up earlier repository state: %w", err)
+	}
+	if !tracked {
+		return tips, nil
+	}
+	var changed []branchTip
+	if earlier == nil {
+		head := strings.TrimPrefix(strings.TrimSpace(tagValue(ev.Tags, "HEAD")), "ref: refs/heads/")
+		for _, tip := range tips {
+			if tip.Branch == head {
+				changed = append(changed, tip)
+			}
+		}
+		if len(changed) == 0 {
+			return tips, nil // no usable HEAD: fall back to every branch
+		}
+		return changed, nil
+	}
+	before := map[string]string{}
+	for _, tip := range branchTips(earlier.Tags) {
+		before[tip.Branch] = tip.Commit
+	}
+	for _, tip := range tips {
+		if before[tip.Branch] != tip.Commit {
+			changed = append(changed, tip)
+		}
+	}
+	return changed, nil
 }
 
 type branchTip struct {
@@ -239,7 +294,11 @@ func (r *Runner) handleEvent(ctx context.Context, ev *nostr.Event, coordinate *n
 		}
 	}
 	if ev.Kind == nostr.KindRepositoryState {
-		for _, tip := range branchTips(ev.Tags) {
+		tips, err := r.changedTips(ctx, mapping, ev)
+		if err != nil {
+			return err
+		}
+		for _, tip := range tips {
 			if err := r.runForCommit(ctx, mapping, ev, "push", tip.Branch, tip.Commit); err != nil {
 				return err
 			}

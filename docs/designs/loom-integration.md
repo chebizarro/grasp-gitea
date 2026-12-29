@@ -208,6 +208,9 @@ Terminal mapping to Gitea commit-status `state`:
 
 `target_url` should point at a **bridge-owned job-details URL** (validated),
 not an unvalidated worker/Blossom URL pasted straight into the Gitea UI.
+Until that exists, `LOOM_LOG_LINK_ORIGINS` names HTTPS origins the operator
+runs; a log URL that passed the digest check and is on one of them is linked,
+and no other URL ever is.
 Optionally (Phase 3) fetch the Blossom log via `internal/safefetch` (size + SHA-256
 validated) and attach a tail.
 
@@ -423,6 +426,7 @@ All new keys default OFF so existing deployments are unaffected. Reuse existing
 | `LOOM_CASHU_WALLET_PATH` | path | `<DB_PATH>.cashu-wallet` | Persistent owner-only gonuts wallet directory. |
 | `LOOM_CASHU_MAX_PAYMENT` | uint64 sats | – | Required in `cashu` mode; hard per-job spend ceiling after checked price × duration math. |
 | `LOOM_LOG_MAX_BYTES` | bytes | `1048576` | Maximum guarded Blossom log response size. |
+| `LOOM_LOG_INTERNAL_ORIGINS` | comma-separated HTTPS origins | – | Blossom servers on the bridge's own network whose names may resolve to private addresses. Everything else is fetched from public addresses only. |
 
 `internal/config/config.go` gains a `Loom*` block loaded with the same helpers
 (`boolEnv`, `csvEnv`, `boundedDurationEnv`) and a `Config.LoomEnabled()` guard,

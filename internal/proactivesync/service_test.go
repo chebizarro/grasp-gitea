@@ -196,6 +196,8 @@ type fakeGitRunner struct {
 	fetches []fetchCall
 	updates map[string]string
 	heads   map[string]string
+	// protected is the merge bot's branch, as a full ref.
+	protected string
 }
 
 func newFakeGitRunner() *fakeGitRunner {
@@ -227,6 +229,12 @@ func (g *fakeGitRunner) SetSymbolicHEAD(_ context.Context, repoPath string, ref 
 	defer g.mu.Unlock()
 	g.heads[repoPath] = ref
 	return nil
+}
+
+func (g *fakeGitRunner) ProtectedRef(context.Context, string) (string, error) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.protected, nil
 }
 
 func (g *fakeGitRunner) ObjectExists(_ context.Context, _ string, sha string) (bool, error) {
@@ -738,5 +746,45 @@ func TestSyncOnceAcceptsMaintainerSignedState(t *testing.T) {
 	defer git.mu.Unlock()
 	if got := git.updates[repoPath+"|refs/heads/main"]; got != stateSHA {
 		t.Fatalf("expected maintainer-signed state to update main to %s, got %q", stateSHA, got)
+	}
+}
+
+func TestApplyStateEventLeavesTheMergeBotBranchAlone(t *testing.T) {
+	ctx := context.Background()
+	priv := nostr.Generate().Hex()
+	git := newFakeGitRunner()
+	merged := "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	stale := "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+	git.objects[merged], git.objects[stale] = true, true
+	git.protected = "refs/heads/main"
+
+	svc := New(t.TempDir(), &stubStore{}, testLogger())
+	svc.git = git
+	repoPath := "/repos/alice/project.git"
+	git.updates[repoPath+"|refs/heads/main"] = merged
+
+	// A signed state that still names main at an older commit must not put it back.
+	behind := signedTestEvent(t, priv, nostr.KindRepositoryState, nostr.Tags{
+		{"d", "project"}, {"refs/heads/main", stale}, {"refs/heads/task/x", stale},
+	})
+	if err := svc.applyStateEvent(ctx, repoPath, behind); err != nil {
+		t.Fatal(err)
+	}
+	if got := git.updates[repoPath+"|refs/heads/main"]; got != merged {
+		t.Fatalf("state moved the merge bot's branch to %s", got)
+	}
+	if got := git.updates[repoPath+"|refs/heads/task/x"]; got != stale {
+		t.Fatalf("other branch not applied: %q", got)
+	}
+
+	// A state that omits main must not delete it either.
+	without := signedTestEvent(t, priv, nostr.KindRepositoryState, nostr.Tags{
+		{"d", "project"}, {"refs/heads/task/x", stale},
+	})
+	if err := svc.applyStateEvent(ctx, repoPath, without); err != nil {
+		t.Fatal(err)
+	}
+	if got := git.updates[repoPath+"|refs/heads/main"]; got != merged {
+		t.Fatalf("state deleted the merge bot's branch (now %q)", got)
 	}
 }

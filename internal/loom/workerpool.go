@@ -47,6 +47,10 @@ type WorkerPool struct {
 	adTTL            time.Duration
 	futureSkew       time.Duration
 	ads              map[string]nostr.Event
+	// sent counts jobs dispatched to a worker since its current ad. The ad's
+	// queue depth is the worker's own figure and is up to a minute old; without
+	// this count a burst is all sent to a worker that advertised a free slot.
+	sent map[string]int
 }
 
 func NewWorkerPool(cfg WorkerPoolConfig) *WorkerPool {
@@ -73,7 +77,7 @@ func NewWorkerPool(cfg WorkerPoolConfig) *WorkerPool {
 	}
 	return &WorkerPool{
 		allowlist: allowlist, requiredSoftware: required, adTTL: cfg.AdTTL,
-		futureSkew: cfg.FutureSkew, ads: make(map[string]nostr.Event),
+		futureSkew: cfg.FutureSkew, ads: make(map[string]nostr.Event), sent: make(map[string]int),
 	}
 }
 
@@ -104,7 +108,18 @@ func (p *WorkerPool) HandleEvent(ev *nostr.Event, now time.Time) error {
 	copyEvent := *ev
 	copyEvent.Tags = ev.Tags.CloneDeep()
 	p.ads[author] = copyEvent
+	delete(p.sent, author) // the new ad's queue depth already counts them
 	return nil
+}
+
+// NoteDispatch records that a job was sent to the worker.
+func (p *WorkerPool) NoteDispatch(workerPubkey string) {
+	if p == nil {
+		return
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.sent[workerPubkey]++
 }
 
 // Select returns the deterministic best eligible worker. Canonical replacement
@@ -139,10 +154,14 @@ func (p *WorkerPool) selectWorker(now time.Time, jobBound time.Duration, payment
 		created := time.Unix(int64(ev.CreatedAt), 0)
 		if created.Before(now.Add(-p.adTTL)) {
 			delete(p.ads, author)
+			delete(p.sent, author)
 			continue
 		}
 		ad, err := parseWorkerAd(ev)
 		if err != nil || !p.eligible(ad, jobBound, paymentConfigured) {
+			continue
+		}
+		if ad.MaxJobs > 0 && ad.QueueDepth+p.sent[author] >= ad.MaxJobs {
 			continue
 		}
 		if mintURL != "" {
