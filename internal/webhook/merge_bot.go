@@ -11,6 +11,7 @@ import (
 	"path"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -79,7 +80,14 @@ type admittedPR struct {
 	m     store.Mapping
 	event nostr.Event
 	tip   string
+	tries int
 }
+
+// A pull request's event and its tip arrive separately and in either order.
+// The bot waits this long for the tip to be under refs/nostr/<event-id>.
+var tipWaitStep = 5 * time.Second
+
+const tipWaitTries = 120
 
 var mergeRepoName = regexp.MustCompile(`^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$`)
 var mergeSHA = regexp.MustCompile(`^([a-f0-9]{40}|[a-f0-9]{64})$`)
@@ -137,46 +145,105 @@ func NewMergeBot(ctx context.Context, configPath, dir string, st *store.SQLiteSt
 	return b, nil
 }
 
-// PullRequestAdmitted is how the bot hears of a pull request: the bridge
-// calls it when it has admitted the signed event and holds its tip, whether
-// the commits came by push or were fetched for an event seen on a relay.
-// Gitea sends no webhook for refs/nostr, so the webhook cannot be the only
-// way in. The call never blocks; the decision is made by the bot's worker.
-// Admission can repeat for the same revision, which is also the retry.
-func (b *MergeBot) PullRequestAdmitted(m store.Mapping, event nostr.Event, tip string) {
+// PullRequestSeen is how the bot hears of a pull request: the bridge calls
+// it when it has verified the signed event for a mapped repository. Gitea
+// sends no webhook for a push to refs/nostr, so the webhook cannot be the
+// way in. The call never blocks; the bot's worker waits for the tip to be
+// in the repository under refs/nostr/<event-id> and then decides. A
+// repeated call for the same event is harmless.
+func (b *MergeBot) PullRequestSeen(m store.Mapping, event nostr.Event, tip string) {
 	if b == nil {
 		return
 	}
 	if _, ok := b.cfg.Repositories[m.Owner+"/"+m.RepoName]; !ok {
 		return
 	}
-	id := event.ID.Hex()
+	b.enqueue(admittedPR{m: m, event: event, tip: tip}, false)
+}
+
+func (b *MergeBot) enqueue(pr admittedPR, again bool) {
+	id := pr.event.ID.Hex()
 	b.queueMu.Lock()
 	defer b.queueMu.Unlock()
-	if b.queued[id] {
+	if b.queued[id] && !again {
 		return
 	}
 	select {
-	case b.admitted <- admittedPR{m, event, tip}:
+	case b.admitted <- pr:
 		b.queued[id] = true
 	default:
-		b.logger.Error("merge bot: queue full, pull request not decided now", "repo", m.Owner+"/"+m.RepoName, "event", id)
+		delete(b.queued, id)
+		b.logger.Error("merge bot: queue full, pull request not decided now", "repo", pr.m.Owner+"/"+pr.m.RepoName, "event", id)
 	}
 }
 
 func (b *MergeBot) run(ctx context.Context) {
+	b.sweep(ctx)
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case pr := <-b.admitted:
 			id := pr.event.ID.Hex()
+			repo := pr.m.Owner + "/" + pr.m.RepoName
+			at, _ := exec.CommandContext(ctx, "git", "--git-dir", filepath.Join(b.dir, repo+".git"),
+				"rev-parse", "--verify", "--quiet", "refs/nostr/"+id).Output()
+			if strings.TrimSpace(string(at)) != pr.tip && pr.tries < tipWaitTries {
+				pr.tries++
+				time.AfterFunc(tipWaitStep, func() { b.enqueue(pr, true) })
+				continue
+			}
+			// Past the wait the decision is made anyway: a tip that never
+			// came is refused in the open instead of dropped in silence.
 			if err := b.admit(ctx, pr.m, &pr.event, id, pr.tip, time.Now()); err != nil && ctx.Err() == nil {
-				b.logger.Error("merge bot: admitted pull request not decided", "repo", pr.m.Owner+"/"+pr.m.RepoName, "event", id, "error", err)
+				b.logger.Error("merge bot: pull request not decided", "repo", repo, "event", id, "error", err)
 			}
 			b.queueMu.Lock()
 			delete(b.queued, id)
 			b.queueMu.Unlock()
+		}
+	}
+}
+
+// sweep decides, at start, every pull request already under refs/nostr that
+// has no decision: what was submitted while the bot was down or before it
+// could hear of it. Refs that are not pull requests are left alone.
+func (b *MergeBot) sweep(ctx context.Context) {
+	for repo := range b.cfg.Repositories {
+		var m store.Mapping
+		all, err := b.st.ListMappings(ctx)
+		for _, c := range all {
+			if c.Owner+"/"+c.RepoName == repo {
+				m = c
+			}
+		}
+		if err != nil || m.RepoName == "" {
+			b.logger.Warn("merge bot: sweep skipped, repository not mapped", "repo", repo, "error", err)
+			continue
+		}
+		out, err := exec.CommandContext(ctx, "git", "--git-dir", filepath.Join(b.dir, repo+".git"),
+			"for-each-ref", "--format=%(objectname) %(refname)", "refs/nostr/").Output()
+		if err != nil {
+			b.logger.Warn("merge bot: sweep could not list pull request refs", "repo", repo, "error", err)
+			continue
+		}
+		for _, line := range strings.Split(strings.TrimSpace(string(out)), "\n") {
+			tip, ref, ok := strings.Cut(line, " ")
+			id := strings.TrimPrefix(ref, "refs/nostr/")
+			if !ok || len(id) != 64 {
+				continue
+			}
+			if rows, err := b.st.MergeAttempts(ctx, repo, tip); err != nil || slices.ContainsFunc(rows, func(a store.MergeAttempt) bool {
+				return a.Ref == ref && a.State == "done"
+			}) {
+				continue
+			}
+			event, err := b.events.FetchEvent(ctx, id)
+			if err != nil || event == nil || (event.Kind != nostr.KindGitPullRequest && event.Kind != nostr.KindGitPullRequestUpdate) {
+				continue
+			}
+			b.logger.Info("merge bot: sweep found an undecided pull request", "repo", repo, "event", id, "commit", tip)
+			b.enqueue(admittedPR{m: m, event: *event, tip: tip}, false)
 		}
 	}
 }

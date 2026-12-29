@@ -751,6 +751,14 @@ signed kind 1618 (or a 1619 update) whose tip is pushed to
 needs no board task, grant, role or forge account, and no CI result. Whether
 it merges is the bot's decision.
 
+The bot hears of a pull request from the relay, not from Gitea: Gitea sends
+no webhook for a push to `refs/nostr/`. When the bridge has verified the
+signed event, the bot waits up to ten minutes for the tip to be under
+`refs/nostr/<event-id>` and then decides. At start it also decides every
+pull request already under `refs/nostr/` that has no decision, so nothing
+submitted while it was down is lost. A pull request whose tip the bridge
+cannot fetch from a clone URL is not rejected for that.
+
 Off by default. Set `MERGE_BOT_ENABLED=true` and `MERGE_BOT_CONFIG` to the
 absolute path of a YAML file such as:
 

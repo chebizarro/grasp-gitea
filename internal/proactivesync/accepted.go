@@ -9,7 +9,6 @@ import (
 	"strings"
 
 	"fiatjaf.com/nostr"
-	"github.com/sharegap/grasp-gitea/internal/nostrauthz"
 	"github.com/sharegap/grasp-gitea/internal/nostrstate"
 	"github.com/sharegap/grasp-gitea/internal/repoadmission"
 )
@@ -36,33 +35,14 @@ func (s *Service) ApplyGitFeed(ctx context.Context, admission *repoadmission.Ser
 			})
 		})
 	case nostr.KindGitPullRequest, nostr.KindGitPullRequestUpdate:
-		var tip string
-		err := admission.WithCurrentPR(ctx, item, func(path, oid string) error {
+		return admission.WithCurrentPR(ctx, item, func(path, oid string) error {
 			if err := admission.TrackPRRef(ctx, item.Coordinate, item.Event.ID.Hex(), oid); err != nil {
 				return err
 			}
-			if err := repoadmission.RepairAdmittedPRRef(ctx, path, item.Event.ID, oid); err != nil {
-				return err
-			}
-			tip = oid
-			return nil
+			return repoadmission.RepairAdmittedPRRef(ctx, path, item.Event.ID, oid)
 		})
-		// Told outside the placement gate: whoever listens may take long.
-		if err == nil && tip != "" && s.prAdmitted != nil {
-			s.prAdmitted(item.Coordinate, item.Event, tip)
-		}
-		return err
 	}
 	return nil
-}
-
-// SetPRAdmitted names who is told each time a pull request is admitted with
-// its tip in the repository under refs/nostr/<event-id>. The same revision
-// can be reported more than once; fn must not block.
-func (s *Service) SetPRAdmitted(fn func(c nostrauthz.RepositoryCoordinate, ev nostr.Event, tip string)) {
-	if s != nil {
-		s.prAdmitted = fn
-	}
 }
 
 // SnapshotLedger knows which repository-state events the bridge built itself

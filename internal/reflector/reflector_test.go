@@ -1117,3 +1117,36 @@ func signedEvent(t *testing.T, priv string, kind nostr.Kind, tags nostr.Tags, co
 	}
 	return ev
 }
+
+// A pull request's tip comes by a push to refs/nostr/<id>, usually just
+// after the event. A tip the bridge cannot fetch yet is not a rejection, and
+// whoever decides pull requests is told of the event either way.
+func TestReflectorPullRequestWithUnfetchableTipIsSeenNotRejected(t *testing.T) {
+	ctx := context.Background()
+	st, _, coord := newReflectorTestStore(t)
+	repo := setupReflectorGitRepo(t)
+	fake := newReflectorFakeGitea()
+	ts := httptest.NewServer(fake)
+	defer ts.Close()
+
+	r := New(st, gitea.NewClient(ts.URL, "tok"), repo.repositoriesDir, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	r.validateGitCloneURL = func(context.Context, string) error { return errors.New("resolved to unsafe address") }
+	rejectionPub := &reflectorFakePublisher{}
+	r.SetPatchRejectionPublisher(rejectionPub)
+	var seen []string
+	r.SetPullRequestSeen(func(_ store.Mapping, ev nostr.Event, tip string) { seen = append(seen, ev.ID.Hex()+" "+tip) })
+
+	tip := strings.Repeat("1f", 20)
+	ev := signedEvent(t, nostr.Generate().Hex(), nostr.KindGitPullRequest, nostr.Tags{
+		{"a", coord}, {"subject", "A change"}, {"c", tip}, {"clone", "https://git.example/acme/widget.git"},
+	}, "why")
+	if err := r.HandleEvent(ctx, ev, "wss://relay.test"); err != nil {
+		t.Fatal(err)
+	}
+	if got := rejectionPub.published(); len(got) != 0 {
+		t.Fatalf("published a rejection for a pull request whose tip had not arrived: %+v", got)
+	}
+	if len(seen) != 1 || seen[0] != ev.ID.Hex()+" "+tip {
+		t.Fatalf("pull request not reported: %v", seen)
+	}
+}

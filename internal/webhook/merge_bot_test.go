@@ -360,45 +360,85 @@ func TestModelJudge(t *testing.T) {
 	}
 }
 
-// Gitea sends no webhook for refs/nostr, so the bot must also decide when
-// the bridge tells it a pull request was admitted. Nothing is fetched then:
-// the bridge already holds the signed event.
-func TestMergeBotDecidesAnAdmittedPullRequestWithoutAWebhook(t *testing.T) {
-	f := newMergeFixture(t, "")
-	tip := f.commit("a.txt", "a\n", "add a")
-	event := nostr.Event{Kind: nostr.KindGitPullRequest, CreatedAt: nostr.Now(), Content: "why",
-		Tags: nostr.Tags{{"a", repoAddr(f.mapping)}, {"c", tip}, {"subject", "a change"}}}
-	if err := event.Sign(f.maintainer); err != nil {
-		t.Fatal(err)
-	}
-	id := event.ID.Hex()
-	f.git(f.work, "push", "-q", filepath.Join(f.dir, "acme", "widget.git"), tip+":refs/nostr/"+id)
-
-	// Admission repeats for the same revision; one decision is made.
-	f.bot.PullRequestAdmitted(f.mapping, event, tip)
-	f.bot.PullRequestAdmitted(f.mapping, event, tip)
-	deadline := time.Now().Add(10 * time.Second)
+// decided waits for the bot's worker to record a decision for tip.
+func (f *mergeFixture) decided(tip string) {
+	f.t.Helper()
+	deadline := time.Now().Add(15 * time.Second)
 	for {
 		rows, err := f.bot.st.MergeAttempts(context.Background(), "acme/widget", tip)
 		if err != nil {
-			t.Fatal(err)
+			f.t.Fatal(err)
 		}
 		if len(rows) == 1 && rows[0].State == "done" {
-			break
+			return
 		}
 		if time.Now().After(deadline) {
-			t.Fatalf("admitted pull request not decided: %+v", rows)
+			f.t.Fatalf("pull request not decided: %+v", rows)
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
+}
+
+func (f *mergeFixture) signed(tip string) nostr.Event {
+	f.t.Helper()
+	event := nostr.Event{Kind: nostr.KindGitPullRequest, CreatedAt: nostr.Now(), Content: "why",
+		Tags: nostr.Tags{{"a", repoAddr(f.mapping)}, {"c", tip}, {"subject", "a change"}}}
+	if err := event.Sign(f.maintainer); err != nil {
+		f.t.Fatal(err)
+	}
+	return event
+}
+
+// Gitea sends no webhook for a push to refs/nostr, so the bot decides when
+// the bridge tells it a pull request event was seen. The event usually comes
+// first; the bot waits for the tip and fetches nothing.
+func TestMergeBotDecidesASeenPullRequestOnceItsTipArrives(t *testing.T) {
+	tipWaitStep = 50 * time.Millisecond
+	f := newMergeFixture(t, "")
+	tip := f.commit("a.txt", "a\n", "add a")
+	event := f.signed(tip)
+
+	f.bot.PullRequestSeen(f.mapping, event, tip)
+	f.bot.PullRequestSeen(f.mapping, event, tip)
+	time.Sleep(200 * time.Millisecond)
+	if rows, _ := f.bot.st.MergeAttempts(context.Background(), "acme/widget", tip); len(rows) != 0 {
+		t.Fatalf("decided before the tip arrived: %+v", rows)
+	}
+	f.git(f.work, "push", "-q", filepath.Join(f.dir, "acme", "widget.git"), tip+":refs/nostr/"+event.ID.Hex())
+	f.decided(tip)
 	if f.head() != tip {
 		t.Fatalf("not merged: head %s", f.head())
 	}
 	// A repository the bot does not manage is ignored without queueing.
 	other := f.mapping
 	other.RepoName = "other"
-	f.bot.PullRequestAdmitted(other, event, tip)
+	f.bot.PullRequestSeen(other, event, tip)
 	if len(f.bot.admitted) != 0 {
 		t.Fatal("queued a pull request for an unmanaged repository")
+	}
+}
+
+// A pull request submitted while the bot could not hear of it is decided
+// when the bot next starts.
+func TestMergeBotSweepsUndecidedPullRequests(t *testing.T) {
+	f := newMergeFixture(t, "")
+	if err := f.bot.st.UpsertMapping(context.Background(), f.mapping); err != nil {
+		t.Fatal(err)
+	}
+	tip := f.commit("a.txt", "a\n", "add a")
+	event := f.signed(tip)
+	f.events[event.ID.Hex()] = &event
+	f.git(f.work, "push", "-q", filepath.Join(f.dir, "acme", "widget.git"), tip+":refs/nostr/"+event.ID.Hex())
+	// A ref whose event is not a pull request is left alone.
+	f.git(f.work, "push", "-q", filepath.Join(f.dir, "acme", "widget.git"), tip+":refs/nostr/"+strings.Repeat("ab", 32))
+
+	f.bot.sweep(context.Background())
+	f.decided(tip)
+	if f.head() != tip {
+		t.Fatalf("not merged: head %s", f.head())
+	}
+	f.bot.sweep(context.Background())
+	if len(f.bot.admitted) != 0 {
+		t.Fatal("swept a decided pull request again")
 	}
 }

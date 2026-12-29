@@ -69,6 +69,7 @@ type PatchRejectionPublisher interface {
 
 // Reflector reflects verified Nostr collaboration events into Gitea.
 type Reflector struct {
+	pullRequestSeen         func(store.Mapping, nostr.Event, string)
 	proposals               store.ProposalStore
 	proposalEcho            proposalEchoStore
 	parityGitGate           func(context.Context, nostr.Event, store.Mapping, func(func() error) error) (bool, error)
@@ -105,6 +106,13 @@ func (r *Reflector) SetParityGitGate(gate func(context.Context, nostr.Event, sto
 // SetLocalStatusAuthority disables relay fallback for private reflection.
 func (r *Reflector) SetLocalStatusAuthority(resolve func(context.Context, store.Mapping, nostr.PubKey) (bool, error)) {
 	r.localStatusAuthority = resolve
+}
+
+// SetPullRequestSeen names who is told when a verified pull request (kind
+// 1618) or pull request update (kind 1619) for a mapped repository is first
+// seen. The tip may not be in the repository yet. fn must not block.
+func (r *Reflector) SetPullRequestSeen(fn func(m store.Mapping, ev nostr.Event, tip string)) {
+	r.pullRequestSeen = fn
 }
 
 func (r *Reflector) SetStatusSyncEnabled(enabled bool) {
@@ -198,6 +206,12 @@ func (r *Reflector) handle(ctx context.Context, ev *nostr.Event, relayURL string
 	if !ok {
 		r.logger.Debug("reflector: ignoring event for unknown repo", "event", ev.ID.Hex(), "kind", int(ev.Kind), "relay", relayURL)
 		return nil
+	}
+
+	if r.pullRequestSeen != nil && (ev.Kind == nostr.KindGitPullRequest || ev.Kind == nostr.KindGitPullRequestUpdate) {
+		if tip := tagValue(ev.Tags, "c"); validSHA.MatchString(tip) {
+			r.pullRequestSeen(mapping, *ev, tip)
+		}
 	}
 
 	success := false
@@ -587,6 +601,14 @@ func (r *Reflector) reflectPatch(ctx context.Context, mapping store.Mapping, ev 
 
 	if validSHA.MatchString(tip) {
 		if err := r.materializeTipBranch(ctx, mapping, ev, repoPath, tip, branch); err != nil {
+			if ev.Kind == nostr.KindGitPullRequest {
+				// A pull request's tip arrives by a push to refs/nostr/<id>,
+				// usually a moment after the event. Not being able to fetch
+				// it from a clone URL says nothing against the request, so
+				// no rejection is published for it.
+				r.logger.Info("reflector: pull request tip not fetched; recording without PR creation", "event", ev.ID.Hex(), "tip", tip, "error", err)
+				return r.recordPatchOnly(ctx, mapping, ev, tip)
+			}
 			r.logger.Warn("reflector: failed to materialize patch tip; rejecting patch", "event", ev.ID.Hex(), "tip", tip, "error", err)
 			return r.recordPatchRejection(ctx, mapping, ev, tip, "materialize patch tip failed: "+err.Error())
 		}
