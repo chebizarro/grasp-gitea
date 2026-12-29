@@ -41,9 +41,10 @@ type mergeRepo struct {
 }
 
 type mergeConfig struct {
-	// DeciderURL and ReviewerURL are the base URLs of the decision service
-	// and of an OpenAI-compatible chat model. Both are needed by any
-	// repository with judgment on.
+	// DeciderURL is the base URL of the decision service, needed by any
+	// repository with judgment on. ReviewerURL named a second model that
+	// is no longer asked; the key is still read so that a configuration
+	// file written for the earlier build starts this one.
 	DeciderURL   string               `yaml:"decider_url"`
 	ReviewerURL  string               `yaml:"reviewer_url"`
 	Repositories map[string]mergeRepo `yaml:"repositories"`
@@ -144,7 +145,7 @@ func NewMergeBot(ctx context.Context, configPath, dir string, st *store.SQLiteSt
 		}
 	}
 	if judged {
-		if b.judge, err = newModelJudge(b.cfg.DeciderURL, b.cfg.ReviewerURL); err != nil {
+		if b.judge, err = newModelJudge(b.cfg.DeciderURL); err != nil {
 			return nil, err
 		}
 	}

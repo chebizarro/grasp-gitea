@@ -764,7 +764,6 @@ absolute path of a YAML file such as:
 
 ```yaml
 decider_url: http://llm.example.invalid:8081    # decision service, /v1/systemone
-reviewer_url: http://llm.example.invalid:8082   # OpenAI-compatible chat model
 repositories:
   fleet/example:
     protected_branch: main
@@ -789,9 +788,9 @@ The decision, in order. Each outcome is written as commit status
 | 7 | With `judgment: on`: the models raise no objection | `escalated: judgment_hold (<why>)` or `escalated: judgment_unavailable` |
 | 8 | Fast-forward, verified in one Git transaction | `merged: merged` |
 
-Judgment asks the decision service whether the change is badly written or off
-the roadmap, and the chat model whether it is malicious, with a one-sentence
-reason. Every answer is logged as `merge bot judgment`, so thresholds can be
+Judgment asks the decision service, in one call, whether the change is badly
+written, off the roadmap, or malicious. A `reviewer_url` key left in an older
+file is read and ignored. Every answer is logged as `merge bot judgment`, so thresholds can be
 set from real pull requests. A model can stop a merge; it cannot undo a
 refusal, and a model that cannot be reached escalates. The submitter's text is
 fenced and labelled as material, never as instruction. The interface

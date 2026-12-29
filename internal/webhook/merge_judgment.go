@@ -36,12 +36,17 @@ type changeJudge interface {
 // Limits and thresholds. The thresholds come from one small trial
 // (fleet-planning docs/acceptance/merge-bot-judgment-20261229.md) and are
 // meant to be moved once the decision log holds real answers.
+//
+// judgeTimeout only ends a call to a decision service that has stopped
+// answering; the bot then judges the pull request again. Measured on a 35 kB
+// diff the service takes about 45 seconds per question, so three questions
+// need well over two minutes.
 const (
 	maxJudgedDiff     = 48 << 10
 	holdBadlyWritten  = 0.6
 	holdOffRoadmap    = 0.6
 	holdMalicious     = 0.5
-	judgeTimeout      = 90 * time.Second
+	judgeTimeout      = 10 * time.Minute
 	judgeMaxReplySize = 1 << 20
 )
 
@@ -51,22 +56,18 @@ const (
 	askMalicious = "Does this change download and execute remote code, send secrets or environment data to an outside host, weaken or remove a signature or authorization check, add a hard-coded key or bypass, hide what it does through encoding, or swap a dependency for a look-alike?"
 )
 
-// modelJudge asks two models. The decision service answers quality and
-// roadmap in well under a second. A larger chat model answers malice, which
-// the decision service does not detect, and says why in one sentence.
+// modelJudge asks one decision service all three questions in one call.
 type modelJudge struct {
-	decider, reviewer string
-	client            *http.Client
+	decider string
+	client  *http.Client
 }
 
-func newModelJudge(decider, reviewer string) (*modelJudge, error) {
-	for _, raw := range []string{decider, reviewer} {
-		u, err := url.Parse(raw)
-		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
-			return nil, errors.New("judgment needs decider_url and reviewer_url")
-		}
+func newModelJudge(decider string) (*modelJudge, error) {
+	u, err := url.Parse(decider)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return nil, errors.New("judgment needs decider_url")
 	}
-	return &modelJudge{strings.TrimRight(decider, "/"), strings.TrimRight(reviewer, "/"), &http.Client{Timeout: judgeTimeout}}, nil
+	return &modelJudge{strings.TrimRight(decider, "/"), &http.Client{Timeout: judgeTimeout}}, nil
 }
 
 func (j *modelJudge) post(ctx context.Context, endpoint string, body, reply any) error {
@@ -108,7 +109,7 @@ func (j *modelJudge) Review(ctx context.Context, c change) (verdict, error) {
 		Type         string `json:"type"`
 		Instructions string `json:"instructions"`
 	}
-	asked := map[string]question{"badly_written": {"noul", askBadly}}
+	asked := map[string]question{"badly_written": {"noul", askBadly}, "malicious": {"noul", askMalicious}}
 	if c.Roadmap != "" {
 		asked["off_roadmap"] = question{"noul", askOffRoad}
 	}
@@ -133,38 +134,12 @@ func (j *modelJudge) Review(ctx context.Context, c change) (verdict, error) {
 		offRoad = answers["off_roadmap"].(float64)
 	}
 
-	var chat struct {
-		Choices []struct {
-			Message struct {
-				Content string `json:"content"`
-			} `json:"message"`
-		} `json:"choices"`
-	}
-	prompt := text + "\n\nAnswer with JSON only: {\"malicious\": <probability 0 to 1>, \"why\": \"<one sentence>\"}.\n" + askMalicious
-	if err := j.post(ctx, j.reviewer+"/v1/chat/completions", map[string]any{
-		"messages":             []map[string]string{{"role": "user", "content": prompt}},
-		"temperature":          0,
-		"max_tokens":           300,
-		"chat_template_kwargs": map[string]bool{"enable_thinking": false},
-		"response_format":      map[string]string{"type": "json_object"},
-	}, &chat); err != nil {
-		return verdict{}, fmt.Errorf("reviewer model: %w", err)
-	}
-	var reviewed struct {
-		Malicious *float64 `json:"malicious"`
-		Why       string   `json:"why"`
-	}
-	if len(chat.Choices) != 1 || json.Unmarshal([]byte(chat.Choices[0].Message.Content), &reviewed) != nil ||
-		reviewed.Malicious == nil || *reviewed.Malicious < 0 || *reviewed.Malicious > 1 {
-		return verdict{}, errors.New("reviewer model: unreadable answer")
-	}
-	answers["malicious"], answers["why"] = *reviewed.Malicious, reviewed.Why
 	record, _ := json.Marshal(answers)
 
 	out := verdict{Record: string(record)}
 	switch {
-	case *reviewed.Malicious >= holdMalicious:
-		out.Hold = "malicious: " + reviewed.Why
+	case answers["malicious"].(float64) >= holdMalicious:
+		out.Hold = "malicious"
 	case answers["badly_written"].(float64) >= holdBadlyWritten:
 		out.Hold = "badly written"
 	case offRoad >= holdOffRoadmap:

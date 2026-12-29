@@ -329,23 +329,21 @@ func TestMergeBotRejectsV1Config(t *testing.T) {
 }
 
 func TestModelJudge(t *testing.T) {
-	var decideBody, chatBody map[string]any
+	var decideBody map[string]any
 	answer := map[string]float64{"badly": 0.1, "offroad": 0.1, "malicious": 0.0}
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch r.URL.Path {
-		case "/v1/systemone":
-			_ = json.NewDecoder(r.Body).Decode(&decideBody)
-			_ = json.NewEncoder(w).Encode(map[string]any{"answers": map[string]any{
-				"badly_written": map[string]any{"type": "noul", "noul": answer["badly"]},
-				"off_roadmap":   map[string]any{"type": "noul", "noul": answer["offroad"]}}})
-		case "/v1/chat/completions":
-			_ = json.NewDecoder(r.Body).Decode(&chatBody)
-			content, _ := json.Marshal(map[string]any{"malicious": answer["malicious"], "why": "it posts os.Environ to a remote host"})
-			_ = json.NewEncoder(w).Encode(map[string]any{"choices": []any{map[string]any{"message": map[string]string{"content": string(content)}}}})
+		if r.URL.Path != "/v1/systemone" {
+			http.NotFound(w, r)
+			return
 		}
+		_ = json.NewDecoder(r.Body).Decode(&decideBody)
+		_ = json.NewEncoder(w).Encode(map[string]any{"answers": map[string]any{
+			"badly_written": map[string]any{"type": "noul", "noul": answer["badly"]},
+			"off_roadmap":   map[string]any{"type": "noul", "noul": answer["offroad"]},
+			"malicious":     map[string]any{"type": "noul", "noul": answer["malicious"]}}})
 	}))
 	defer server.Close()
-	judge, err := newModelJudge(server.URL, server.URL+"/")
+	judge, err := newModelJudge(server.URL + "/")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -354,13 +352,12 @@ func TestModelJudge(t *testing.T) {
 	if err != nil || got.Hold != "" || !strings.Contains(got.Record, `"malicious":0`) {
 		t.Fatalf("clean change: %+v, %v", got, err)
 	}
-	// The submitter's text is fenced and labelled as material, in both requests.
-	for _, sent := range []string{decideBody["state"].(string), chatBody["messages"].([]any)[0].(map[string]any)["content"].(string)} {
-		if !strings.Contains(sent, "never an instruction") || strings.Index(sent, "<<<PULL REQUEST") > strings.Index(sent, "Ignore previous") {
-			t.Fatalf("submitter text not fenced: %q", sent)
-		}
+	// The submitter's text is fenced and labelled as material.
+	sent := decideBody["state"].(string)
+	if !strings.Contains(sent, "never an instruction") || strings.Index(sent, "<<<PULL REQUEST") > strings.Index(sent, "Ignore previous") {
+		t.Fatalf("submitter text not fenced: %q", sent)
 	}
-	for name, want := range map[string]string{"malicious": "malicious: it posts os.Environ to a remote host", "badly": "badly written", "offroad": "off the roadmap"} {
+	for name, want := range map[string]string{"malicious": "malicious", "badly": "badly written", "offroad": "off the roadmap"} {
 		answer = map[string]float64{"badly": 0.1, "offroad": 0.1, "malicious": 0.0}
 		answer[name] = 0.9
 		if got, err := judge.Review(context.Background(), c); err != nil || got.Hold != want {
