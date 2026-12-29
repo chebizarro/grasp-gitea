@@ -364,6 +364,17 @@ func TestModelJudge(t *testing.T) {
 			t.Fatalf("%s: %+v, %v", name, got, err)
 		}
 	}
+	// The service's other answer shape: a choice and the confidence in it.
+	shaped := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		no := map[string]any{"choice": false, "confidence": 0.99}
+		_ = json.NewEncoder(w).Encode(map[string]any{"answers": map[string]any{
+			"badly_written": no, "off_roadmap": no, "malicious": map[string]any{"choice": true, "confidence": 0.9}}})
+	}))
+	defer shaped.Close()
+	other, _ := newModelJudge(shaped.URL)
+	if got, err := other.Review(context.Background(), c); err != nil || got.Hold != "malicious" {
+		t.Fatalf("choice and confidence answer: %+v, %v", got, err)
+	}
 	if _, err := judge.Review(context.Background(), change{Diff: strings.Repeat("x", maxJudgedDiff+1)}); err == nil {
 		t.Fatal("an oversized change must not be judged as fine")
 	}
