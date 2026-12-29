@@ -1,4 +1,4 @@
-From ce1b177778befd143153e7a634ee217dd8fd63c7 Mon Sep 17 00:00:00 2001
+From 9a3690eb3ca72d05e119b30214dc1945a9c281df Mon Sep 17 00:00:00 2001
 From: Biz <chebizarro@gmail.com>
 Date: Sat, 5 Dec 2026 09:38:36 -0800
 Subject: [PATCH] khatru: fix data race between broadcasts and listener changes
@@ -14,90 +14,401 @@ put back into setPool and handed to another kind or author. The race
 detector reports it as e.g. listener.go:86 (Add) vs listener.go:217
 (Slice).
 
-Treat stored sets as immutable instead: the writers, which are already
-serialized by Relay.clientsMutex, now build a modified copy and store it
-(through xsync's Compute for the per-author/per-kind maps and through an
-atomic.Value for the two fallback sets), so a broadcast keeps iterating a
-consistent snapshot. Sets are no longer pooled, since an old snapshot may
+Each index entry is now an ssidList, a sorted []int whose elements are
+never written again once it is stored:
+
+- Adding appends. ssids only grow, so the list stays sorted. When the
+  backing array has spare capacity the new ssid is written past the end
+  of every list stored so far, where no broadcast reads; storing the
+  longer list (an atomic pointer store, inside xsync's Compute or an
+  atomic.Pointer for the two fallback lists) publishes it. Amortised
+  O(1).
+- Removing deletes the subscription from d.subscriptions first, which
+  candidates() already checks for every ssid, and leaves the list alone
+  except for a stale counter. Once stale reaches a quarter of the list,
+  the live ssids are copied into a new array. Amortised O(1); the current
+  list holds less than a third more ssids than live listeners.
+
+Writers are still serialized by Relay.clientsMutex. Broadcasts stay
+lock-free and allocation-free. setPool is removed, since an old list may
 still be in use by a broadcast.
 
-The broadcast path stays lock-free and allocation-free. Adding or
-removing a listener now copies the sets it touches, which is O(n) in the
-number of listeners sharing that author/kind/fallback set.
+An earlier draft copied the whole set on every add and remove. That made
+building up n listeners on one key O(n^2) and made upstream's
+FuzzRandomListenerClientRemoving time out under -fuzz (63,308 listeners:
+11.2s, against 0.17s on master). With this change the same input takes
+0.04s.
 
-The new tests drive real websocket connections against a relay while
-other goroutines call BroadcastEvent, one interleaving per test (new REQ,
-CLOSE, disconnect, REQ replacing a subscription id, and removal by id
+listener_race_test.go drives real websocket connections against a relay
+while other goroutines call BroadcastEvent, one interleaving per test (new
+REQ, CLOSE, disconnect, REQ replacing a subscription id, and removal by id
 racing removal by connection), plus a delivery test checking that
 listeners open for the whole run get every matching event exactly once
 and that nothing is delivered after a removal was acknowledged.
+dispatcher_snapshot_test.go covers the new lists directly: a broadcast
+holding a list while adds write into its spare capacity and removals
+compact it, adding again after removing on the same key (including
+filters that repeat an author or kind), concurrent broadcasts during
+adds and removes, and a bound on bytes allocated while building up and
+removing 10,000 listeners on one kind, so quadratic copying cannot
+return unnoticed.
 
-Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
 ---
- khatru/listener.go           |  86 +++---
- khatru/listener_race_test.go | 562 +++++++++++++++++++++++++++++++++++
- 2 files changed, 608 insertions(+), 40 deletions(-)
+ khatru/dispatcher_snapshot_test.go | 235 +++++++++++
+ khatru/listener.go                 | 207 ++++++----
+ khatru/listener_race_test.go       | 621 +++++++++++++++++++++++++++++
+ 3 files changed, 980 insertions(+), 83 deletions(-)
+ create mode 100644 khatru/dispatcher_snapshot_test.go
  create mode 100644 khatru/listener_race_test.go
 
+diff --git a/khatru/dispatcher_snapshot_test.go b/khatru/dispatcher_snapshot_test.go
+new file mode 100644
+index 0000000..ae4bebd
+--- /dev/null
++++ b/khatru/dispatcher_snapshot_test.go
+@@ -0,0 +1,235 @@
++package khatru
++
++import (
++	"fmt"
++	"runtime"
++	"slices"
++	"strconv"
++	"testing"
++
++	"fiatjaf.com/nostr"
++	"github.com/stretchr/testify/require"
++)
++
++// These tests use the dispatcher directly. They cover what its append-only lists make risky: adds
++// writing into spare capacity of an array that a broadcast is iterating, removals that only mark
++// ssids stale until the list is compacted, and adding again after removing.
++
++// dispatcherFilters are raceFilters plus one that repeats its author and its kind
++var dispatcherFilters = append(slices.Clone(raceFilters), nostr.Filter{
++	Authors: []nostr.PubKey{raceAuthor, raceAuthor},
++	Kinds:   []nostr.Kind{raceKind, raceKind},
++})
++
++func requireDispatcherMatches(t *testing.T, d *dispatcher, active map[int]subscription) {
++	t.Helper()
++	for seq := range uint64(4) {
++		evt := raceEvent(seq)
++		require.Equal(t, expectedDispatcherCandidates(active, evt), collectedDispatcherCandidates(d, evt), "event %d", seq)
++	}
++}
++
++func TestDispatcherIterationKeepsItsSnapshot(t *testing.T) {
++	d := newDispatcher()
++	filter := nostr.Filter{Kinds: []nostr.Kind{raceKind}}
++	evt := nostr.Event{Kind: raceKind, PubKey: raceOtherAuthor}
++	active := make(map[int]subscription)
++	add := func(id string) int {
++		sub := subscription{id: id, filter: filter}
++		ssid := d.addSubscription(sub)
++		active[ssid] = sub
++		return ssid
++	}
++
++	for i := range 3 {
++		add("old-" + strconv.Itoa(i))
++	}
++	iterated, _ := d.byKind.Load(raceKind)
++	require.Greater(t, cap(iterated.ssids), len(iterated.ssids), "the list must have a free slot for this test")
++
++	seen := make([]string, 0, 3)
++	for sub := range d.candidates(evt) {
++		seen = append(seen, sub.id)
++		if len(seen) > 1 {
++			continue
++		}
++
++		// the broadcast is now iterating the 3-element list. the next add writes into its free slot
++		add("new-0")
++		grown, _ := d.byKind.Load(raceKind)
++		require.Len(t, grown.ssids, 4)
++		require.Same(t, &iterated.ssids[0], &grown.ssids[0], "the add should have reused the iterated array")
++
++		// grow the list past its capacity, then remove new listeners until it gets compacted
++		added := make([]int, 0, 20)
++		for i := 1; i < 20; i++ {
++			added = append(added, add("new-"+strconv.Itoa(i)))
++		}
++		for _, ssid := range added[:15] {
++			d.removeSubscription(ssid)
++			delete(active, ssid)
++		}
++		compacted, _ := d.byKind.Load(raceKind)
++		require.Less(t, len(compacted.ssids), 20, "the list should have been compacted")
++
++		// and add into the compacted list
++		for i := 20; i < 25; i++ {
++			add("new-" + strconv.Itoa(i))
++		}
++	}
++
++	require.Equal(t, []string{"old-0", "old-1", "old-2"}, seen)
++	require.Equal(t, expectedDispatcherCandidates(active, evt), collectedDispatcherCandidates(&d, evt))
++}
++
++func TestDispatcherAddAfterRemove(t *testing.T) {
++	for f, filter := range dispatcherFilters {
++		t.Run(strconv.Itoa(f), func(t *testing.T) {
++			d := newDispatcher()
++			active := make(map[int]subscription)
++			serial := 0
++			add := func(n int) {
++				for range n {
++					serial++
++					sub := subscription{id: strconv.Itoa(serial), filter: filter}
++					active[d.addSubscription(sub)] = sub
++				}
++			}
++			remove := func(n int) {
++				for ssid := range active {
++					if n == 0 {
++						break
++					}
++					d.removeSubscription(ssid)
++					delete(active, ssid)
++					n--
++				}
++			}
++			requireIndexEmpty := func() {
++				require.Zero(t, d.subscriptions.Size())
++				require.Zero(t, d.byAuthor.Size())
++				require.Zero(t, d.byKind.Size())
++				require.Empty(t, d.fallbackTags.load().ssids)
++				require.Empty(t, d.fallbackNothing.load().ssids)
++			}
++
++			for range 3 {
++				add(4)
++				requireDispatcherMatches(t, &d, active)
++				remove(3) // compacts the list on the way
++				requireDispatcherMatches(t, &d, active)
++				add(3)
++				requireDispatcherMatches(t, &d, active)
++				remove(len(active))
++				requireDispatcherMatches(t, &d, active)
++				requireIndexEmpty()
++			}
++
++			// removing twice, or removing what was never added, changes nothing
++			add(2)
++			for ssid := range active {
++				d.removeSubscription(ssid)
++				d.removeSubscription(ssid)
++				delete(active, ssid)
++				break
++			}
++			d.removeSubscription(serial + 100)
++			requireDispatcherMatches(t, &d, active)
++			remove(len(active))
++			requireIndexEmpty()
++		})
++	}
++}
++
++// one goroutine adds and removes listeners, as the relay does under clientsMutex, while another
++// keeps iterating candidates() and checks that every listener present the whole time is yielded
++// exactly once and nothing is yielded twice. run with -race.
++func TestDispatcherBroadcastVsAddRemove(t *testing.T) {
++	d := newDispatcher()
++	stable := make(map[string]nostr.Filter, len(dispatcherFilters))
++	for i, filter := range dispatcherFilters {
++		id := "stable-" + strconv.Itoa(i)
++		stable[id] = filter
++		d.addSubscription(subscription{id: id, filter: filter})
++	}
++
++	started := make(chan struct{})
++	done := make(chan struct{})
++	failure := make(chan string, 1)
++	passes := 0
++	go func() {
++		defer close(failure)
++		close(started)
++		for seq := uint64(0); ; seq++ {
++			select {
++			case <-done:
++				return
++			default:
++			}
++			passes++
++
++			evt := raceEvent(seq)
++			counts := make(map[string]int)
++			for sub := range d.candidates(evt) {
++				counts[sub.id]++
++			}
++			for id, n := range counts {
++				if n > 1 {
++					failure <- fmt.Sprintf("%s yielded %d times for event %d", id, n, seq)
++					return
++				}
++			}
++			for id, filter := range stable {
++				if want := filter.Matches(evt); want != (counts[id] == 1) {
++					failure <- fmt.Sprintf("%s yielded %d times for event %d, matches=%v", id, counts[id], seq, want)
++					return
++				}
++			}
++		}
++	}()
++
++	<-started
++	live := make([]int, 0, 64)
++	for i := range 20_000 {
++		filter := dispatcherFilters[i%len(dispatcherFilters)]
++		live = append(live, d.addSubscription(subscription{id: "churn-" + strconv.Itoa(i), filter: filter}))
++		if i%3 == 2 || len(live) > 50 {
++			// remove from the middle, so lists get compacted while being iterated
++			idx := len(live) / 2
++			d.removeSubscription(live[idx])
++			live = slices.Delete(live, idx, idx+1)
++		}
++	}
++	close(done)
++
++	if msg, failed := <-failure; failed {
++		t.Fatal(msg)
++	}
++	t.Logf("%d broadcasts ran during the changes", passes)
++}
++
++// building up n listeners on one key and removing them again must cost O(n) in total. copying the
++// list on every add or remove makes it O(n²) (for n = 10,000 that is about 400 MB copied).
++// measured in bytes allocated rather than time, so a slow machine can't make it fail.
++func TestDispatcherManyListenersOnOneKind(t *testing.T) {
++	const n = 10_000
++	d := newDispatcher()
++	filter := nostr.Filter{Kinds: []nostr.Kind{raceKind}}
++	ssids := make([]int, 0, n)
++
++	var before, after runtime.MemStats
++	runtime.ReadMemStats(&before)
++	for range n {
++		ssids = append(ssids, d.addSubscription(subscription{filter: filter}))
++	}
++	for i := range ssids {
++		// strided, as when the clients that own them disconnect one after the other
++		d.removeSubscription(ssids[(i*7919)%n])
++	}
++	runtime.ReadMemStats(&after)
++
++	allocated := after.TotalAlloc - before.TotalAlloc
++	t.Logf("%d listeners added and removed, %d bytes allocated", n, allocated)
++	require.Less(t, allocated, uint64(64<<20))
++	require.Zero(t, d.byKind.Size())
++}
 diff --git a/khatru/listener.go b/khatru/listener.go
-index fa02dee..9356316 100644
+index fa02dee..87fe8da 100644
 --- a/khatru/listener.go
 +++ b/khatru/listener.go
-@@ -4,7 +4,7 @@ import (
+@@ -4,9 +4,9 @@ import (
  	"context"
  	"errors"
  	"iter"
 -	"sync"
++	"slices"
 +	"sync/atomic"
  
- 	"fiatjaf.com/lib/set"
+-	"fiatjaf.com/lib/set"
  	"fiatjaf.com/nostr"
-@@ -32,27 +32,45 @@ type subscription struct {
+ 	"github.com/puzpuzpuz/xsync/v3"
+ )
+@@ -31,28 +31,89 @@ type subscription struct {
+ 	ws     *WebSocket
  }
  
++// dispatcher indexes listeners so a broadcast only looks at the ones that can match.
++//
++// candidates() reads the index without any lock, concurrently with the writers
++// (addSubscription and removeSubscription). Writers must be serialized by the caller, which
++// Relay does by calling them only under clientsMutex. See ssidList for why reading is safe.
  type dispatcher struct {
--	serial          int
--	subscriptions   *xsync.MapOf[int, subscription]
-+	serial        int
-+	subscriptions *xsync.MapOf[int, subscription]
-+
-+	// candidates() reads these sets without locks while events are being broadcast, so a set must
-+	// never be modified once stored: addSubscription() and removeSubscription(), which are
-+	// serialized by Relay.clientsMutex, store a modified copy instead (see setWith/setWithout).
- 	byAuthor        *xsync.MapOf[nostr.PubKey, set.Set[int]]
- 	byKind          *xsync.MapOf[nostr.Kind, set.Set[int]]
+ 	serial          int
+ 	subscriptions   *xsync.MapOf[int, subscription]
+-	byAuthor        *xsync.MapOf[nostr.PubKey, set.Set[int]]
+-	byKind          *xsync.MapOf[nostr.Kind, set.Set[int]]
 -	fallbackTags    set.Set[int]
 -	fallbackNothing set.Set[int]
-+	fallbackTags    atomic.Value // set.Set[int]
-+	fallbackNothing atomic.Value // set.Set[int]
-+}
-+
-+var emptySet = set.NewSliceSet[int]()
-+
-+// setWith returns a copy of s with ssid added, leaving s untouched
-+func setWith(s set.Set[int], ssid int) set.Set[int] {
-+	return s.Union(set.NewSliceSet(ssid))
-+}
-+
-+// setWithout returns a copy of s without ssid, leaving s untouched
-+func setWithout(s set.Set[int], ssid int) set.Set[int] {
-+	if !s.Has(ssid) {
-+		return s
-+	}
-+	return s.Difference(set.NewSliceSet(ssid))
++	byAuthor        *xsync.MapOf[nostr.PubKey, ssidList]
++	byKind          *xsync.MapOf[nostr.Kind, ssidList]
++	fallbackTags    atomicSSIDList
++	fallbackNothing atomicSSIDList
  }
  
 -var setPool = sync.Pool{
 -	New: func() any {
 -		return set.NewEmptySliceSetReusing[int](make([]int, 0, 10))
 -	},
-+func loadSet(v *atomic.Value) set.Set[int] {
-+	if s, ok := v.Load().(set.Set[int]); ok {
-+		return s
-+	}
-+	return emptySet
++// ssidList is one entry of the index. a broadcast may be iterating it at any time, so once it is
++// stored no element of ssids is ever written again:
++//   - adding appends. ssids only grow, so ssids stays sorted. if the backing array has spare
++//     capacity the new ssid goes there, past the end of every list stored so far, so no broadcast
++//     can be reading that slot; storing the longer list is what publishes it.
++//   - removing leaves ssids alone. the subscription is deleted from dispatcher.subscriptions, which
++//     candidates() already checks for every ssid, and stale is incremented. once stale reaches a
++//     quarter of the list, the live ssids are copied into a new array. so the current list holds
++//     less than a third more ssids than live listeners (a broadcast that loaded an older list may
++//     scan more, skipping the removed ones).
++type ssidList struct {
++	ssids []int
++	// after each completed removal, at least the number of removed ssids still in ssids. it can be
++	// more, when a filter repeats an author or kind, which only makes compaction come earlier.
++	stale int
  }
  
++func (l ssidList) with(ssid int) ssidList {
++	if n := len(l.ssids); n > 0 && l.ssids[n-1] == ssid {
++		return l // the same author or kind appears more than once in the filter
++	}
++	l.ssids = append(l.ssids, ssid)
++	return l
++}
++
++func (l ssidList) has(ssid int) bool {
++	_, exists := slices.BinarySearch(l.ssids, ssid)
++	return exists
++}
++
++// afterRemoval must be called, after a subscription has been deleted from d.subscriptions, once
++// for each index entry it was added to. an empty result means the entry can be dropped.
++func (d *dispatcher) afterRemoval(l ssidList) ssidList {
++	l.stale++
++	if l.stale*4 < len(l.ssids) {
++		return l
++	}
++
++	// a new array, never the old one: a broadcast may still be reading it, and its free slots
++	// would otherwise be written by later adds.
++	live := make([]int, 0, len(l.ssids))
++	for _, ssid := range l.ssids {
++		if _, ok := d.subscriptions.Load(ssid); ok {
++			live = append(live, ssid)
++		}
++	}
++	if len(live) == 0 {
++		return ssidList{}
++	}
++	return ssidList{ssids: live}
++}
++
++// atomicSSIDList holds an ssidList that is not stored in one of the xsync maps.
++type atomicSSIDList struct{ p atomic.Pointer[ssidList] }
++
++func (a *atomicSSIDList) load() ssidList {
++	if l := a.p.Load(); l != nil {
++		return *l
++	}
++	return ssidList{}
++}
++
++func (a *atomicSSIDList) store(l ssidList) { a.p.Store(&l) }
++
  func newDispatcher() dispatcher {
  	return dispatcher{
 -		subscriptions:   xsync.NewMapOf[int, subscription](),
@@ -106,34 +417,38 @@ index fa02dee..9356316 100644
 -		fallbackTags:    setPool.Get().(set.Set[int]),
 -		fallbackNothing: setPool.Get().(set.Set[int]),
 +		subscriptions: xsync.NewMapOf[int, subscription](),
-+		byAuthor:      xsync.NewMapOf[nostr.PubKey, set.Set[int]](),
-+		byKind:        xsync.NewMapOf[nostr.Kind, set.Set[int]](),
++		byAuthor:      xsync.NewMapOf[nostr.PubKey, ssidList](),
++		byKind:        xsync.NewMapOf[nostr.Kind, ssidList](),
  	}
  }
  
-@@ -68,10 +86,9 @@ func (d *dispatcher) addSubscription(sub subscription) int {
+@@ -66,12 +127,8 @@ func (d *dispatcher) addSubscription(sub subscription) int {
+ 	if sub.filter.Authors != nil {
+ 		indexed = true
  		for _, author := range sub.filter.Authors {
- 			d.byAuthor.Compute(author, func(s set.Set[int], loaded bool) (set.Set[int], bool) {
- 				if !loaded {
+-			d.byAuthor.Compute(author, func(s set.Set[int], loaded bool) (set.Set[int], bool) {
+-				if !loaded {
 -					s = setPool.Get().(set.Set[int])
-+					s = emptySet
- 				}
+-				}
 -				s.Add(ssid)
 -				return s, false
-+				return setWith(s, ssid), false
++			d.byAuthor.Compute(author, func(l ssidList, _ bool) (ssidList, bool) {
++				return l.with(ssid), false
  			})
  		}
  	}
-@@ -81,19 +98,18 @@ func (d *dispatcher) addSubscription(sub subscription) int {
+@@ -79,21 +136,17 @@ func (d *dispatcher) addSubscription(sub subscription) int {
+ 	if sub.filter.Kinds != nil {
+ 		indexed = true
  		for _, kind := range sub.filter.Kinds {
- 			d.byKind.Compute(kind, func(s set.Set[int], loaded bool) (set.Set[int], bool) {
- 				if !loaded {
+-			d.byKind.Compute(kind, func(s set.Set[int], loaded bool) (set.Set[int], bool) {
+-				if !loaded {
 -					s = setPool.Get().(set.Set[int])
-+					s = emptySet
- 				}
+-				}
 -				s.Add(ssid)
 -				return s, false
-+				return setWith(s, ssid), false
++			d.byKind.Compute(kind, func(l ssidList, _ bool) (ssidList, bool) {
++				return l.with(ssid), false
  			})
  		}
  	}
@@ -141,80 +456,177 @@ index fa02dee..9356316 100644
  	if !indexed {
  		if sub.filter.Tags != nil {
 -			d.fallbackTags.Add(ssid)
-+			d.fallbackTags.Store(setWith(loadSet(&d.fallbackTags), ssid))
++			d.fallbackTags.store(d.fallbackTags.load().with(ssid))
  		} else {
 -			d.fallbackNothing.Add(ssid)
-+			d.fallbackNothing.Store(setWith(loadSet(&d.fallbackNothing), ssid))
++			d.fallbackNothing.store(d.fallbackNothing.load().with(ssid))
  		}
  	}
  
-@@ -115,13 +131,8 @@ func (d *dispatcher) removeSubscription(ssid int) nostr.Filter {
- 					if !loaded {
- 						return s, true
- 					}
--					s.Remove(ssid)
--
--					delete := s.Len() == 0
--					if delete {
--						setPool.Put(s)
--					}
--					return s, delete
-+					s = setWithout(s, ssid)
-+					return s, s.Len() == 0
- 				})
- 			}
- 		}
-@@ -133,22 +144,17 @@ func (d *dispatcher) removeSubscription(ssid int) nostr.Filter {
- 					if !loaded {
- 						return s, true
- 					}
--					s.Remove(ssid)
--
--					delete := s.Len() == 0
--					if delete {
--						setPool.Put(s)
--					}
--					return s, delete
-+					s = setWithout(s, ssid)
-+					return s, s.Len() == 0
- 				})
- 			}
- 		}
+@@ -101,61 +154,49 @@ func (d *dispatcher) addSubscription(sub subscription) int {
+ }
  
- 		if !indexed {
- 			if sub.filter.Tags != nil {
+ func (d *dispatcher) removeSubscription(ssid int) nostr.Filter {
+-	var filter nostr.Filter
+-
+-	d.subscriptions.Compute(ssid, func(sub subscription, loaded bool) (subscription, bool) {
+-		indexed := false
+-
+-		filter = sub.filter
++	// from here on candidates() skips this ssid, wherever it still is in the index
++	sub, ok := d.subscriptions.LoadAndDelete(ssid)
++	if !ok {
++		return nostr.Filter{}
++	}
+ 
+-		if sub.filter.Authors != nil {
+-			indexed = true
+-			for _, author := range sub.filter.Authors {
+-				d.byAuthor.Compute(author, func(s set.Set[int], loaded bool) (set.Set[int], bool) {
+-					if !loaded {
+-						return s, true
+-					}
+-					s.Remove(ssid)
++	indexed := false
+ 
+-					delete := s.Len() == 0
+-					if delete {
+-						setPool.Put(s)
+-					}
+-					return s, delete
+-				})
+-			}
++	if sub.filter.Authors != nil {
++		indexed = true
++		for _, author := range sub.filter.Authors {
++			d.byAuthor.Compute(author, func(l ssidList, loaded bool) (ssidList, bool) {
++				if !loaded {
++					return l, true
++				}
++				l = d.afterRemoval(l)
++				return l, len(l.ssids) == 0
++			})
+ 		}
++	}
+ 
+-		if sub.filter.Kinds != nil {
+-			indexed = true
+-			for _, kind := range sub.filter.Kinds {
+-				d.byKind.Compute(kind, func(s set.Set[int], loaded bool) (set.Set[int], bool) {
+-					if !loaded {
+-						return s, true
+-					}
+-					s.Remove(ssid)
+-
+-					delete := s.Len() == 0
+-					if delete {
+-						setPool.Put(s)
+-					}
+-					return s, delete
+-				})
+-			}
++	if sub.filter.Kinds != nil {
++		indexed = true
++		for _, kind := range sub.filter.Kinds {
++			d.byKind.Compute(kind, func(l ssidList, loaded bool) (ssidList, bool) {
++				if !loaded {
++					return l, true
++				}
++				l = d.afterRemoval(l)
++				return l, len(l.ssids) == 0
++			})
+ 		}
++	}
+ 
+-		if !indexed {
+-			if sub.filter.Tags != nil {
 -				d.fallbackTags.Remove(ssid)
-+				d.fallbackTags.Store(setWithout(loadSet(&d.fallbackTags), ssid))
- 			} else {
+-			} else {
 -				d.fallbackNothing.Remove(ssid)
-+				d.fallbackNothing.Store(setWithout(loadSet(&d.fallbackNothing), ssid))
- 			}
+-			}
++	if !indexed {
++		if sub.filter.Tags != nil {
++			d.fallbackTags.store(d.afterRemoval(d.fallbackTags.load()))
++		} else {
++			d.fallbackNothing.store(d.afterRemoval(d.fallbackNothing.load()))
  		}
++	}
  
-@@ -234,7 +240,7 @@ func (d *dispatcher) candidates(event nostr.Event) iter.Seq[subscription] {
+-		return sub, true
+-	})
+-
+-	return filter
++	return sub.filter
+ }
+ 
+ func (d *dispatcher) candidates(event nostr.Event) iter.Seq[subscription] {
+@@ -164,13 +205,13 @@ func (d *dispatcher) candidates(event nostr.Event) iter.Seq[subscription] {
+ 		kindSubs, hasKindSubs := d.byKind.Load(event.Kind)
+ 
+ 		if hasAuthorSubs && hasKindSubs {
+-			for _, ssid := range authorSubs.Slice() {
++			for _, ssid := range authorSubs.ssids {
+ 				sub, ok := d.subscriptions.Load(ssid)
+ 				if !ok {
+ 					continue
+ 				}
+ 
+-				if kindSubs.Has(ssid) || sub.filter.Kinds == nil {
++				if kindSubs.has(ssid) || sub.filter.Kinds == nil {
+ 					if filterMatchesTimestampConstraintsAndTags(sub.filter, event) {
+ 						if !yield(sub) {
+ 							return
+@@ -179,7 +220,7 @@ func (d *dispatcher) candidates(event nostr.Event) iter.Seq[subscription] {
+ 				}
+ 			}
+ 
+-			for _, ssid := range kindSubs.Slice() {
++			for _, ssid := range kindSubs.ssids {
+ 				sub, ok := d.subscriptions.Load(ssid)
+ 				if !ok {
+ 					continue
+@@ -196,7 +237,7 @@ func (d *dispatcher) candidates(event nostr.Event) iter.Seq[subscription] {
+ 				}
+ 			}
+ 		} else if hasAuthorSubs {
+-			for _, ssid := range authorSubs.Slice() {
++			for _, ssid := range authorSubs.ssids {
+ 				sub, ok := d.subscriptions.Load(ssid)
+ 				if !ok {
+ 					continue
+@@ -214,7 +255,7 @@ func (d *dispatcher) candidates(event nostr.Event) iter.Seq[subscription] {
+ 				}
+ 			}
+ 		} else if hasKindSubs {
+-			for _, ssid := range kindSubs.Slice() {
++			for _, ssid := range kindSubs.ssids {
+ 				sub, ok := d.subscriptions.Load(ssid)
+ 				if !ok {
+ 					continue
+@@ -234,7 +275,7 @@ func (d *dispatcher) candidates(event nostr.Event) iter.Seq[subscription] {
  		}
  
  		if len(event.Tags) > 0 {
 -			for _, ssid := range d.fallbackTags.Slice() {
-+			for _, ssid := range loadSet(&d.fallbackTags).Slice() {
++			for _, ssid := range d.fallbackTags.load().ssids {
  				sub, ok := d.subscriptions.Load(ssid)
  				if !ok {
  					continue
-@@ -248,7 +254,7 @@ func (d *dispatcher) candidates(event nostr.Event) iter.Seq[subscription] {
+@@ -248,7 +289,7 @@ func (d *dispatcher) candidates(event nostr.Event) iter.Seq[subscription] {
  			}
  		}
  
 -		for _, ssid := range d.fallbackNothing.Slice() {
-+		for _, ssid := range loadSet(&d.fallbackNothing).Slice() {
++		for _, ssid := range d.fallbackNothing.load().ssids {
  			sub, ok := d.subscriptions.Load(ssid)
  			if !ok {
  				continue
 diff --git a/khatru/listener_race_test.go b/khatru/listener_race_test.go
 new file mode 100644
-index 0000000..2e46d14
+index 0000000..e2234cd
 --- /dev/null
 +++ b/khatru/listener_race_test.go
-@@ -0,0 +1,562 @@
+@@ -0,0 +1,621 @@
 +package khatru
 +
 +import (
@@ -775,6 +1187,65 @@ index 0000000..2e46d14
 +	for b.Loop() {
 +		d.removeSubscription(d.addSubscription(subscription{id: "x", filter: raceFilters[i%len(raceFilters)]}))
 +		i++
++	}
++}
++
++// building up n listeners on one kind, then removing them all in a different order
++func BenchmarkDispatcherOneKindBuildUp(b *testing.B) {
++	filter := nostr.Filter{Kinds: []nostr.Kind{raceKind}}
++	for _, n := range []int{1_000, 10_000, 63_308} {
++		ssids := make([]int, n)
++		b.Run("add/"+strconv.Itoa(n), func(b *testing.B) {
++			for b.Loop() {
++				d := newDispatcher()
++				for i := range n {
++					ssids[i] = d.addSubscription(subscription{filter: filter})
++				}
++			}
++		})
++		b.Run("add+remove/"+strconv.Itoa(n), func(b *testing.B) {
++			for b.Loop() {
++				d := newDispatcher()
++				for i := range n {
++					ssids[i] = d.addSubscription(subscription{filter: filter})
++				}
++				for i := range n {
++					d.removeSubscription(ssids[(i*7919)%n])
++				}
++			}
++		})
++	}
++}
++
++// one broadcast to n listeners on one kind. "after-removals" then adds n/3-1 more listeners and
++// removes them, which leaves as many removed ssids in the list as the dispatcher ever keeps.
++func BenchmarkDispatcherOneKindCandidates(b *testing.B) {
++	filter := nostr.Filter{Kinds: []nostr.Kind{raceKind}}
++	evt := nostr.Event{Kind: raceKind, PubKey: raceOtherAuthor}
++	for _, n := range []int{1_000, 100_000} {
++		for _, removed := range []int{0, n/3 - 1} {
++			name := "fresh/"
++			if removed > 0 {
++				name = "after-removals/"
++			}
++			b.Run(name+strconv.Itoa(n), func(b *testing.B) {
++				d := newDispatcher()
++				for range n {
++					d.addSubscription(subscription{filter: filter})
++				}
++				extra := make([]int, removed)
++				for i := range extra {
++					extra[i] = d.addSubscription(subscription{filter: filter})
++				}
++				for _, ssid := range extra {
++					d.removeSubscription(ssid)
++				}
++				for b.Loop() {
++					for range d.candidates(evt) {
++					}
++				}
++			})
++		}
 +	}
 +}
 -- 
