@@ -90,6 +90,11 @@ type admittedPR struct {
 // by the sweep at the next start.
 var errJudgmentUnavailable = errors.New("judgment unavailable")
 
+// errUndecided marks a pull request the bot could not decide because
+// something it depends on was missing, such as the repository's maintainers.
+// Its status says the bot will retry, so it is retried on the same schedule.
+var errUndecided = errors.New("merge bot could not decide")
+
 var judgmentRetryStep = 5 * time.Minute
 
 const judgmentRetries = 288
@@ -207,9 +212,14 @@ func (b *MergeBot) run(ctx context.Context) {
 			// Past the wait the decision is made anyway: a tip that never
 			// came is refused in the open instead of dropped in silence.
 			err := b.admit(ctx, pr.m, &pr.event, id, pr.tip, time.Now())
-			if errors.Is(err, errJudgmentUnavailable) && pr.judged < judgmentRetries {
+			if (errors.Is(err, errJudgmentUnavailable) || errors.Is(err, errUndecided)) && pr.judged < judgmentRetries {
 				pr.judged++
-				b.logger.Warn("merge bot: judgment unavailable, pull request will be judged again", "repo", repo, "event", id, "attempt", pr.judged)
+				b.logger.Warn("merge bot: pull request not decided, it will be decided again", "repo", repo, "event", id, "attempt", pr.judged, "error", err)
+				// What was missing is usually stored with the repository,
+				// so the next attempt reads it again.
+				if fresh, loadErr := b.st.GetMappingByGiteaRepoID(ctx, pr.m.GiteaRepoID); loadErr == nil {
+					pr.m = fresh
+				}
 				time.AfterFunc(judgmentRetryStep, func() { b.enqueue(pr, true) })
 				continue
 			}
@@ -339,7 +349,7 @@ func (b *MergeBot) admit(ctx context.Context, m store.Mapping, event *nostr.Even
 	d, err := b.decide(ctx, m, cfg, repo, *event, id, tip)
 	if err != nil {
 		owner, name, _ := strings.Cut(repo, "/")
-		return errors.Join(err, b.forge.CreateCommitStatus(ctx, owner, name, tip,
+		return errors.Join(errUndecided, err, b.forge.CreateCommitStatus(ctx, owner, name, tip,
 			gitea.CommitStatus{Context: mergeContext, State: "error", Description: "Merge bot could not decide; it will retry"}))
 	}
 	b.logger.Info("merge bot decision", "repo", repo, "event", id, "author", event.PubKey.Hex(), "commit", tip,

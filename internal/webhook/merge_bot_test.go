@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"fiatjaf.com/nostr"
+	"fiatjaf.com/nostr/nip19"
 	"github.com/sharegap/grasp-gitea/internal/gitea"
 	"github.com/sharegap/grasp-gitea/internal/store"
 )
@@ -464,5 +465,66 @@ func TestMergeBotSweepsUndecidedPullRequests(t *testing.T) {
 	f.bot.sweep(context.Background())
 	if len(f.bot.admitted) != 0 {
 		t.Fatal("swept a decided pull request again")
+	}
+}
+
+// The maintainers come from the owner's announcement stored with the
+// repository. When it is not there yet the bot cannot decide; the status says
+// it will retry, so it must, and it must read the repository again when it does.
+func TestMergeBotRetriesWhenMaintainersAreNotKnownYet(t *testing.T) {
+	step := judgmentRetryStep
+	judgmentRetryStep = 50 * time.Millisecond
+	t.Cleanup(func() { judgmentRetryStep = step })
+
+	f := newMergeFixture(t, "")
+	ctx := context.Background()
+	f.mapping.Npub = nip19.EncodeNpub(f.maintainer.Public())
+	if err := f.bot.st.UpsertMapping(ctx, f.mapping); err != nil {
+		t.Fatal(err)
+	}
+	f.bot.maintainer = func(_ context.Context, m store.Mapping, pubkey string) (bool, error) {
+		if m.AnnouncementEventJSON == "" {
+			return false, errors.New("cached owner announcement missing")
+		}
+		return pubkey == f.maintainer.Public().Hex(), nil
+	}
+
+	tip := f.commit("a.txt", "a\n", "add a")
+	event := f.signed(tip)
+	f.git(f.work, "push", "-q", filepath.Join(f.dir, "acme", "widget.git"), tip+":refs/nostr/"+event.ID.Hex())
+	asked := make(chan struct{}, 8)
+	check := f.bot.maintainer
+	f.bot.maintainer = func(ctx context.Context, m store.Mapping, pubkey string) (bool, error) {
+		ok, err := check(ctx, m, pubkey)
+		select {
+		case asked <- struct{}{}:
+		default:
+		}
+		return ok, err
+	}
+	f.bot.PullRequestSeen(f.mapping, event, tip)
+	// Two attempts without the announcement: the first, and one retry.
+	for range 2 {
+		select {
+		case <-asked:
+		case <-time.After(15 * time.Second):
+			t.Fatal("the bot did not ask for the maintainers again")
+		}
+	}
+	if rows, _ := f.bot.st.MergeAttempts(ctx, "acme/widget", tip); len(rows) != 0 || f.head() == tip {
+		t.Fatalf("decided without knowing the maintainers: %+v", rows)
+	}
+
+	announcement := nostr.Event{Kind: nostr.KindRepositoryAnnouncement, CreatedAt: nostr.Now(), Tags: nostr.Tags{{"d", "widget"}}}
+	if err := announcement.Sign(f.maintainer); err != nil {
+		t.Fatal(err)
+	}
+	raw, _ := json.Marshal(announcement)
+	if err := f.bot.st.SetAnnouncementEvent(ctx, f.mapping.Npub, "widget", string(raw), announcement.ID.Hex()); err != nil {
+		t.Fatal(err)
+	}
+	f.decided(tip)
+	if f.head() != tip {
+		t.Fatalf("not merged once the maintainers were known: head %s", f.head())
 	}
 }
