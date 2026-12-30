@@ -1,5 +1,18 @@
 # Building grasp-gitea with private-module authentication
 
+> **No longer needed (2026-12-30).** Since `f0750b1` the bridge takes its event
+> kind constants from `cascadia-go`, which is publicly readable, and no longer
+> depends on the private `cascadia-nips` module. The image builds with no
+> credential:
+>
+> ```sh
+> docker build --build-arg BUILD_TAGS=full --build-arg PRIVATE_MODULE_AUTH=optional .
+> ```
+>
+> That is what the release workflow (`.gitea/workflows/release-bridge.yml`)
+> runs on every merge to `main`. The rest of this page describes the old
+> recipe and applies only if a private module is added again.
+
 `go.mod` pulls two modules from the sharegap forge:
 
 - `git.sharegap.net/cascadia/cascadia-go`

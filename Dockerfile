@@ -1,14 +1,14 @@
 # syntax=docker/dockerfile:1.6
 #
-# Private module fetch: go.mod pulls git.sharegap.net/cascadia/cascadia-go and
-# .../cascadia-nips (both private). Auth is supplied via a BuildKit secret
-# named `git-credentials` containing one line in the git credential-store
-# format (https://user:token@host). Track B / operator recipe:
+# Module fetch: every module in go.mod is publicly readable, so the image
+# builds with no credential when PRIVATE_MODULE_AUTH=optional (what the
+# release workflow passes). The default still fails closed without the
+# `git-credentials` BuildKit secret, for a tree that adds a private module:
 #
 #   DOCKER_BUILDKIT=1 docker build \
 #     --secret id=git-credentials,src=$HOME/.git-credentials \
 #     --build-arg BUILD_TAGS=full \
-#     -t grasp-bridge:<label>-full .
+#     -t grasp-bridge:<tag> .
 #
 # For unauthenticated public builds (no private modules needed) pass
 # --build-arg PRIVATE_MODULE_AUTH=optional; go mod download will fail
