@@ -760,7 +760,10 @@ submitted while it was down is lost. A pull request whose tip the bridge
 cannot fetch from a clone URL is not rejected for that.
 
 CI never runs on a pull request or a patch. The repository state that a push
-or a merge publishes is the only event that starts a workflow run.
+or a merge publishes is the only event that starts a workflow run, and it
+starts only the workflow files whose own `on:` names a `push` to that branch.
+A workflow with only `workflow_dispatch` or `schedule` is never started by a
+merge.
 
 Off by default. Set `MERGE_BOT_ENABLED=true` and `MERGE_BOT_CONFIG` to the
 absolute path of a YAML file such as:

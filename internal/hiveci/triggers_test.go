@@ -1,0 +1,66 @@
+package hiveci
+
+import (
+	"context"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+func TestRunsOnPushReadsTheWorkflowsOwnTrigger(t *testing.T) {
+	dir := t.TempDir()
+	git := func(args ...string) string {
+		t.Helper()
+		cmd := exec.Command("git", args...)
+		cmd.Dir = dir
+		cmd.Env = append(os.Environ(), "GIT_AUTHOR_NAME=t", "GIT_AUTHOR_EMAIL=t@example.invalid", "GIT_COMMITTER_NAME=t", "GIT_COMMITTER_EMAIL=t@example.invalid")
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, out)
+		}
+		return strings.TrimSpace(string(out))
+	}
+	files := map[string]string{
+		"release.yml":  "name: Release\non:\n  push:\n    branches: [master]\n  workflow_dispatch:\njobs: {}\n",
+		"manual.yml":   "name: CI\non:\n  workflow_dispatch:\njobs: {}\n",
+		"schedule.yml": "name: Nightly\non:\n  schedule:\n    - cron: '0 3 * * *'\n  push:\n    branches: ['task/**']\njobs: {}\n",
+		"bare.yml":     "on: push\njobs: {}\n",
+		"list.yml":     "on: [workflow_dispatch, pull_request]\njobs: {}\n",
+		"broken.yml":   "on: [push\n",
+	}
+	git("init", "-q")
+	if err := os.MkdirAll(filepath.Join(dir, ".gitea/workflows"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	for name, body := range files {
+		if err := os.WriteFile(filepath.Join(dir, ".gitea/workflows", name), []byte(body), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	git("add", "-A")
+	git("commit", "-q", "-m", "workflows")
+	commit := git("rev-parse", "HEAD")
+
+	for _, c := range []struct {
+		file, branch string
+		want         bool
+	}{
+		{"release.yml", "master", true},
+		{"release.yml", "task/x", false},
+		{"manual.yml", "master", false},
+		{"schedule.yml", "master", false},
+		{"schedule.yml", "task/x", true},
+		{"bare.yml", "master", true},
+		{"list.yml", "master", false},
+	} {
+		got, err := runsOnPush(context.Background(), filepath.Join(dir, ".git"), commit, ".gitea/workflows/"+c.file, c.branch)
+		if err != nil || got != c.want {
+			t.Errorf("%s on %s: got %v, %v; want %v", c.file, c.branch, got, err, c.want)
+		}
+	}
+	if _, err := runsOnPush(context.Background(), filepath.Join(dir, ".git"), commit, ".gitea/workflows/broken.yml", "master"); err == nil {
+		t.Error("an unreadable workflow must be an error, not a quiet skip")
+	}
+}

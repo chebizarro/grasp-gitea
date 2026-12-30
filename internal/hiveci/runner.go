@@ -325,6 +325,15 @@ func (r *Runner) runForCommit(ctx context.Context, mapping store.Mapping, ev *no
 	}
 	var terminalErrors error
 	for _, workflow := range workflows {
+		wanted, err := runsOnPush(ctx, repoPath, commit, workflow, branch)
+		if err != nil {
+			r.logger.Warn("HiveCI did not start a workflow it could not read", "repo", mapping.RepoID, "commit", commit, "workflow", workflow, "error", err)
+			continue
+		}
+		if !wanted {
+			r.logger.Info("HiveCI: workflow does not run on a push to this branch", "repo", mapping.RepoID, "commit", commit, "workflow", workflow, "branch", branch)
+			continue
+		}
 		if r.remote != nil && r.remote.Enabled() && r.dispatchMode != "local" {
 			handled, dispatchErr := r.remote.Dispatch(ctx, loom.DispatchRequest{
 				SourceEventID: ev.ID.Hex(), OwnerPubkey: mapping.Pubkey,
