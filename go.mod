@@ -5,7 +5,6 @@ go 1.25.0
 require (
 	fiatjaf.com/nostr v0.0.0-20260902034142-316ef6591fa2
 	git.sharegap.net/cascadia/cascadia-go v1.5.1-0.20261227012756-3ed62f25c44c
-	git.sharegap.net/cascadia/cascadia-nips/generated/go v0.1.1-0.20260826052020-d767082d1803
 	github.com/btcsuite/btcd/btcec/v2 v2.3.4
 	github.com/btcsuite/btcd/btcutil v1.1.5
 	github.com/coder/websocket v1.8.13

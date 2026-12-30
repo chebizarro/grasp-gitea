@@ -1,6 +1,6 @@
 package relay
 
-import cascadia "git.sharegap.net/cascadia/cascadia-nips/generated/go"
+import cascadia "git.sharegap.net/cascadia/cascadia-go"
 
 const (
 	KindLoomWorkerAd = cascadia.CAS_WORKER_AD

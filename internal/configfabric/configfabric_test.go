@@ -14,7 +14,7 @@ import (
 	"time"
 
 	"fiatjaf.com/nostr"
-	cascadia "git.sharegap.net/cascadia/cascadia-nips/generated/go"
+	cascadia "git.sharegap.net/cascadia/cascadia-go"
 
 	"github.com/sharegap/grasp-gitea/internal/config"
 	"github.com/sharegap/grasp-gitea/internal/nostrverify"
