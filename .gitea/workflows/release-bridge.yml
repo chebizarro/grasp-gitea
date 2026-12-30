@@ -1,7 +1,9 @@
 name: Release grasp-bridge image (Hive CI)
 
-# Builds the full bridge image and pushes it to the fleet registry. It does
-# not deploy anything.
+# Builds the full bridge image and pushes it to the fleet registry. The
+# workflow itself deploys nothing: where a Bahia pipeline policy names this
+# repository and this workflow, Bahia reads the BAHIA_ARTIFACT line of the
+# signed result and deploys that image.
 #
 # This runs under Hive CI: Loom checks out the authorized commit and supplies
 # registry credentials through the CI worker's Docker configuration. The
