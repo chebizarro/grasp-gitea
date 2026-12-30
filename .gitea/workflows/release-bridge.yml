@@ -1,0 +1,70 @@
+name: Release grasp-bridge image (Hive CI)
+
+# Builds the full bridge image and pushes it to the fleet registry. It does
+# not deploy anything.
+#
+# This runs under Hive CI: Loom checks out the authorized commit and supplies
+# registry credentials through the CI worker's Docker configuration. The
+# workflow holds no secrets, and the build needs none: every Go module the
+# bridge uses is publicly readable. One signed build result carries one
+# artifact.
+#
+# No workflow runs on a pull request. Test the change yourself before you
+# submit it (make selftest); nothing after the merge will catch what you
+# skipped.
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    env:
+      IMAGE_REPO: harbor.sharegap.net/cascadia/grasp-bridge
+    steps:
+      - name: Build and publish immutable bridge artifact
+        run: |
+          set -euo pipefail
+          # Hive CI checks out a commit, not a branch: LOOM_CI_REF is the commit
+          # ID. So ask the server: release only the commit that is the tip of
+          # main right now.
+          sha=$(git rev-parse HEAD)
+          [[ "$sha" =~ ^[0-9a-f]{40}$ ]] || { echo "ERROR: invalid checkout SHA" >&2; exit 1; }
+          ref="${LOOM_CI_REF:-$sha}"
+          [[ "$(git rev-parse "${ref}^{commit}")" == "$sha" ]] || { echo "ERROR: checkout does not match requested ref" >&2; exit 1; }
+          tip=$(git ls-remote "$(git remote get-url origin)" refs/heads/main | cut -f1)
+          [[ "$tip" == "$sha" ]] || { echo "ERROR: release requires the tip of main (main is ${tip:-unknown}, this is $sha)" >&2; exit 1; }
+
+          # Clone credentials and the result signer must not reach build scripts.
+          if [[ "${HIVE_CI_GIT_USERNAME+x}" == x || "${HIVE_CI_GIT_PASSWORD+x}" == x || "${HIVE_CI_NSEC+x}" == x ]]; then
+            echo "ERROR: Hive CI credentials reached workflow-visible environment" >&2
+            exit 1
+          fi
+          command -v docker >/dev/null
+          docker version >/dev/null
+          tag="main-${sha:0:7}"
+          image="${IMAGE_REPO}:${tag}"
+          # The revision label ties the image to its commit and makes every
+          # release a distinct artifact.
+          DOCKER_BUILDKIT=1 docker build \
+            --build-arg BUILD_TAGS=full \
+            --build-arg PRIVATE_MODULE_AUTH=optional \
+            --label "org.opencontainers.image.revision=${sha}" \
+            --tag "$image" .
+          docker push "$image"
+
+          repo_digest=$(docker image inspect --format '{{index .RepoDigests 0}}' "$image" 2>/dev/null || true)
+          digest="${repo_digest##*@}"
+          if [[ "$digest" == "$repo_digest" ]]; then
+            digest=""
+          fi
+          if [[ -z "$digest" ]] && docker buildx version >/dev/null 2>&1; then
+            digest=$(docker buildx imagetools inspect "$image" --format '{{.Manifest.Digest}}')
+          fi
+          [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "ERROR: immutable digest unavailable" >&2; exit 1; }
+          printf 'BAHIA_ARTIFACT={"image_repo":"%s","image_tag":"%s","image_digest":"%s"}\n' \
+            "$IMAGE_REPO" "$tag" "$digest"
