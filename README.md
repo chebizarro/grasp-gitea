@@ -765,6 +765,12 @@ starts only the workflow files whose own `on:` names a `push` to that branch.
 A workflow with only `workflow_dispatch` or `schedule` is never started by a
 merge.
 
+Workflow files are read from one directory only: `.hive/workflows` if the
+commit has any there, otherwise `.gitea/workflows`, otherwise
+`.github/workflows`. A repository mirrored to GitHub can therefore keep its
+GitHub workflows in `.github/workflows` and its fleet release workflow in
+`.gitea/workflows`; the fleet never starts the GitHub ones.
+
 Off by default. Set `MERGE_BOT_ENABLED=true` and `MERGE_BOT_CONFIG` to the
 absolute path of a YAML file such as:
 

@@ -589,10 +589,15 @@ func branchTips(tags nostr.Tags) []branchTip {
 	return tips
 }
 
+// workflowDirs is in order of precedence, the fleet's own directory first.
+// Only the first directory that holds a workflow at the commit is used, as in
+// Gitea, where .gitea/workflows replaces .github/workflows. A repository
+// mirrored to GitHub can keep workflows for GitHub in .github/workflows
+// without the fleet running them on a merge.
 var workflowDirs = []string{
+	".hive/workflows",
 	".gitea/workflows",
 	".github/workflows",
-	".hive/workflows",
 }
 
 func detectWorkflows(ctx context.Context, repoPath string, commitSHA string) ([]string, error) {
@@ -602,15 +607,16 @@ func detectWorkflows(ctx context.Context, repoPath string, commitSHA string) ([]
 	if out, err := exec.CommandContext(ctx, "git", "--git-dir", repoPath, "cat-file", "-e", commitSHA+"^{commit}").CombinedOutput(); err != nil {
 		return nil, fmt.Errorf("commit object unavailable: %s: %w", strings.TrimSpace(string(out)), err)
 	}
-	var workflows []string
 	for _, dir := range workflowDirs {
 		found, err := listWorkflowFiles(ctx, repoPath, commitSHA, dir)
 		if err != nil {
 			return nil, err
 		}
-		workflows = append(workflows, found...)
+		if len(found) > 0 {
+			return found, nil
+		}
 	}
-	return workflows, nil
+	return nil, nil
 }
 
 func listWorkflowFiles(ctx context.Context, repoPath, commitSHA, dir string) ([]string, error) {

@@ -64,3 +64,53 @@ func TestRunsOnPushReadsTheWorkflowsOwnTrigger(t *testing.T) {
 		t.Error("an unreadable workflow must be an error, not a quiet skip")
 	}
 }
+
+// A repository mirrored to GitHub keeps GitHub's workflows in .github/workflows.
+// The fleet must run only its own directory's workflows when it has one.
+func TestDetectWorkflowsUsesOnlyTheFleetsOwnDirectory(t *testing.T) {
+	dir := t.TempDir()
+	git := func(args ...string) string {
+		t.Helper()
+		cmd := exec.Command("git", args...)
+		cmd.Dir = dir
+		cmd.Env = append(os.Environ(), "GIT_AUTHOR_NAME=t", "GIT_AUTHOR_EMAIL=t@example.invalid", "GIT_COMMITTER_NAME=t", "GIT_COMMITTER_EMAIL=t@example.invalid")
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, out)
+		}
+		return strings.TrimSpace(string(out))
+	}
+	write := func(name string) {
+		t.Helper()
+		if err := os.MkdirAll(filepath.Join(dir, filepath.Dir(name)), 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, name), []byte("on: push\njobs: {}\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		git("add", "-A")
+		git("commit", "-q", "-m", name)
+	}
+	detect := func() string {
+		t.Helper()
+		got, err := detectWorkflows(context.Background(), filepath.Join(dir, ".git"), git("rev-parse", "HEAD"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return strings.Join(got, " ")
+	}
+	git("init", "-q")
+
+	write(".github/workflows/ci.yml")
+	if got := detect(); got != ".github/workflows/ci.yml" {
+		t.Errorf("with only .github: got %q", got)
+	}
+	write(".gitea/workflows/release.yml")
+	if got := detect(); got != ".gitea/workflows/release.yml" {
+		t.Errorf(".gitea must replace .github: got %q", got)
+	}
+	write(".hive/workflows/release.yml")
+	if got := detect(); got != ".hive/workflows/release.yml" {
+		t.Errorf(".hive must replace .gitea: got %q", got)
+	}
+}
