@@ -782,7 +782,18 @@ repositories:
     protected_paths: ['auth/*.go', 'deploy/policy.yaml']
     judgment: on          # default off
     roadmap: ROADMAP.md   # file on the protected branch; default ROADMAP.md
+    clones: ['https://github.com/example/example.git']   # other git servers
+clone_credentials: /run/secrets/clone-credentials        # git credential-store file
 ```
+
+`clones` are the repository's git servers that cannot follow signed state on
+their own, such as a copy on GitHub. Grasp servers need no entry: they fetch
+what the state names. After each merge the bot pushes the protected branch to
+every clone, never forced. A clone that refuses or is away is logged as
+`merge bot: clone not updated` and does not hold up or undo the merge; the
+next merge pushes what it missed. `clone_credentials` is a git
+credential-store file, one `https://user:token@host` line per host, mode 0600,
+used only for these pushes.
 
 A v1 file (board relay, status contexts, `checks`) is refused at startup.
 

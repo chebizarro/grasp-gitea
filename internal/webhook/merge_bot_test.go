@@ -528,3 +528,49 @@ func TestMergeBotRetriesWhenMaintainersAreNotKnownYet(t *testing.T) {
 		t.Fatalf("not merged once the maintainers were known: head %s", f.head())
 	}
 }
+
+// A repository's other git servers cannot follow the signed state on their
+// own. After a merge the bot pushes the protected branch to each one; a
+// server that is away does not hold up or undo the merge.
+func TestMergeBotPushesTheMergedBranchToClones(t *testing.T) {
+	outside := t.TempDir()
+	clone := filepath.Join(outside, "clone.git")
+	if out, err := exec.Command("git", "init", "-q", "--bare", "--initial-branch=main", clone).CombinedOutput(); err != nil {
+		t.Fatalf("%v\n%s", err, out)
+	}
+	away := filepath.Join(outside, "away.git")
+	f := newMergeFixture(t, "    clones: ['"+away+"', '"+clone+"']\n")
+	cloneHead := func() string {
+		out, _ := exec.Command("git", "--git-dir", clone, "rev-parse", "--verify", "--quiet", "refs/heads/main").Output()
+		return strings.TrimSpace(string(out))
+	}
+
+	first := f.commit("a.txt", "a\n", "add a")
+	if _, err := f.submit(f.maintainer, first, nil); err != nil || f.head() != first {
+		t.Fatalf("not merged with one clone away: %v, head %s", err, f.head())
+	}
+	if cloneHead() != first {
+		t.Fatalf("clone not updated: %q, want %s", cloneHead(), first)
+	}
+
+	// A clone that moved on its own is left alone, never forced.
+	f.git(clone, "update-ref", "refs/heads/main", f.git(clone, "commit-tree", "-m", "elsewhere", first+"^{tree}"))
+	moved := cloneHead()
+	second := f.commit("b.txt", "b\n", "add b")
+	if _, err := f.submit(f.maintainer, second, nil); err != nil || f.head() != second {
+		t.Fatalf("not merged when a clone had diverged: %v", err)
+	}
+	if cloneHead() != moved {
+		t.Fatalf("a diverged clone was overwritten: %s", cloneHead())
+	}
+
+	// A clone is an https URL (or, for tests, a local path): nothing git
+	// could read as an option or another transport.
+	bad := filepath.Join(f.dir, "bad.yaml")
+	if err := os.WriteFile(bad, []byte("repositories:\n  acme/widget:\n    protected_branch: main\n    clones: ['ext::sh -c true']\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := NewMergeBot(context.Background(), bad, f.dir, f.bot.st, f, f, f.bot.maintainer, slog.New(slog.NewTextHandler(io.Discard, nil))); err == nil {
+		t.Fatal("a clone that is not an https URL was accepted")
+	}
+}

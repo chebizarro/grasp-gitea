@@ -38,6 +38,10 @@ type mergeRepo struct {
 	// Roadmap is a file on the protected branch given to the models as the
 	// roadmap. Default ROADMAP.md; a repository without the file has none.
 	Roadmap string `yaml:"roadmap"`
+	// Clones are the repository's other git servers that cannot follow the
+	// signed state on their own, such as a GitHub copy. After a merge the
+	// bot pushes the protected branch to each. Grasp servers need no entry.
+	Clones []string `yaml:"clones"`
 }
 
 type mergeConfig struct {
@@ -48,6 +52,9 @@ type mergeConfig struct {
 	DeciderURL   string               `yaml:"decider_url"`
 	ReviewerURL  string               `yaml:"reviewer_url"`
 	Repositories map[string]mergeRepo `yaml:"repositories"`
+	// CloneCredentials is a git credential-store file (one
+	// https://user:token@host line per host) used only for pushes to Clones.
+	CloneCredentials string `yaml:"clone_credentials"`
 }
 
 type mergeForge interface {
@@ -144,6 +151,11 @@ func NewMergeBot(ctx context.Context, configPath, dir string, st *store.SQLiteSt
 			judged = true
 		default:
 			return nil, fmt.Errorf("invalid judgment setting for %s: use on or off", name)
+		}
+		for _, clone := range cfg.Clones {
+			if !strings.HasPrefix(clone, "https://") && !filepath.IsAbs(clone) {
+				return nil, fmt.Errorf("invalid clone for %s: use an https URL", name)
+			}
 		}
 		if cfg.Roadmap != "" && (path.IsAbs(cfg.Roadmap) || path.Clean(cfg.Roadmap) != cfg.Roadmap || strings.HasPrefix(cfg.Roadmap, "..")) {
 			return nil, fmt.Errorf("invalid roadmap path for %s", name)
@@ -369,10 +381,40 @@ func (b *MergeBot) admit(ctx context.Context, m store.Mapping, event *nostr.Even
 	if err := b.st.PutMergeAttempt(ctx, a); err != nil {
 		return err
 	}
-	if d.Outcome == "merged" && b.republish != nil {
+	if d.Outcome != "merged" {
+		return nil
+	}
+	b.pushClones(ctx, repo, cfg, tip)
+	if b.republish != nil {
 		return b.republish(ctx, m.GiteaRepoID)
 	}
 	return nil
+}
+
+// cloneTimeout bounds one push to another git server.
+const cloneTimeout = 2 * time.Minute
+
+// pushClones brings the repository's other git servers up to the merged tip.
+// The merge has landed and does not depend on them: a server that refuses or
+// is away is logged, and the next merge pushes it everything it missed. The
+// push is never forced, so a server that has moved on its own is left alone.
+func (b *MergeBot) pushClones(ctx context.Context, repo string, cfg mergeRepo, tip string) {
+	for _, clone := range cfg.Clones {
+		pushCtx, cancel := context.WithTimeout(ctx, cloneTimeout)
+		args := []string{"--git-dir", filepath.Join(b.dir, repo+".git"), "-c", "credential.helper="}
+		if b.cfg.CloneCredentials != "" {
+			args = append(args, "-c", "credential.helper=store --file="+b.cfg.CloneCredentials)
+		}
+		cmd := exec.CommandContext(pushCtx, "git", append(args, "push", "--quiet", clone, tip+":refs/heads/"+cfg.ProtectedBranch)...)
+		cmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0")
+		out, err := cmd.CombinedOutput()
+		cancel()
+		if err != nil {
+			b.logger.Error("merge bot: clone not updated", "repo", repo, "clone", clone, "commit", tip, "error", err, "output", strings.TrimSpace(string(out)))
+			continue
+		}
+		b.logger.Info("merge bot: clone updated", "repo", repo, "clone", clone, "commit", tip)
+	}
 }
 
 func (b *MergeBot) decide(ctx context.Context, m store.Mapping, cfg mergeRepo, repo string, event nostr.Event, id, tip string) (decision, error) {
