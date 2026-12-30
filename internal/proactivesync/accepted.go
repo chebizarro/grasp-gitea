@@ -101,6 +101,12 @@ func (s *Service) applyAdmittedState(ctx context.Context, path string, ev nostr.
 	// The merge bot's branch is written by the bot alone. A signed state is
 	// its author's view of the refs at the time of signing; applied here it
 	// would put that branch back and undo what the bot has merged since.
+	//
+	// The same holds for the rest of the bot's repository: a state signed
+	// from an old view (a client republishing what it last saw) would delete
+	// every branch and tag made since. So there a state only adds refs and
+	// moves branches forward. Deleting or rewinding a ref takes a push that
+	// says so, which the pre-receive hook checks against the state.
 	protected, err := mergeBotProtectedRef(ctx, path)
 	if err != nil {
 		return err
@@ -160,13 +166,15 @@ func (s *Service) applyAdmittedState(ctx context.Context, path string, ev nostr.
 	}
 	slices.Sort(keys)
 	var input strings.Builder
-	var changes []string
+	var changes, kept []string
 	input.WriteString("start\n")
 	for _, ref := range keys {
 		before, after := old[ref], desired[ref]
 		switch {
 		case after == before:
 			continue
+		case protected != "" && before != "" && (after == "" || !advancesRef(ctx, path, ref, before, after)):
+			kept = append(kept, ref)
 		case after == "":
 			fmt.Fprintf(&input, "option no-deref\ndelete %s %s\n", ref, before)
 			changes = append(changes, "delete "+ref+" "+before)
@@ -193,6 +201,14 @@ func (s *Service) applyAdmittedState(ctx context.Context, path string, ev nostr.
 		}
 		s.logger.Info("admitted repository state changed refs", "repo", path, "event", ev.ID.Hex(),
 			"changed", len(changes), "refs", shown)
+	}
+	if len(kept) > 0 {
+		shown := kept
+		if len(shown) > 50 {
+			shown = shown[:50]
+		}
+		s.logger.Info("admitted repository state would delete or rewind refs in a merge bot repository; left as they are",
+			"repo", path, "event", ev.ID.Hex(), "kept", len(kept), "refs", shown)
 	}
 	if head != "" {
 		return s.git.SetSymbolicHEAD(ctx, path, head)

@@ -55,6 +55,9 @@ type gitRunner interface {
 	ListRefs(ctx context.Context, repoPath string, prefix string) ([]string, error)
 	DeleteRef(ctx context.Context, repoPath string, ref string) error
 	ProtectedRef(ctx context.Context, repoPath string) (string, error)
+	// AdvancesRef reports whether setting ref to sha only adds to what the
+	// ref has: the ref is new, already there, or a branch sha descends from.
+	AdvancesRef(ctx context.Context, repoPath string, ref string, sha string) (bool, error)
 	Fetch(ctx context.Context, repoPath string, remoteURL string, refspecs []string) error
 }
 
@@ -646,11 +649,13 @@ func (s *Service) fetchPRTip(ctx context.Context, repoPath string, ev *nostr.Eve
 
 func (s *Service) applyStateEvent(ctx context.Context, repoPath string, ev *nostr.Event) error {
 	state := nip34.ParseRepositoryState(*ev)
-	// See applyAdmittedState: the merge bot's branch is not ours to move.
+	// See applyAdmittedState: the merge bot's branch is not ours to move, and
+	// in its repository a state only adds refs and moves branches forward.
 	protected, err := s.git.ProtectedRef(ctx, repoPath)
 	if err != nil {
 		return err
 	}
+	var kept []string
 	for branch, sha := range state.Branches {
 		ref := "refs/heads/" + branch
 		if protected != "" && ref == protected {
@@ -658,6 +663,10 @@ func (s *Service) applyStateEvent(ctx context.Context, repoPath string, ev *nost
 		}
 		if !validRef.MatchString(ref) || !validHex.MatchString(sha) {
 			s.logger.Warn("proactive sync skipped invalid ref or sha", "repo", repoPath, "ref", ref, "sha", sha)
+			continue
+		}
+		if protected != "" && !s.advances(ctx, repoPath, ref, sha) {
+			kept = append(kept, ref)
 			continue
 		}
 		if err := s.updateRefIfObjectExists(ctx, repoPath, ref, sha); err != nil {
@@ -673,13 +682,21 @@ func (s *Service) applyStateEvent(ctx context.Context, repoPath string, ev *nost
 			s.logger.Warn("proactive sync skipped invalid ref or sha", "repo", repoPath, "ref", ref, "sha", sha)
 			continue
 		}
+		if protected != "" && !s.advances(ctx, repoPath, ref, sha) {
+			kept = append(kept, ref)
+			continue
+		}
 		if err := s.updateRefIfObjectExists(ctx, repoPath, ref, sha); err != nil {
 			s.logger.Warn("proactive sync tag update failed", "repo", repoPath, "ref", tag, "error", err)
 		}
 	}
 
 	s.reconcileHEAD(ctx, repoPath, state)
-	s.reconcileDeletedRefs(ctx, repoPath, state, protected)
+	if protected == "" {
+		s.reconcileDeletedRefs(ctx, repoPath, state, protected)
+	} else if len(kept) > 0 {
+		s.logger.Info("proactive sync left refs the state would rewind", "repo", repoPath, "event", ev.ID.Hex(), "refs", kept)
+	}
 
 	s.logger.Info("proactive sync applied state event", "repo", repoPath, "event", ev.ID.Hex())
 	return nil
@@ -941,6 +958,35 @@ func (execGitRunner) ListRefs(ctx context.Context, repoPath string, prefix strin
 
 func (execGitRunner) ProtectedRef(ctx context.Context, repoPath string) (string, error) {
 	return mergeBotProtectedRef(ctx, repoPath)
+}
+
+func (execGitRunner) AdvancesRef(ctx context.Context, repoPath string, ref string, sha string) (bool, error) {
+	out, err := exec.CommandContext(ctx, "git", "--git-dir", repoPath, "rev-parse", "--verify", "--quiet", ref).Output()
+	have := strings.TrimSpace(string(out))
+	if err != nil || have == "" {
+		return true, nil // no such ref yet
+	}
+	return advancesRef(ctx, repoPath, ref, have, sha), nil
+}
+
+// advancesRef reports whether moving ref from have to want loses nothing:
+// they are equal, or ref is a branch and want descends from have. A tag that
+// would point somewhere else never qualifies.
+func advancesRef(ctx context.Context, repoPath, ref, have, want string) bool {
+	if have == want {
+		return true
+	}
+	if !strings.HasPrefix(ref, "refs/heads/") {
+		return false
+	}
+	return exec.CommandContext(ctx, "git", "--git-dir", repoPath, "merge-base", "--is-ancestor", have, want).Run() == nil
+}
+
+// advances is AdvancesRef with an unreadable repository counted as "would
+// not advance": when in doubt the ref is left as it is.
+func (s *Service) advances(ctx context.Context, repoPath, ref, sha string) bool {
+	ok, err := s.git.AdvancesRef(ctx, repoPath, ref, sha)
+	return err == nil && ok
 }
 
 func (execGitRunner) DeleteRef(ctx context.Context, repoPath string, ref string) error {

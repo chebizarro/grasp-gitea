@@ -175,6 +175,14 @@ were pushed to Gitea directly and never signed are left unreferenced. Compare
 publish a signed state that matches before calling adopt. The call does not
 check this yet.
 
+A repository under the merge bot is the exception. There a signed state adds
+the refs it declares and moves branches forward, and nothing more: a branch or
+tag the state omits stays, a branch is never moved backwards, and an existing
+tag is never pointed elsewhere. A client that republishes an old view of the
+repository therefore cannot remove what was made since. To delete or rewind a
+ref in such a repository, push that change; the pre-receive hook checks it
+against the signed state as usual. Each ref left alone is logged.
+
 After adoption the repository behaves like any other the bridge manages:
 ordinary pushes need matching signed repository state, pushes Gitea accepts are
 published as state through the owner's signer grant, and CI follows the

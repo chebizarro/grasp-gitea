@@ -144,8 +144,9 @@ func TestAdmittedStateLeavesTheMergeBotBranchAlone(t *testing.T) {
 	if got := run("", "rev-parse", "refs/heads/task/new"); got != stale {
 		t.Fatal("admitted state did not create the other branch")
 	}
-	if out, err := exec.Command("git", "--git-dir", path, "rev-parse", "--verify", "--quiet", "refs/heads/task/old").Output(); err == nil {
-		t.Fatalf("branch omitted from the state is still there: %s", out)
+	// In the merge bot's repository a state does not delete what it omits.
+	if got := run("", "rev-parse", "refs/heads/task/old"); got != stale {
+		t.Fatalf("branch omitted from the state was changed: %s", got)
 	}
 
 	// A state that omits main must not delete it.
@@ -209,5 +210,78 @@ func TestProactiveRefWritesDoNotFollowSymbolicRefs(t *testing.T) {
 	run("", "config", "grasp.mergeBotProtectedRef", "main")
 	if _, err := mergeBotProtectedRef(ctx, path); err == nil {
 		t.Fatal("a protected ref that is not a full branch ref was accepted")
+	}
+}
+
+// An owner's client republished the state it last saw, weeks old, and every
+// branch and tag made since left the forge. In the merge bot's repository a
+// state adds refs and moves branches forward; it deletes and rewinds nothing.
+func TestAdmittedStateInAMergeBotRepositoryOnlyAddsAndAdvances(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "repo.git")
+	run := func(input string, args ...string) string {
+		t.Helper()
+		cmd := exec.Command("git", append([]string{"--git-dir", path}, args...)...)
+		cmd.Stdin = strings.NewReader(input)
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("git %v: %s: %v", args, out, err)
+		}
+		return strings.TrimSpace(string(out))
+	}
+	run("", "init", "--bare")
+	run("", "config", "user.name", "Test")
+	run("", "config", "user.email", "test@example.test")
+	tree := run("", "mktree")
+	old := run("old\n", "commit-tree", tree)
+	newer := run("newer\n", "commit-tree", tree, "-p", old)
+	newest := run("newest\n", "commit-tree", tree, "-p", newer)
+	run("", "update-ref", "refs/heads/main", newer)
+	run("", "update-ref", "refs/heads/task/recent", newer)
+	run("", "update-ref", "refs/heads/task/moving", newer)
+	run("", "update-ref", "refs/tags/v2", newer)
+	run("", "config", "grasp.mergeBotProtectedRef", "refs/heads/main")
+	svc := New("", nil, slog.Default())
+
+	// The old view: no task/recent, no v2, task/moving one commit back, and
+	// a branch and a tag the forge does not have.
+	republished := nostr.Event{Kind: nostr.KindRepositoryState, Tags: nostr.Tags{
+		{"refs/heads/main", old}, {"refs/heads/task/moving", old},
+		{"refs/heads/task/returned", old}, {"refs/tags/v1", old},
+	}}
+	if err := svc.ApplyAdmittedState(ctx, path, republished); err != nil {
+		t.Fatal(err)
+	}
+	for ref, want := range map[string]string{
+		"refs/heads/main": newer, "refs/heads/task/recent": newer, "refs/heads/task/moving": newer,
+		"refs/tags/v2": newer, "refs/heads/task/returned": old, "refs/tags/v1": old,
+	} {
+		if got := run("", "rev-parse", ref); got != want {
+			t.Errorf("%s is %s, want %s", ref, got, want)
+		}
+	}
+
+	// A state that moves a branch forward is applied; one that would point an
+	// existing tag somewhere else is not.
+	forward := nostr.Event{Kind: nostr.KindRepositoryState, Tags: nostr.Tags{
+		{"refs/heads/task/moving", newest}, {"refs/tags/v2", newest},
+	}}
+	if err := svc.ApplyAdmittedState(ctx, path, forward); err != nil {
+		t.Fatal(err)
+	}
+	if got := run("", "rev-parse", "refs/heads/task/moving"); got != newest {
+		t.Errorf("a branch was not moved forward: %s", got)
+	}
+	if got := run("", "rev-parse", "refs/tags/v2"); got != newer {
+		t.Errorf("an existing tag was moved: %s", got)
+	}
+
+	// Outside a merge bot repository the state still decides, omissions included.
+	run("", "config", "--unset", "grasp.mergeBotProtectedRef")
+	if err := svc.ApplyAdmittedState(ctx, path, republished); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := exec.Command("git", "--git-dir", path, "rev-parse", "--verify", "--quiet", "refs/heads/task/recent").Output(); err == nil {
+		t.Errorf("without the merge bot an omitted branch must go: %s", out)
 	}
 }

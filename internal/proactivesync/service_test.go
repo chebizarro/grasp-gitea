@@ -198,6 +198,15 @@ type fakeGitRunner struct {
 	heads   map[string]string
 	// protected is the merge bot's branch, as a full ref.
 	protected string
+	// descends lists "old|new" pairs where new descends from old.
+	descends map[string]bool
+}
+
+func (g *fakeGitRunner) AdvancesRef(_ context.Context, repoPath string, ref string, sha string) (bool, error) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	have, ok := g.updates[repoPath+"|"+ref]
+	return !ok || have == sha || (strings.HasPrefix(ref, "refs/heads/") && g.descends[have+"|"+sha]), nil
 }
 
 func newFakeGitRunner() *fakeGitRunner {
@@ -786,5 +795,55 @@ func TestApplyStateEventLeavesTheMergeBotBranchAlone(t *testing.T) {
 	}
 	if got := git.updates[repoPath+"|refs/heads/main"]; got != merged {
 		t.Fatalf("state deleted the merge bot's branch (now %q)", got)
+	}
+}
+
+// The same rule on the proactive-sync path: in the merge bot's repository a
+// state adds refs and moves branches forward, and deletes or rewinds nothing.
+func TestApplyStateEventInAMergeBotRepositoryOnlyAddsAndAdvances(t *testing.T) {
+	ctx := context.Background()
+	priv := nostr.Generate().Hex()
+	git := newFakeGitRunner()
+	old := "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	newer := "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+	newest := "cccccccccccccccccccccccccccccccccccccccc"
+	git.objects[old], git.objects[newer], git.objects[newest] = true, true, true
+	git.descends = map[string]bool{old + "|" + newer: true, newer + "|" + newest: true, old + "|" + newest: true}
+	git.protected = "refs/heads/main"
+
+	svc := New(t.TempDir(), &stubStore{}, testLogger())
+	svc.git = git
+	repo := "/repos/alice/project.git"
+	for ref, sha := range map[string]string{"refs/heads/main": newer, "refs/heads/task/recent": newer, "refs/heads/task/moving": newer, "refs/tags/v2": newer} {
+		git.updates[repo+"|"+ref] = sha
+	}
+
+	republished := signedTestEvent(t, priv, nostr.KindRepositoryState, nostr.Tags{
+		{"d", "project"}, {"refs/heads/main", old}, {"refs/heads/task/moving", old},
+		{"refs/heads/task/returned", old}, {"refs/tags/v1", old},
+	})
+	if err := svc.applyStateEvent(ctx, repo, republished); err != nil {
+		t.Fatal(err)
+	}
+	for ref, want := range map[string]string{
+		"refs/heads/main": newer, "refs/heads/task/recent": newer, "refs/heads/task/moving": newer,
+		"refs/tags/v2": newer, "refs/heads/task/returned": old, "refs/tags/v1": old,
+	} {
+		if got := git.updates[repo+"|"+ref]; got != want {
+			t.Errorf("%s is %q, want %s", ref, got, want)
+		}
+	}
+
+	forward := signedTestEvent(t, priv, nostr.KindRepositoryState, nostr.Tags{
+		{"d", "project"}, {"refs/heads/task/moving", newest}, {"refs/tags/v2", newest},
+	})
+	if err := svc.applyStateEvent(ctx, repo, forward); err != nil {
+		t.Fatal(err)
+	}
+	if got := git.updates[repo+"|refs/heads/task/moving"]; got != newest {
+		t.Errorf("a branch was not moved forward: %s", got)
+	}
+	if got := git.updates[repo+"|refs/tags/v2"]; got != newer {
+		t.Errorf("an existing tag was moved: %s", got)
 	}
 }
