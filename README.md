@@ -816,7 +816,7 @@ The decision, in order. Each outcome is written as commit status
 | 4 | No credential in an added line (nsec, bunker URL, private key block, Grasp, AWS or GitHub token) | `refused: secret_found (<file>)` |
 | 5 | No protected path in any new commit, reverted or not | `escalated: protected_path (<file>)` |
 | 6 | The signer is the repository's owner or a maintainer in its announcement (service accounts are maintainers like any other) | `escalated: not_maintainer` |
-| 7 | With `judgment: on`: the models raise no objection | `escalated: judgment_hold (<why>)` or `escalated: judgment_unavailable` |
+| 7 | With `judgment: on`: the models raise no objection | `escalated: judgment_hold (<why>: scored <score>, held from <line>)`, for example `(badly written: scored 0.67, held from 0.60)`, or `escalated: judgment_unavailable` |
 | 8 | Fast-forward, verified in one Git transaction | `merged: merged` |
 
 Judgment asks the decision service, in one call, whether the change is badly
