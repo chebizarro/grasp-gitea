@@ -490,6 +490,9 @@ func (s *Server) adoptRepository(w http.ResponseWriter, r *http.Request) {
 		RepoID string `json:"repo_id"`
 		Owner  string `json:"owner"`
 		Repo   string `json:"repo"`
+		// MoveLink moves the coordinate's link from a repository the bridge
+		// provisioned itself to the named one.
+		MoveLink bool `json:"move_link"`
 	}
 	decoder := json.NewDecoder(r.Body)
 	decoder.DisallowUnknownFields()
@@ -505,7 +508,11 @@ func (s *Server) adoptRepository(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "provisioner is not configured"})
 		return
 	}
-	mapping, err := s.provisioner.AdoptExisting(r.Context(), req.Npub, req.RepoID, req.Owner, req.Repo)
+	adopt := s.provisioner.AdoptExisting
+	if req.MoveLink {
+		adopt = s.provisioner.AdoptExistingMovingLink
+	}
+	mapping, err := adopt(r.Context(), req.Npub, req.RepoID, req.Owner, req.Repo)
 	if err != nil {
 		s.logger.Error("repository adoption failed", "npub", req.Npub, "repo_id", req.RepoID, "owner", req.Owner, "repo", req.Repo, "error", err)
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})

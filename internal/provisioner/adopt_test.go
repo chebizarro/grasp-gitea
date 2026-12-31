@@ -159,3 +159,62 @@ func TestAdoptExistingGivesOneRepositoryToOneCoordinate(t *testing.T) {
 		t.Fatalf("winners=%d mappings=%+v err=%v", won, mappings, err)
 	}
 }
+
+// An announcement that reaches the bridge before the operator's adoption makes
+// it provision a repository of its own for the coordinate. The adoption must
+// still be possible, and must cost nothing: the link moves, both repositories
+// stay.
+func TestAdoptExistingMovesALinkTheBridgeProvisionedItself(t *testing.T) {
+	svc, st, state, reposDir := newTestService(t)
+	ctx := context.Background()
+	ev := makeSignedAnnouncementEvent(t, "cascadia-relay", "https://git.example.com/cascadia/cascadia-relay.git")
+	npub := nip19.EncodeNpub(ev.PubKey)
+	if err := svc.HandleAnnouncementEvent(ctx, ev, "ws://test-relay"); err != nil {
+		t.Fatalf("announcement before adoption: %v", err)
+	}
+	provisioned, err := st.GetMapping(ctx, npub, "cascadia-relay")
+	if err != nil || provisioned.Owner == "cascadia" {
+		t.Fatalf("the announcement should have provisioned a repository of its own: %+v, %v", provisioned, err)
+	}
+	seedExistingRepo(t, state, reposDir, testRepo{ID: 23, Org: "cascadia", Name: "cascadia-relay"})
+
+	if _, err := svc.AdoptExisting(ctx, npub, "cascadia-relay", "cascadia", "cascadia-relay"); err == nil || !strings.Contains(err.Error(), "already linked to Gitea repository") {
+		t.Fatalf("an adoption that does not ask to move the link: %v", err)
+	}
+	got, err := svc.AdoptExistingMovingLink(ctx, npub, "cascadia-relay", "cascadia", "cascadia-relay")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.GiteaRepoID != 23 || got.Owner != "cascadia" || got.RepoName != "cascadia-relay" || !got.HookInstalled || got.SourceEvent != adoptSourceEvent {
+		t.Fatalf("mapping after the move = %+v", got)
+	}
+	if _, err := os.Stat(filepath.Join(reposDir, "cascadia", "cascadia-relay.git", "hooks", "pre-receive")); err != nil {
+		t.Fatalf("hook not installed in the adopted repository: %v", err)
+	}
+	state.mu.Lock()
+	_, kept := state.repos[provisioned.Owner+"/"+provisioned.RepoName]
+	state.mu.Unlock()
+	if !kept {
+		t.Fatal("the provisioned repository was removed")
+	}
+	if _, err := os.Stat(filepath.Join(reposDir, provisioned.Owner, provisioned.RepoName+".git")); err != nil {
+		t.Fatalf("the provisioned repository's files were removed: %v", err)
+	}
+	if mappings, err := st.ListMappings(ctx); err != nil || len(mappings) != 1 {
+		t.Fatalf("mappings after the move: %d, %v", len(mappings), err)
+	}
+
+	// The owner's next announcement reuses the adopted repository.
+	if err := svc.HandleAnnouncementEvent(ctx, ev, "ws://test-relay"); err != nil {
+		t.Fatalf("announcement after the move: %v", err)
+	}
+	if after, err := st.GetMapping(ctx, npub, "cascadia-relay"); err != nil || after.GiteaRepoID != 23 || !after.HookInstalled {
+		t.Fatalf("after the next announcement: %+v, %v", after, err)
+	}
+
+	// A link an operator adopted stays where the operator put it.
+	seedExistingRepo(t, state, reposDir, testRepo{ID: 24, Org: "cascadia", Name: "elsewhere"})
+	if _, err := svc.AdoptExistingMovingLink(ctx, npub, "cascadia-relay", "cascadia", "elsewhere"); err == nil || !strings.Contains(err.Error(), "an adopted link is not moved") {
+		t.Fatalf("moving an adopted link: %v", err)
+	}
+}

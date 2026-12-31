@@ -166,6 +166,14 @@ refuses a repository that is private (unless the bridge runs in GRASP-08
 private mode), archived, a mirror, or already linked, and a coordinate already
 linked to another repository.
 
+**Adopt before the announcement names this bridge.** An announcement that lists
+the bridge as a git server while its coordinate has no mapping makes the bridge
+provision a new repository under the owner's own organization, and the
+coordinate is then linked to that one. If that has happened, add
+`"move_link":true` to the call: the link moves to the named repository and the
+provisioned one is left as it is, unlinked; nothing is deleted. A link that an
+earlier adopt call made is never moved.
+
 **Before adopting, make the repository's signed state match Gitea.** Once the
 mapping exists, the bridge applies the latest signed repository state to the
 Gitea repository: every branch and tag the state declares is moved to the

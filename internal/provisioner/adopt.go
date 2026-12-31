@@ -36,6 +36,20 @@ var adoptableName = regexp.MustCompile(`^[A-Za-z0-9_][A-Za-z0-9._-]{0,99}$`)
 // The call is idempotent: repeating it for the same coordinate and repository
 // finishes an interrupted adoption.
 func (s *Service) AdoptExisting(ctx context.Context, npub, repoID, owner, name string) (store.Mapping, error) {
+	return s.adoptExisting(ctx, npub, repoID, owner, name, false)
+}
+
+// AdoptExistingMovingLink is AdoptExisting for a coordinate the bridge has
+// already linked to a repository it created itself: an announcement that
+// arrived before the adoption makes the bridge provision a new, separate
+// repository, and the coordinate then cannot be adopted. The link moves to
+// the named repository. The provisioned repository is left as it is, without
+// a link; nothing is deleted. A link an operator adopted is never moved.
+func (s *Service) AdoptExistingMovingLink(ctx context.Context, npub, repoID, owner, name string) (store.Mapping, error) {
+	return s.adoptExisting(ctx, npub, repoID, owner, name, true)
+}
+
+func (s *Service) adoptExisting(ctx context.Context, npub, repoID, owner, name string, moveLink bool) (store.Mapping, error) {
 	npub, repoID, owner, name = strings.TrimSpace(npub), strings.TrimSpace(repoID), strings.TrimSpace(owner), strings.TrimSpace(name)
 	for field, value := range map[string]string{"repo_id": repoID, "owner": owner, "repo": name} {
 		if !adoptableName.MatchString(value) || strings.Contains(value, "..") {
@@ -93,7 +107,7 @@ func (s *Service) AdoptExisting(ctx context.Context, npub, repoID, owner, name s
 
 	// Write the link under the lock provisioning takes for this owner, so a
 	// concurrent announcement sees either no mapping or this one.
-	var done *store.Mapping
+	var done, moved *store.Mapping
 	if err := func() error {
 		mu := s.lockRepo(npub, repoID)
 		defer mu.Unlock()
@@ -112,7 +126,16 @@ func (s *Service) AdoptExisting(ctx context.Context, npub, repoID, owner, name s
 			}
 			if existing.Pubkey != pubkey || existing.GiteaRepoID != repo.ID ||
 				!strings.EqualFold(existing.Owner, owner) || !strings.EqualFold(existing.RepoName, name) {
-				return fmt.Errorf("%s/%s is already linked to Gitea repository %s/%s", npub, repoID, existing.Owner, existing.RepoName)
+				switch {
+				case !moveLink:
+					return fmt.Errorf("%s/%s is already linked to Gitea repository %s/%s", npub, repoID, existing.Owner, existing.RepoName)
+				case existing.Pubkey != pubkey:
+					return fmt.Errorf("%s/%s is linked for another key; its link is not moved", npub, repoID)
+				case existing.SourceEvent == adoptSourceEvent:
+					return fmt.Errorf("%s/%s was adopted by an operator as Gitea repository %s/%s; an adopted link is not moved", npub, repoID, existing.Owner, existing.RepoName)
+				}
+				moved = &existing
+				break // the link the bridge provisioned is replaced below
 			}
 			if existing.HookInstalled {
 				done = &existing // already complete: change nothing
@@ -132,6 +155,11 @@ func (s *Service) AdoptExisting(ctx context.Context, npub, repoID, owner, name s
 	}
 	if done != nil {
 		return *done, nil
+	}
+	if moved != nil {
+		s.logger.Warn("moved a provisioned link to an existing repository; the provisioned repository is left unlinked",
+			"npub", npub, "repo_id", repoID, "from_owner", moved.Owner, "from_repo", moved.RepoName, "from_gitea_repo_id", moved.GiteaRepoID,
+			"owner", owner, "repo", name, "gitea_repo_id", repo.ID)
 	}
 
 	// With the link stored, the ordinary path reuses the repository, checks its
