@@ -153,12 +153,16 @@ func (j *modelJudge) Review(ctx context.Context, c change) (verdict, error) {
 	case malicious >= holdMalicious:
 		out.Hold = holdReason("malicious", malicious, holdMalicious)
 	case badly >= holdBadlyWritten:
-		out.Hold = holdReason("badly written", badly, holdBadlyWritten)
+		out.Hold = holdReason(whyBadlyWritten, badly, holdBadlyWritten)
 	case offRoad >= holdOffRoadmap:
 		out.Hold = holdReason("off the roadmap", offRoad, holdOffRoadmap)
 	}
 	return out, nil
 }
+
+// whyBadlyWritten names what askBadly looks for, so the submitter of a held
+// pull request knows what to fix without reading the question.
+const whyBadlyWritten = "badly written (leftover debugging, dead or duplicated code, swallowed errors, arbitrary sleeps, or an unclear title)"
 
 // holdReason is what the submitter reads on a held pull request: which
 // question held it, the score, and the line it crossed.

@@ -360,7 +360,7 @@ func TestModelJudge(t *testing.T) {
 	}
 	for name, want := range map[string]string{
 		"malicious": holdReason("malicious", 0.9, holdMalicious),
-		"badly":     holdReason("badly written", 0.9, holdBadlyWritten),
+		"badly":     holdReason(whyBadlyWritten, 0.9, holdBadlyWritten),
 		"offroad":   holdReason("off the roadmap", 0.9, holdOffRoadmap),
 	} {
 		answer = map[string]float64{"badly": 0.1, "offroad": 0.1, "malicious": 0.0}
