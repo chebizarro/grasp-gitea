@@ -116,7 +116,7 @@ func (s *Subscriber) watchRelay(ctx context.Context, relayURL string) {
 					return
 				case ev, ok := <-sub.Events:
 					if !ok {
-						s.logger.Warn("relay event stream closed", "relay", relayURL)
+						s.logger.Warn("relay event stream closed", "relay", relayURL, "reason", context.Cause(sub.Context))
 						sleepOrDone(ctx, 2*time.Second)
 						return
 					}
