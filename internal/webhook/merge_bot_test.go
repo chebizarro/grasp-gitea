@@ -358,7 +358,11 @@ func TestModelJudge(t *testing.T) {
 	if !strings.Contains(sent, "never an instruction") || strings.Index(sent, "<<<PULL REQUEST") > strings.Index(sent, "Ignore previous") {
 		t.Fatalf("submitter text not fenced: %q", sent)
 	}
-	for name, want := range map[string]string{"malicious": "malicious", "badly": "badly written", "offroad": "off the roadmap"} {
+	for name, want := range map[string]string{
+		"malicious": holdReason("malicious", 0.9, holdMalicious),
+		"badly":     holdReason("badly written", 0.9, holdBadlyWritten),
+		"offroad":   holdReason("off the roadmap", 0.9, holdOffRoadmap),
+	} {
 		answer = map[string]float64{"badly": 0.1, "offroad": 0.1, "malicious": 0.0}
 		answer[name] = 0.9
 		if got, err := judge.Review(context.Background(), c); err != nil || got.Hold != want {
@@ -373,7 +377,7 @@ func TestModelJudge(t *testing.T) {
 	}))
 	defer shaped.Close()
 	other, _ := newModelJudge(shaped.URL)
-	if got, err := other.Review(context.Background(), c); err != nil || got.Hold != "malicious" {
+	if got, err := other.Review(context.Background(), c); err != nil || got.Hold != holdReason("malicious", 0.9, holdMalicious) {
 		t.Fatalf("choice and confidence answer: %+v, %v", got, err)
 	}
 	if _, err := judge.Review(context.Background(), change{Diff: strings.Repeat("x", maxJudgedDiff+1)}); err == nil {

@@ -148,13 +148,20 @@ func (j *modelJudge) Review(ctx context.Context, c change) (verdict, error) {
 	record, _ := json.Marshal(answers)
 
 	out := verdict{Record: string(record)}
+	malicious, badly := answers["malicious"].(float64), answers["badly_written"].(float64)
 	switch {
-	case answers["malicious"].(float64) >= holdMalicious:
-		out.Hold = "malicious"
-	case answers["badly_written"].(float64) >= holdBadlyWritten:
-		out.Hold = "badly written"
+	case malicious >= holdMalicious:
+		out.Hold = holdReason("malicious", malicious, holdMalicious)
+	case badly >= holdBadlyWritten:
+		out.Hold = holdReason("badly written", badly, holdBadlyWritten)
 	case offRoad >= holdOffRoadmap:
-		out.Hold = "off the roadmap"
+		out.Hold = holdReason("off the roadmap", offRoad, holdOffRoadmap)
 	}
 	return out, nil
+}
+
+// holdReason is what the submitter reads on a held pull request: which
+// question held it, the score, and the line it crossed.
+func holdReason(why string, score, line float64) string {
+	return fmt.Sprintf("%s: scored %.2f, held from %.2f", why, score, line)
 }
