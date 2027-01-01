@@ -17,11 +17,14 @@ import (
 
 func TestPublicRelaysAreRecognised(t *testing.T) {
 	for relayURL, want := range map[string]bool{
-		"wss://nos.lol":                    true,
-		"wss://NOS.LOL/":                   true,
-		"wss://relay.damus.io":             true,
-		"wss://relay.nostr.band/":          true,
-		"wss://relay.sharegap.net":         false,
+		"wss://nos.lol":            true,
+		"wss://NOS.LOL/":           true,
+		"wss://relay.damus.io":     true,
+		"wss://relay.nostr.band/":  true,
+		"wss://relay.sharegap.net": false,
+		// Other public relays are used: repositories are published publicly.
+		"wss://relay.primal.net":           false,
+		"wss://purplepag.es":               false,
 		"ws://192.168.40.104:3334/relay":   false,
 		"wss://notdamus.io":                false,
 		"wss://relay.damus.io.example.net": false,
