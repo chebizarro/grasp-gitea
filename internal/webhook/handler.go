@@ -1091,6 +1091,9 @@ func (h *Handler) buildNIP32LabelEvent(mapping store.Mapping, targetKind int, ta
 // time (provisioner.CacheAnnouncementEvent) and rebroadcasts that owner-signed
 // event verbatim (publisher.republishAnnouncement). A bridge-signed 30617 would
 // misattribute the announcement to the bridge key, so no such method exists here.
+// The one announcement the bridge does sign is its own acceptance of a maintainer
+// role the owner gave it (merge_bot.go maintainerAcceptance); that one names the
+// owner as lead and carries the owner's clone URLs, so it provisions nothing.
 
 func (h *Handler) publishActorEvent(ctx context.Context, actor User, mapping store.Mapping, ev *nostr.Event, scopeSuffix string) (bool, error) {
 	if !h.actorSigningEnabled() {

@@ -621,6 +621,9 @@ func (s *Service) FetchEvent(ctx context.Context, id string) (*nostr.Event, erro
 	return nil, nil // queried successfully but not found
 }
 
+// BridgePubKey is the hex public key the bridge signs with.
+func (s *Service) BridgePubKey() string { return s.bridgePubKeyBytes.Hex() }
+
 // PublishEventToEveryRelay signs and publishes an event and reports an error
 // unless every configured relay took it. It is for what is said once and
 // then recorded as said: a relay that was away or limiting must not be left

@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -78,6 +79,7 @@ type MergeBot struct {
 	logger     *slog.Logger
 	republish  func(context.Context, int64) error
 	announce   func(context.Context, *nostr.Event) error
+	identity   string
 	admitted   chan admittedPR
 	queued     map[string]bool
 	queueMu    sync.Mutex
@@ -262,6 +264,7 @@ func (b *MergeBot) sweep(ctx context.Context) {
 			b.logger.Warn("merge bot: sweep skipped, repository not mapped", "repo", repo, "error", err)
 			continue
 		}
+		b.acceptMaintainership(ctx, repo, m)
 		out, err := exec.CommandContext(ctx, "git", "--git-dir", filepath.Join(b.dir, repo+".git"),
 			"for-each-ref", "--format=%(objectname) %(refname)", "refs/nostr/").Output()
 		if err != nil {
@@ -303,6 +306,86 @@ func (b *MergeBot) SetStatePublisher(republish func(context.Context, int64) erro
 // status events. Without it a merge is still a merge; it is only not said.
 func (b *MergeBot) SetStatusPublisher(publish func(context.Context, *nostr.Event) error) {
 	b.announce = publish
+}
+
+// SetIdentity tells the bot which public key the bridge signs with, so it can
+// accept the maintainer role a repository's owner gives that key.
+func (b *MergeBot) SetIdentity(pubkey string) { b.identity = pubkey }
+
+// maintainerAcceptance is the bridge's own announcement of a repository whose
+// lead lists it as a maintainer. Listing is an invitation: until the invitee
+// announces the repository itself, naming the lead, clients treat what it
+// signs (a merged status, for one) as a suggestion. It returns nil when the
+// owner's announcement does not make the owner the lead and invite this key.
+//
+// It carries what ngit's `repo accept` writes: the repository as the lead
+// describes it, the invitee and the lead as maintainers, the lead's other
+// role entries deferred to the lead, and the two roles. Its time follows the
+// lead's announcement, so it is one event per roster, whenever it is built.
+func maintainerAcceptance(owner nostr.Event, me string) *nostr.Event {
+	lead := owner.PubKey.Hex()
+	if me == "" || me == lead {
+		return nil
+	}
+	var invited, leads bool
+	var described, deferred nostr.Tags
+	for _, tag := range owner.Tags {
+		if len(tag) < 2 {
+			continue
+		}
+		switch tag[0] {
+		case "d", "r", "name", "description", "clone", "web", "relays", "alt":
+			described = append(described, tag)
+		case "maintainers":
+			invited = invited || slices.Contains(tag[1:], me)
+		case "M", "m", "o":
+			switch {
+			case tag[0] == "M" && tag[1] == lead:
+				leads = true
+			case tag[1] == me:
+				invited = invited || tag[0] == "m"
+			case tag[1] != lead:
+				entry := slices.Clone(tag)
+				if len(entry)%2 == 0 {
+					entry = append(entry, "0")
+				}
+				deferred = append(deferred, append(entry, "defer"))
+			}
+		}
+	}
+	if !invited || !leads {
+		return nil
+	}
+	at := owner.CreatedAt + 1
+	stamp := strconv.FormatInt(int64(at), 10)
+	tags := append(described, nostr.Tag{"maintainers", me, lead})
+	tags = append(tags, deferred...)
+	tags = append(tags, nostr.Tag{"m", me, stamp}, nostr.Tag{"M", lead, stamp})
+	return &nostr.Event{Kind: nostr.KindRepositoryAnnouncement, CreatedAt: at, Tags: tags}
+}
+
+// acceptMaintainership announces the bridge's acceptance for one repository.
+// It is offered at every start and is the same event each time, so a relay
+// that has it takes it again and one that missed it gets it.
+func (b *MergeBot) acceptMaintainership(ctx context.Context, repo string, m store.Mapping) {
+	if b.announce == nil || b.identity == "" || m.AnnouncementEventJSON == "" {
+		return
+	}
+	var owner nostr.Event
+	if err := json.Unmarshal([]byte(m.AnnouncementEventJSON), &owner); err != nil {
+		b.logger.Warn("merge bot: maintainer role not accepted, stored announcement unreadable", "repo", repo, "error", err)
+		return
+	}
+	acceptance := maintainerAcceptance(owner, b.identity)
+	if acceptance == nil {
+		b.logger.Warn("merge bot: the owner's announcement does not invite the bridge as maintainer; its statuses are only suggestions", "repo", repo)
+		return
+	}
+	if err := b.announce(ctx, acceptance); err != nil {
+		b.logger.Warn("merge bot: maintainer role not accepted on every relay, the next start offers it again", "repo", repo, "error", err)
+		return
+	}
+	b.logger.Info("merge bot: maintainer role accepted", "repo", repo, "announcement", acceptance.ID.Hex())
 }
 
 // mergedStatus is the NIP-34 status (kind 1631) that says a pull request is

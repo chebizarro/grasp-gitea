@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -700,5 +701,82 @@ func TestMergedStatusOfAnUpdateNamesThePullRequest(t *testing.T) {
 	status := mergedStatus(f.mapping, update, strings.Repeat("1", 40), time.Unix(1800000000, 0))
 	if root, n := statusTag(status, "e"); root != original || n != 1 {
 		t.Fatalf("status names %s (%d e tags), want the pull request %s", root, n, original)
+	}
+}
+
+// A listed maintainer is only invited. What the bridge publishes to accept has
+// to be what ngit publishes, or clients keep showing its statuses as
+// suggestions: this is the event ngit 3.3 confirmed for another invited key
+// of the same roster, with the bridge in its place.
+func TestBridgeAcceptsTheMaintainerRoleItsOwnerGivesIt(t *testing.T) {
+	lead, bridge, other := nostr.Generate(), nostr.Generate().Public().Hex(), nostr.Generate().Public().Hex()
+	owner := nostr.Event{Kind: nostr.KindRepositoryAnnouncement, CreatedAt: 1798623200, Tags: nostr.Tags{
+		{"d", "widget"}, {"r", strings.Repeat("a", 40), "euc"}, {"name", "widget"}, {"description", "a widget"},
+		{"clone", "https://git.example/widget.git"}, {"web", "https://git.example/widget"},
+		{"relays", "wss://one.example", "wss://two.example"}, {"alt", "git repository: widget"},
+		{"maintainers", lead.Public().Hex(), bridge, other},
+		{"M", lead.Public().Hex()}, {"m", bridge, "1798623091"}, {"m", other, "1798623147"},
+	}}
+	if err := owner.Sign(lead); err != nil {
+		t.Fatal(err)
+	}
+	got := maintainerAcceptance(owner, bridge)
+	if got == nil {
+		t.Fatal("the invitation was not accepted")
+	}
+	want := nostr.Tags{
+		{"d", "widget"}, {"r", strings.Repeat("a", 40), "euc"}, {"name", "widget"}, {"description", "a widget"},
+		{"clone", "https://git.example/widget.git"}, {"web", "https://git.example/widget"},
+		{"relays", "wss://one.example", "wss://two.example"}, {"alt", "git repository: widget"},
+		{"maintainers", bridge, lead.Public().Hex()},
+		{"m", other, "1798623147", "defer"},
+		{"m", bridge, "1798623201"}, {"M", lead.Public().Hex(), "1798623201"},
+	}
+	if got.Kind != nostr.KindRepositoryAnnouncement || got.CreatedAt != 1798623201 || fmt.Sprint(got.Tags) != fmt.Sprint(want) {
+		t.Fatalf("acceptance is not what ngit writes:\n got %v\nwant %v", got.Tags, want)
+	}
+	// The same roster gives the same event, whenever it is built.
+	if again := maintainerAcceptance(owner, bridge); fmt.Sprint(again.Tags) != fmt.Sprint(got.Tags) || again.CreatedAt != got.CreatedAt {
+		t.Fatal("the acceptance changes between builds")
+	}
+	// Nothing to accept: not listed, the lead itself, or an owner who names no lead.
+	if maintainerAcceptance(owner, nostr.Generate().Public().Hex()) != nil || maintainerAcceptance(owner, lead.Public().Hex()) != nil {
+		t.Fatal("accepted a role nobody gave")
+	}
+	leadless := owner
+	leadless.Tags = slices.DeleteFunc(slices.Clone(owner.Tags), func(tag nostr.Tag) bool { return tag[0] == "M" })
+	if maintainerAcceptance(leadless, bridge) != nil {
+		t.Fatal("accepted under an owner who names no lead")
+	}
+}
+
+// At start the bot accepts for each repository it governs, through the
+// publisher that needs every relay.
+func TestMergeBotAcceptsAtStart(t *testing.T) {
+	f := newMergeFixture(t, "")
+	bridge := nostr.Generate().Public().Hex()
+	owner := nostr.Event{Kind: nostr.KindRepositoryAnnouncement, CreatedAt: 1798623200, Tags: nostr.Tags{
+		{"d", "widget"}, {"maintainers", f.maintainer.Public().Hex(), bridge}, {"M", f.maintainer.Public().Hex()}, {"m", bridge, "1798623091"}}}
+	if err := owner.Sign(f.maintainer); err != nil {
+		t.Fatal(err)
+	}
+	raw, _ := json.Marshal(owner)
+	f.mapping.Npub = "npub1widgetowner"
+	if err := f.bot.st.UpsertMapping(context.Background(), f.mapping); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.bot.st.SetAnnouncementEvent(context.Background(), f.mapping.Npub, f.mapping.RepoID, string(raw), owner.ID.Hex()); err != nil {
+		t.Fatal(err)
+	}
+	var published []*nostr.Event
+	f.bot.SetStatusPublisher(func(_ context.Context, e *nostr.Event) error { published = append(published, e); return nil })
+	f.bot.sweep(context.Background())
+	if len(published) != 0 {
+		t.Fatal("accepted without knowing its own key")
+	}
+	f.bot.SetIdentity(bridge)
+	f.bot.sweep(context.Background())
+	if len(published) != 1 || published[0].Kind != nostr.KindRepositoryAnnouncement || published[0].Tags.GetD() != "widget" {
+		t.Fatalf("published %v, want one acceptance for widget", published)
 	}
 }
