@@ -555,6 +555,13 @@ func (b *MergeBot) admit(ctx context.Context, m store.Mapping, event *nostr.Even
 		// shows the wait; the decision is not final and is made again.
 		return errJudgmentUnavailable
 	}
+	if d.Code == "change_too_large" {
+		// How much the judge reads belongs to this build, not to the change.
+		// The status says it is escalated and it is not tried again by this
+		// process; nothing is recorded, so a later build's first sweep
+		// decides it afresh.
+		return nil
+	}
 	a.State = "done"
 	if d.Outcome == "merged" || d.Outcome == "contained" {
 		b.announceMerged(ctx, m, &a, tip)

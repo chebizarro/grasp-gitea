@@ -288,8 +288,8 @@ func TestMergeBotJudgmentSwitch(t *testing.T) {
 	}
 
 	// A change too large for the judge is not a judge that is away: it is
-	// as large at the next attempt. It is escalated once, as decided, and
-	// not handed back to be decided again.
+	// as large at the next attempt, so it is escalated once and not handed
+	// back to be decided again by this process.
 	f.judge.verdict, f.judge.err = verdict{}, fmt.Errorf("%w: test", errChangeTooLarge)
 	large := f.commit("e.txt", "e\n", "add e")
 	if _, err := f.submit(f.maintainer, large, nil); err != nil {
@@ -298,8 +298,21 @@ func TestMergeBotJudgmentSwitch(t *testing.T) {
 	if f.head() != silent || !strings.HasPrefix(f.last(), "pending escalated: change_too_large (") {
 		t.Fatalf("too large: head %s, status %q", f.head(), f.last())
 	}
-	if rows, _ := f.bot.st.MergeAttempts(context.Background(), "acme/widget", large); len(rows) != 1 || rows[0].State != "done" {
-		t.Fatalf("a change too large to judge was not recorded as decided: %+v", rows)
+	// The limit belongs to the build. Nothing is recorded as decided, so a
+	// build whose judge can read the change finds it at its first sweep.
+	if rows, _ := f.bot.st.MergeAttempts(context.Background(), "acme/widget", large); len(rows) != 0 {
+		t.Fatalf("a change too large for this build was recorded as decided for good: %+v", rows)
+	}
+	f.judge.verdict, f.judge.err = verdict{}, nil
+	if err := f.bot.pullRequest(context.Background(), f.mapping, PushPayload{Ref: "refs/nostr/" + func() string {
+		for id, ev := range f.events {
+			if ev.Tags.Find("c")[1] == large {
+				return id
+			}
+		}
+		return ""
+	}(), After: large}, time.Now()); err != nil || f.head() != large {
+		t.Fatalf("not merged once the judge could read it: %v, head %s", err, f.head())
 	}
 }
 
