@@ -77,6 +77,7 @@ type MergeBot struct {
 	dir        string
 	logger     *slog.Logger
 	republish  func(context.Context, int64) error
+	announce   func(context.Context, *nostr.Event) error
 	admitted   chan admittedPR
 	queued     map[string]bool
 	queueMu    sync.Mutex
@@ -273,9 +274,12 @@ func (b *MergeBot) sweep(ctx context.Context) {
 			if !ok || len(id) != 64 {
 				continue
 			}
-			if rows, err := b.st.MergeAttempts(ctx, repo, tip); err != nil || slices.ContainsFunc(rows, func(a store.MergeAttempt) bool {
-				return a.Ref == ref && a.State == "done"
-			}) {
+			rows, err := b.st.MergeAttempts(ctx, repo, tip)
+			if err != nil {
+				continue
+			}
+			if at := slices.IndexFunc(rows, func(a store.MergeAttempt) bool { return a.Ref == ref && a.State == "done" }); at >= 0 {
+				b.announceDecided(ctx, m, rows[at], tip)
 				continue
 			}
 			event, err := b.events.FetchEvent(ctx, id)
@@ -293,6 +297,56 @@ func (h *Handler) SetMergeBot(b *MergeBot) { h.mergeBot = b }
 // SetStatePublisher attaches the bridge's normal signed repository-state publication.
 func (b *MergeBot) SetStatePublisher(republish func(context.Context, int64) error) {
 	b.republish = republish
+}
+
+// SetStatusPublisher attaches the bridge's signed publication of NIP-34
+// status events. Without it a merge is still a merge; it is only not said.
+func (b *MergeBot) SetStatusPublisher(publish func(context.Context, *nostr.Event) error) {
+	b.announce = publish
+}
+
+// mergedStatus is the NIP-34 status (kind 1631) that says a pull request is
+// in the protected branch. A client shows a pull request open until a
+// maintainer says otherwise, and the commit status on the forge is not
+// something a Nostr client reads. The status names the pull request itself,
+// which for an update (kind 1619) is the one its E tag points to.
+func mergedStatus(m store.Mapping, event nostr.Event, tip string) *nostr.Event {
+	root, author := event.ID.Hex(), event.PubKey.Hex()
+	if event.Kind == nostr.KindGitPullRequestUpdate {
+		for _, tag := range event.Tags {
+			if len(tag) >= 2 && tag[0] == "E" {
+				root = tag[1]
+			}
+		}
+	}
+	tags := nostr.Tags{{"e", root, "", "root"}, {"a", repoAddr(m)}, {"p", m.Pubkey}}
+	if author != m.Pubkey {
+		tags = append(tags, nostr.Tag{"p", author})
+	}
+	tags = append(tags, nostr.Tag{"merge-commit", tip}, nostr.Tag{"r", tip})
+	return &nostr.Event{Kind: nostr.KindStatusApplied, CreatedAt: nostr.Now(), Tags: tags}
+}
+
+// announceMerged publishes the merged status for a decided attempt and keeps
+// the signed event with it, which is how the bot knows it has been said. The
+// merge does not wait on a relay: a status that could not be published is
+// logged and published by the sweep at the next start.
+func (b *MergeBot) announceMerged(ctx context.Context, m store.Mapping, a *store.MergeAttempt, tip string) {
+	if b.announce == nil || len(a.Close) != 0 {
+		return
+	}
+	var event nostr.Event
+	if err := json.Unmarshal(a.Push, &event); err != nil {
+		b.logger.Warn("merge bot: merged status not published, stored pull request unreadable", "repo", a.Repo, "ref", a.Ref, "error", err)
+		return
+	}
+	status := mergedStatus(m, event, tip)
+	if err := b.announce(ctx, status); err != nil {
+		b.logger.Warn("merge bot: merged status not published, the next start publishes it", "repo", a.Repo, "ref", a.Ref, "commit", tip, "error", err)
+		return
+	}
+	a.Close, _ = json.Marshal(status)
+	b.logger.Info("merge bot: merged status published", "repo", a.Repo, "event", event.ID.Hex(), "status", status.ID.Hex(), "commit", tip)
 }
 
 // decision is what the bot concluded about one pull request revision.
@@ -378,6 +432,9 @@ func (b *MergeBot) admit(ctx context.Context, m store.Mapping, event *nostr.Even
 		return errJudgmentUnavailable
 	}
 	a.State = "done"
+	if d.Outcome == "merged" || d.Outcome == "contained" {
+		b.announceMerged(ctx, m, &a, tip)
+	}
 	if err := b.st.PutMergeAttempt(ctx, a); err != nil {
 		return err
 	}
@@ -414,6 +471,27 @@ func (b *MergeBot) pushClones(ctx context.Context, repo string, cfg mergeRepo, t
 			continue
 		}
 		b.logger.Info("merge bot: clone updated", "repo", repo, "clone", clone, "commit", tip)
+	}
+}
+
+// announceDecided says, for a pull request decided earlier, that it is merged
+// when its tip is in the protected branch and that was never said: a merge
+// from before the bot published statuses, or one whose status no relay took.
+func (b *MergeBot) announceDecided(ctx context.Context, m store.Mapping, a store.MergeAttempt, tip string) {
+	if b.announce == nil || len(a.Close) != 0 {
+		return
+	}
+	err := exec.CommandContext(ctx, "git", "--git-dir", filepath.Join(b.dir, a.Repo+".git"),
+		"merge-base", "--is-ancestor", tip, "refs/heads/"+b.cfg.Repositories[a.Repo].ProtectedBranch).Run()
+	if err != nil {
+		return
+	}
+	b.announceMerged(ctx, m, &a, tip)
+	if len(a.Close) == 0 {
+		return
+	}
+	if err := b.st.PutMergeAttempt(ctx, a); err != nil {
+		b.logger.Warn("merge bot: merged status published but not recorded", "repo", a.Repo, "ref", a.Ref, "error", err)
 	}
 }
 

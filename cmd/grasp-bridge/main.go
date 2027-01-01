@@ -642,6 +642,7 @@ func main() {
 			os.Exit(1)
 		}
 		mergeBot.SetStatePublisher(publisherSvc.RepublishForGiteaRepo)
+		mergeBot.SetStatusPublisher(publisherSvc.PublishEvent)
 	}
 	statusSink := loom.NewDurableStatusSink(st, statusWriter, cfg.LoomJobTTL, cfg.LoomMaxJobs, logger)
 	go statusSink.Run(ctx)

@@ -578,3 +578,120 @@ func TestMergeBotPushesTheMergedBranchToClones(t *testing.T) {
 		t.Fatal("a clone that is not an https URL was accepted")
 	}
 }
+
+// statusTag returns the first value of the named tag, and how many there are.
+func statusTag(event *nostr.Event, name string) (string, int) {
+	var first string
+	var n int
+	for _, tag := range event.Tags {
+		if len(tag) >= 2 && tag[0] == name {
+			if n == 0 {
+				first = tag[1]
+			}
+			n++
+		}
+	}
+	return first, n
+}
+
+// A Nostr client shows a pull request open until a maintainer's status says
+// otherwise. The bot is the one who knows it merged, so the bot says so, once.
+func TestMergeBotSaysAMergedPullRequestIsMerged(t *testing.T) {
+	f := newMergeFixture(t, "")
+	var published []*nostr.Event
+	f.bot.SetStatusPublisher(func(_ context.Context, e *nostr.Event) error { published = append(published, e); return nil })
+	author := nostr.Generate()
+	f.bot.maintainer = func(context.Context, store.Mapping, string) (bool, error) { return true, nil }
+	tip := f.commit("a.txt", "a\n", "add a")
+	id, err := f.submit(author, tip, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if f.head() != tip || len(published) != 1 {
+		t.Fatalf("head %s, %d statuses published", f.head(), len(published))
+	}
+	status := published[0]
+	root, roots := statusTag(status, "e")
+	repo, _ := statusTag(status, "a")
+	merged, _ := statusTag(status, "merge-commit")
+	byCommit, _ := statusTag(status, "r")
+	_, people := statusTag(status, "p")
+	if status.Kind != nostr.KindStatusApplied || root != id || roots != 1 || repo != repoAddr(f.mapping) ||
+		merged != tip || byCommit != tip || people != 2 || !status.Tags.ContainsAny("p", []string{author.Public().Hex()}) {
+		t.Fatalf("status does not name the pull request, repository, people and commit: %v", status.Tags)
+	}
+	// The same push delivered again, and a restart, say nothing more.
+	if err := f.bot.pullRequest(context.Background(), f.mapping, PushPayload{Ref: "refs/nostr/" + id, After: tip}, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.bot.st.UpsertMapping(context.Background(), f.mapping); err != nil {
+		t.Fatal(err)
+	}
+	f.bot.sweep(context.Background())
+	if len(published) != 1 || len(f.bot.admitted) != 0 {
+		t.Fatalf("said again: %d statuses, %d queued", len(published), len(f.bot.admitted))
+	}
+}
+
+// The merge does not wait on a relay. A status nobody took, and every merge
+// from before the bot published statuses, is said at the next start; a pull
+// request that was refused is never called merged.
+func TestMergeBotSaysAtStartWhatWasNeverSaid(t *testing.T) {
+	f := newMergeFixture(t, "")
+	if err := f.bot.st.UpsertMapping(context.Background(), f.mapping); err != nil {
+		t.Fatal(err)
+	}
+	var published []*nostr.Event
+	relayDown := true
+	f.bot.SetStatusPublisher(func(_ context.Context, e *nostr.Event) error {
+		if relayDown {
+			return errors.New("no relay took it")
+		}
+		published = append(published, e)
+		return nil
+	})
+	republished := 0
+	f.bot.SetStatePublisher(func(context.Context, int64) error { republished++; return nil })
+
+	tip := f.commit("a.txt", "a\n", "add a")
+	merged, err := f.submit(f.maintainer, tip, nil)
+	if err != nil || f.head() != tip || republished != 1 {
+		t.Fatalf("a relay being away stopped the merge: %v, head %s, republished %d", err, f.head(), republished)
+	}
+	// Refused: not based on the protected branch as it is now.
+	f.git(f.work, "checkout", "-q", "-b", "side", "HEAD~1")
+	stale := f.commit("b.txt", "b\n", "add b")
+	if _, err := f.submit(f.maintainer, stale, nil); err != nil || !strings.HasPrefix(f.last(), "failure refused: stale_base") {
+		t.Fatalf("stale pull request: %v, %q", err, f.last())
+	}
+
+	relayDown = false
+	f.bot.sweep(context.Background())
+	if len(published) != 1 {
+		t.Fatalf("%d statuses published at start, want the merged one only", len(published))
+	}
+	if root, _ := statusTag(published[0], "e"); root != merged {
+		t.Fatalf("status names %s, want %s", root, merged)
+	}
+	f.bot.sweep(context.Background())
+	if len(published) != 1 || f.head() != tip {
+		t.Fatalf("said again at the next start: %d", len(published))
+	}
+}
+
+// An update (kind 1619) is a new tip for a pull request that already exists:
+// the status is about that pull request, not about the update.
+func TestMergedStatusOfAnUpdateNamesThePullRequest(t *testing.T) {
+	f := newMergeFixture(t, "")
+	author := nostr.Generate()
+	original := strings.Repeat("cd", 32)
+	update := nostr.Event{Kind: nostr.KindGitPullRequestUpdate, CreatedAt: nostr.Now(),
+		Tags: nostr.Tags{{"a", repoAddr(f.mapping)}, {"E", original}, {"c", strings.Repeat("1", 40)}}}
+	if err := update.Sign(author); err != nil {
+		t.Fatal(err)
+	}
+	status := mergedStatus(f.mapping, update, strings.Repeat("1", 40))
+	if root, n := statusTag(status, "e"); root != original || n != 1 {
+		t.Fatalf("status names %s (%d e tags), want the pull request %s", root, n, original)
+	}
+}
