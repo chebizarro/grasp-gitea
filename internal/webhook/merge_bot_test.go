@@ -924,12 +924,19 @@ func TestModelJudgeReadsALargeChangeInParts(t *testing.T) {
 	var seen []string
 	inFlight, most := 0, 0
 	bad, titleScore := "", 0.1
+	refuse := 0 // requests the service turns away before answering again
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var body struct {
 			State string `json:"state"`
 		}
 		_ = json.NewDecoder(r.Body).Decode(&body)
 		mu.Lock()
+		if refuse > 0 {
+			refuse--
+			mu.Unlock()
+			http.Error(w, "busy", http.StatusServiceUnavailable)
+			return
+		}
 		seen = append(seen, body.State)
 		inFlight++
 		most = max(most, inFlight)
@@ -1009,6 +1016,18 @@ func TestModelJudgeReadsALargeChangeInParts(t *testing.T) {
 		t.Fatalf("two holds on one change: %+v, %v", got, err)
 	}
 	titleScore = 0.1
+	// A request the service loses is asked again, and the answers already
+	// given are kept: four requests are answered, not eight.
+	bad, seen, refuse = "", nil, 2
+	if got, err := judge.Review(context.Background(), c); err != nil || got.Hold != "" || len(seen) != 4 {
+		t.Fatalf("a lost request: %+v, %v, %d requests answered", got, err, len(seen))
+	}
+	// A service that keeps refusing is an error, not a pass.
+	refuse = 1000
+	if _, err := judge.Review(context.Background(), c); err == nil {
+		t.Fatal("a request refused every time was read as a verdict")
+	}
+	refuse = 0
 	// A part the service does not answer leaves the change unjudged.
 	server.Close()
 	if _, err := judge.Review(context.Background(), c); err == nil || errors.Is(err, errChangeTooLarge) {

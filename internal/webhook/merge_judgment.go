@@ -63,6 +63,7 @@ const (
 	maxJudgedTitle    = 200
 	maxJudgedParts    = 1024
 	maxHoldsNamed     = 12
+	judgeAttempts     = 3
 	holdBadlyWritten  = 0.6
 	holdOffRoadmap    = 0.6
 	holdMalicious     = 0.5
@@ -363,7 +364,16 @@ func (j *modelJudge) ask(ctx context.Context, c change, asked map[string]questio
 			Probabilities map[string]float64 `json:"probabilities"`
 		} `json:"answers"`
 	}
-	if err := j.post(ctx, j.decider+"/v1/systemone", map[string]any{"state": text, "questions": asked}, &decided); err != nil {
+	// One request in several hundred is lost to the network or to the
+	// service; asked again at once it is answered. Without this a change
+	// read in 308 parts lost 26 minutes of answers to one timeout.
+	var err error
+	for range judgeAttempts {
+		if err = j.post(ctx, j.decider+"/v1/systemone", map[string]any{"state": text, "questions": asked}, &decided); err == nil || ctx.Err() != nil {
+			break
+		}
+	}
+	if err != nil {
 		return nil, fmt.Errorf("decision service: %w", err)
 	}
 	answers := map[string]answer{}
