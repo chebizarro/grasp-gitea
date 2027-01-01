@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -42,7 +43,12 @@ type changeJudge interface {
 // diff the service takes about 45 seconds per question, so three questions
 // need well over two minutes.
 const (
-	maxJudgedDiff     = 48 << 10
+	maxJudgedDiff = 48 << 10
+	// A diff over maxJudgedDiff is judged in parts of at most that size.
+	// maxJudgedParts bounds the work one pull request can ask for (about
+	// 6 MB); judgedAtOnce is how many parts are with the service at a time.
+	maxJudgedParts    = 128
+	judgedAtOnce      = 4
 	holdBadlyWritten  = 0.6
 	holdOffRoadmap    = 0.6
 	holdMalicious     = 0.5
@@ -58,7 +64,7 @@ const (
 
 // modelJudge asks one decision service all three questions in one call.
 // errChangeTooLarge marks a change the judge will never read, whatever the
-// state of the models: its diff is over maxJudgedDiff.
+// state of the models: its diff needs more than maxJudgedParts parts.
 var errChangeTooLarge = errors.New("change too large to judge")
 
 type modelJudge struct {
@@ -95,10 +101,175 @@ func (j *modelJudge) post(ctx context.Context, endpoint string, body, reply any)
 	return json.NewDecoder(io.LimitReader(res.Body, judgeMaxReplySize)).Decode(reply)
 }
 
+// Review judges a change. One that fits is judged whole. A larger one is
+// judged in parts, each a run of whole files where they fit, and is held if
+// any part is: real changes are often larger than one reading, and refusing
+// them all sent every large pull request to a person.
 func (j *modelJudge) Review(ctx context.Context, c change) (verdict, error) {
-	if len(c.Diff) > maxJudgedDiff {
-		return verdict{}, fmt.Errorf("%w: %d bytes, the judge reads up to %d", errChangeTooLarge, len(c.Diff), maxJudgedDiff)
+	if len(c.Diff) <= maxJudgedDiff {
+		out, _, err := j.reviewPart(ctx, c)
+		return out, err
 	}
+	parts := splitDiff(c.Diff, maxJudgedDiff)
+	if len(parts) > maxJudgedParts {
+		return verdict{}, fmt.Errorf("%w: %d bytes in %d parts, the judge reads up to %d parts", errChangeTooLarge, len(c.Diff), len(parts), maxJudgedParts)
+	}
+	type answer struct {
+		out    verdict
+		scores map[string]float64
+		err    error
+	}
+	answers := make([]answer, len(parts))
+	partCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	var wg sync.WaitGroup
+	slots := make(chan struct{}, judgedAtOnce)
+	for i, part := range parts {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			select {
+			case slots <- struct{}{}:
+				defer func() { <-slots }()
+			case <-partCtx.Done():
+				answers[i].err = partCtx.Err()
+				return
+			}
+			piece := c
+			piece.Diff = part
+			piece.Body = fmt.Sprintf("%s\n\n(This is part %d of %d of the diff of one pull request.)", c.Body, i+1, len(parts))
+			out, scores, err := j.reviewPart(partCtx, piece)
+			if err != nil {
+				// One part unanswered leaves the whole change unjudged.
+				cancel()
+			}
+			answers[i] = answer{out, scores, err}
+		}()
+	}
+	wg.Wait()
+	worst := map[string]float64{}
+	var held []string
+	for i, a := range answers {
+		if a.err != nil && !errors.Is(a.err, context.Canceled) {
+			return verdict{}, fmt.Errorf("part %d of %d: %w", i+1, len(parts), a.err)
+		}
+	}
+	for i, a := range answers {
+		if a.err != nil {
+			return verdict{}, fmt.Errorf("part %d of %d: %w", i+1, len(parts), a.err)
+		}
+		for id, score := range a.scores {
+			worst[id] = max(worst[id], score)
+		}
+		if a.out.Hold != "" {
+			held = append(held, fmt.Sprintf("part %d of %d (%s): %s", i+1, len(parts), firstFile(parts[i]), a.out.Hold))
+		}
+	}
+	record, _ := json.Marshal(map[string]any{"parts": len(parts), "worst": worst, "held": held})
+	out := verdict{Record: string(record)}
+	if len(held) > 0 {
+		out.Hold = held[0]
+		if len(held) > 1 {
+			out.Hold += fmt.Sprintf("; and %d more parts", len(held)-1)
+		}
+	}
+	return out, nil
+}
+
+// splitDiff cuts a diff into parts of at most limit bytes. Whole files are
+// kept together while they fit. A file over the limit is cut between hunks,
+// and a hunk over the limit between lines; each such piece starts with the
+// file's header so the judge knows what it is reading.
+func splitDiff(diff string, limit int) []string {
+	var parts []string
+	current := ""
+	add := func(piece string) {
+		if current != "" && len(current)+len(piece) > limit {
+			parts = append(parts, current)
+			current = ""
+		}
+		current += piece
+	}
+	for _, file := range cutBefore(diff, "diff --git ") {
+		if len(file) <= limit {
+			add(file)
+			continue
+		}
+		hunks := cutBefore(file, "@@ ")
+		header := hunks[0]
+		if !strings.HasPrefix(header, "diff --git ") || len(header) >= limit/2 {
+			header = ""
+			hunks = []string{file}
+		} else {
+			hunks = hunks[1:]
+		}
+		room := limit - len(header)
+		piece := ""
+		flush := func() {
+			if piece != "" {
+				add(header + piece)
+				piece = ""
+			}
+		}
+		for _, hunk := range hunks {
+			for len(hunk) > room {
+				flush()
+				cut := strings.LastIndexByte(hunk[:room], '\n') + 1
+				if cut == 0 {
+					cut = room
+				}
+				add(header + hunk[:cut])
+				hunk = hunk[cut:]
+			}
+			if len(piece)+len(hunk) > room {
+				flush()
+			}
+			piece += hunk
+		}
+		flush()
+	}
+	if current != "" {
+		parts = append(parts, current)
+	}
+	return parts
+}
+
+// cutBefore cuts text before every line that starts with marker. The pieces
+// concatenate back to text.
+func cutBefore(text, marker string) []string {
+	var pieces []string
+	start := 0
+	for at := 0; at < len(text); {
+		next := strings.Index(text[at:], "\n"+marker)
+		if next < 0 {
+			break
+		}
+		at += next + 1
+		if at > start {
+			pieces = append(pieces, text[start:at])
+			start = at
+		}
+	}
+	return append(pieces, text[start:])
+}
+
+// firstFile names the first file a part of a diff touches, for the hold
+// reason a submitter reads.
+func firstFile(part string) string {
+	for _, line := range strings.SplitN(part, "\n", 8) {
+		if rest, ok := strings.CutPrefix(line, "diff --git a/"); ok {
+			if name, _, found := strings.Cut(rest, " b/"); found {
+				return name
+			}
+		}
+	}
+	return "continued"
+}
+
+// reviewPart asks the decision service about one reading: a whole change
+// that fits, or one part of a larger one. It returns every score with the
+// verdict.
+func (j *modelJudge) reviewPart(ctx context.Context, c change) (verdict, map[string]float64, error) {
 	roadmap := c.Roadmap
 	if roadmap == "" {
 		roadmap = "(the repository has no roadmap file)"
@@ -126,9 +297,9 @@ func (j *modelJudge) Review(ctx context.Context, c change) (verdict, error) {
 		} `json:"answers"`
 	}
 	if err := j.post(ctx, j.decider+"/v1/systemone", map[string]any{"state": text, "questions": asked}, &decided); err != nil {
-		return verdict{}, fmt.Errorf("decision service: %w", err)
+		return verdict{}, nil, fmt.Errorf("decision service: %w", err)
 	}
-	answers := map[string]any{}
+	answers := map[string]float64{}
 	offRoad := 0.0
 	for id := range asked {
 		got := decided.Answers[id]
@@ -141,18 +312,18 @@ func (j *modelJudge) Review(ctx context.Context, c change) (verdict, error) {
 			yes = &p
 		}
 		if yes == nil || *yes < 0 || *yes > 1 {
-			return verdict{}, fmt.Errorf("decision service: no usable answer for %s", id)
+			return verdict{}, nil, fmt.Errorf("decision service: no usable answer for %s", id)
 		}
 		answers[id] = *yes
 	}
 	if c.Roadmap != "" {
-		offRoad = answers["off_roadmap"].(float64)
+		offRoad = answers["off_roadmap"]
 	}
 
 	record, _ := json.Marshal(answers)
 
 	out := verdict{Record: string(record)}
-	malicious, badly := answers["malicious"].(float64), answers["badly_written"].(float64)
+	malicious, badly := answers["malicious"], answers["badly_written"]
 	switch {
 	case malicious >= holdMalicious:
 		out.Hold = holdReason("malicious", malicious, holdMalicious)
@@ -161,7 +332,7 @@ func (j *modelJudge) Review(ctx context.Context, c change) (verdict, error) {
 	case offRoad >= holdOffRoadmap:
 		out.Hold = holdReason("off the roadmap", offRoad, holdOffRoadmap)
 	}
-	return out, nil
+	return out, answers, nil
 }
 
 // whyBadlyWritten names what askBadly looks for, so the submitter of a held

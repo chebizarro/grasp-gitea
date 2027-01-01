@@ -704,7 +704,7 @@ func (b *MergeBot) decide(ctx context.Context, m store.Mapping, cfg mergeRepo, r
 			// "unavailable" had one 51 KB pull request decided again every
 			// five minutes for a day, asking the relays each time. It is an
 			// answer: the change needs a person, or to be split.
-			return decision{"escalated", "change_too_large", fmt.Sprintf("%d bytes, the judge reads up to %d", len(diff), maxJudgedDiff)}, nil
+			return decision{"escalated", "change_too_large", strings.TrimPrefix(err.Error(), errChangeTooLarge.Error()+": ")}, nil
 		}
 		if err != nil {
 			return decision{"escalated", "judgment_unavailable", ""}, nil
