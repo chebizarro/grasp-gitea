@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
@@ -641,11 +642,12 @@ func TestMergeBotSaysAtStartWhatWasNeverSaid(t *testing.T) {
 	if err := f.bot.st.UpsertMapping(context.Background(), f.mapping); err != nil {
 		t.Fatal(err)
 	}
-	var published []*nostr.Event
+	var published, refused []*nostr.Event
 	relayDown := true
 	f.bot.SetStatusPublisher(func(_ context.Context, e *nostr.Event) error {
 		if relayDown {
-			return errors.New("no relay took it")
+			refused = append(refused, e)
+			return errors.New("taken by 1 of 2 relays")
 		}
 		published = append(published, e)
 		return nil
@@ -677,6 +679,11 @@ func TestMergeBotSaysAtStartWhatWasNeverSaid(t *testing.T) {
 	if len(published) != 1 || f.head() != tip {
 		t.Fatalf("said again at the next start: %d", len(published))
 	}
+	// What was offered while the relay was away and what was taken later are
+	// one event: its time is the decision's, not the attempt's.
+	if len(refused) != 1 || refused[0].CreatedAt != published[0].CreatedAt || fmt.Sprint(refused[0].Tags) != fmt.Sprint(published[0].Tags) {
+		t.Fatalf("the repeat is a different event: %v then %v", refused, published)
+	}
 }
 
 // An update (kind 1619) is a new tip for a pull request that already exists:
@@ -690,7 +697,7 @@ func TestMergedStatusOfAnUpdateNamesThePullRequest(t *testing.T) {
 	if err := update.Sign(author); err != nil {
 		t.Fatal(err)
 	}
-	status := mergedStatus(f.mapping, update, strings.Repeat("1", 40))
+	status := mergedStatus(f.mapping, update, strings.Repeat("1", 40), time.Unix(1800000000, 0))
 	if root, n := statusTag(status, "e"); root != original || n != 1 {
 		t.Fatalf("status names %s (%d e tags), want the pull request %s", root, n, original)
 	}

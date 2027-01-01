@@ -621,18 +621,55 @@ func (s *Service) FetchEvent(ctx context.Context, id string) (*nostr.Event, erro
 	return nil, nil // queried successfully but not found
 }
 
+// PublishEventToEveryRelay signs and publishes an event and reports an error
+// unless every configured relay took it. It is for what is said once and
+// then recorded as said: a relay that was away or limiting must not be left
+// without it. The caller keeps the event's content and time stable, so a
+// repeat is the same event and a relay that has it already accepts it again.
+func (s *Service) PublishEventToEveryRelay(ctx context.Context, ev *nostr.Event) error {
+	if !s.Enabled() {
+		return fmt.Errorf("publisher not enabled")
+	}
+	if err := s.signOutbound(ctx, ev); err != nil {
+		return fmt.Errorf("sign event: %w", err)
+	}
+	if s.privatePublish != nil {
+		return s.privatePublish(ctx, *ev)
+	}
+	succeeded, total, err := s.publishCounting(ctx, ev)
+	if err != nil {
+		return err
+	}
+	if succeeded < total {
+		return fmt.Errorf("event %s taken by %d of %d relays", ev.ID.Hex(), succeeded, total)
+	}
+	return nil
+}
+
 // publishToRelays publishes an event to all configured relays.
 // Returns an error only if no relay accepted the event.
 func (s *Service) publishToRelays(ctx context.Context, ev *nostr.Event) error {
 	if s.privatePublish != nil {
 		return s.privatePublish(ctx, *ev)
 	}
+	succeeded, total, err := s.publishCounting(ctx, ev)
+	if err != nil {
+		return err
+	}
+	if succeeded == 0 {
+		return fmt.Errorf("event %s rejected by all %d relays", ev.ID.Hex(), total)
+	}
+	return nil
+}
+
+// publishCounting offers an event to each configured relay in turn and
+// reports how many took it.
+func (s *Service) publishCounting(ctx context.Context, ev *nostr.Event) (succeeded, total int, err error) {
 	relayURLs := s.currentRelayURLs()
 	if len(relayURLs) == 0 {
-		return fmt.Errorf("no relay URLs configured")
+		return 0, 0, fmt.Errorf("no relay URLs configured")
 	}
 
-	var succeeded int
 	for _, url := range relayURLs {
 		pubCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 		r, err := nostr.RelayConnect(pubCtx, url, nostr.RelayOptions{})
@@ -650,11 +687,7 @@ func (s *Service) publishToRelays(ctx context.Context, ev *nostr.Event) error {
 		}
 		succeeded++
 	}
-
-	if succeeded == 0 {
-		return fmt.Errorf("event %s rejected by all %d relays", ev.ID.Hex(), len(relayURLs))
-	}
-	return nil
+	return succeeded, len(relayURLs), nil
 }
 
 // SetStateHeadExclusions is used by parity so reflector-owned heads never

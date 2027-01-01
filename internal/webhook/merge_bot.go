@@ -309,8 +309,9 @@ func (b *MergeBot) SetStatusPublisher(publish func(context.Context, *nostr.Event
 // in the protected branch. A client shows a pull request open until a
 // maintainer says otherwise, and the commit status on the forge is not
 // something a Nostr client reads. The status names the pull request itself,
-// which for an update (kind 1619) is the one its E tag points to.
-func mergedStatus(m store.Mapping, event nostr.Event, tip string) *nostr.Event {
+// which for an update (kind 1619) is the one its E tag points to. Its time is
+// the decision's, so saying it again is the same event and not a second one.
+func mergedStatus(m store.Mapping, event nostr.Event, tip string, at time.Time) *nostr.Event {
 	root, author := event.ID.Hex(), event.PubKey.Hex()
 	if event.Kind == nostr.KindGitPullRequestUpdate {
 		for _, tag := range event.Tags {
@@ -324,13 +325,14 @@ func mergedStatus(m store.Mapping, event nostr.Event, tip string) *nostr.Event {
 		tags = append(tags, nostr.Tag{"p", author})
 	}
 	tags = append(tags, nostr.Tag{"merge-commit", tip}, nostr.Tag{"r", tip})
-	return &nostr.Event{Kind: nostr.KindStatusApplied, CreatedAt: nostr.Now(), Tags: tags}
+	return &nostr.Event{Kind: nostr.KindStatusApplied, CreatedAt: nostr.Timestamp(at.Unix()), Tags: tags}
 }
 
 // announceMerged publishes the merged status for a decided attempt and keeps
-// the signed event with it, which is how the bot knows it has been said. The
-// merge does not wait on a relay: a status that could not be published is
-// logged and published by the sweep at the next start.
+// the signed event with it, which is how the bot knows it has been said:
+// said means every relay took it. The merge does not wait on a relay: a
+// status some relay did not take is logged and offered again, the same
+// event, by the sweep at the next start.
 func (b *MergeBot) announceMerged(ctx context.Context, m store.Mapping, a *store.MergeAttempt, tip string) {
 	if b.announce == nil || len(a.Close) != 0 {
 		return
@@ -340,7 +342,7 @@ func (b *MergeBot) announceMerged(ctx context.Context, m store.Mapping, a *store
 		b.logger.Warn("merge bot: merged status not published, stored pull request unreadable", "repo", a.Repo, "ref", a.Ref, "error", err)
 		return
 	}
-	status := mergedStatus(m, event, tip)
+	status := mergedStatus(m, event, tip, time.Unix(0, a.At))
 	if err := b.announce(ctx, status); err != nil {
 		b.logger.Warn("merge bot: merged status not published, the next start publishes it", "repo", a.Repo, "ref", a.Ref, "commit", tip, "error", err)
 		return
