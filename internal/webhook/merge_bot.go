@@ -316,18 +316,19 @@ func (b *MergeBot) SetIdentity(pubkey string) { b.identity = pubkey }
 // lead lists it as a maintainer. Listing is an invitation: until the invitee
 // announces the repository itself, naming the lead, clients treat what it
 // signs (a merged status, for one) as a suggestion. It returns nil when the
-// owner's announcement does not make the owner the lead and invite this key.
+// owner's announcement does not invite this key, or names another key lead.
 //
 // It carries what ngit's `repo accept` writes: the repository as the lead
 // describes it, the invitee and the lead as maintainers, the lead's other
-// role entries deferred to the lead, and the two roles. Its time follows the
+// role entries deferred to the lead, and the two roles (the owner as lead
+// only when the owner says so). Its time follows the
 // lead's announcement, so it is one event per roster, whenever it is built.
 func maintainerAcceptance(owner nostr.Event, me string) *nostr.Event {
 	lead := owner.PubKey.Hex()
 	if me == "" || me == lead {
 		return nil
 	}
-	var invited, leads bool
+	var invited, leads, otherLead bool
 	var described, deferred nostr.Tags
 	for _, tag := range owner.Tags {
 		if len(tag) < 2 {
@@ -342,6 +343,8 @@ func maintainerAcceptance(owner nostr.Event, me string) *nostr.Event {
 			switch {
 			case tag[0] == "M" && tag[1] == lead:
 				leads = true
+			case tag[0] == "M":
+				otherLead = true
 			case tag[1] == me:
 				invited = invited || tag[0] == "m"
 			case tag[1] != lead:
@@ -353,14 +356,20 @@ func maintainerAcceptance(owner nostr.Event, me string) *nostr.Event {
 			}
 		}
 	}
-	if !invited || !leads {
+	if !invited || otherLead {
 		return nil
+	}
+	// An owner who names no lead is reciprocated as a maintainer, not
+	// promoted to lead: the acceptance assigns nothing the owner did not.
+	ownerRole := "m"
+	if leads {
+		ownerRole = "M"
 	}
 	at := owner.CreatedAt + 1
 	stamp := strconv.FormatInt(int64(at), 10)
 	tags := append(described, nostr.Tag{"maintainers", me, lead})
 	tags = append(tags, deferred...)
-	tags = append(tags, nostr.Tag{"m", me, stamp}, nostr.Tag{"M", lead, stamp})
+	tags = append(tags, nostr.Tag{"m", me, stamp}, nostr.Tag{ownerRole, lead, stamp})
 	return &nostr.Event{Kind: nostr.KindRepositoryAnnouncement, CreatedAt: at, Tags: tags}
 }
 

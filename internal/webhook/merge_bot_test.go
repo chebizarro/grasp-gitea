@@ -739,14 +739,26 @@ func TestBridgeAcceptsTheMaintainerRoleItsOwnerGivesIt(t *testing.T) {
 	if again := maintainerAcceptance(owner, bridge); fmt.Sprint(again.Tags) != fmt.Sprint(got.Tags) || again.CreatedAt != got.CreatedAt {
 		t.Fatal("the acceptance changes between builds")
 	}
-	// Nothing to accept: not listed, the lead itself, or an owner who names no lead.
+	// Nothing to accept: not listed, or the lead itself.
 	if maintainerAcceptance(owner, nostr.Generate().Public().Hex()) != nil || maintainerAcceptance(owner, lead.Public().Hex()) != nil {
 		t.Fatal("accepted a role nobody gave")
 	}
 	leadless := owner
 	leadless.Tags = slices.DeleteFunc(slices.Clone(owner.Tags), func(tag nostr.Tag) bool { return tag[0] == "M" })
-	if maintainerAcceptance(leadless, bridge) != nil {
-		t.Fatal("accepted under an owner who names no lead")
+	// An owner who names no lead is reciprocated as a maintainer, never made lead.
+	plain := maintainerAcceptance(leadless, bridge)
+	if plain == nil {
+		t.Fatal("did not accept under an owner who names no lead")
+	}
+	last := plain.Tags[len(plain.Tags)-1]
+	if last[0] != "m" || last[1] != lead.Public().Hex() || plain.Tags.Find("M") != nil {
+		t.Fatalf("an owner who names no lead must stay a maintainer: %v", plain.Tags)
+	}
+	// Another key as lead is not this owner's to give.
+	foreign := owner
+	foreign.Tags = append(slices.Clone(leadless.Tags), nostr.Tag{"M", nostr.Generate().Public().Hex(), "1"})
+	if maintainerAcceptance(foreign, bridge) != nil {
+		t.Fatal("accepted under an owner who names someone else lead")
 	}
 }
 
