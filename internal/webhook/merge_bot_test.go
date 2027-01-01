@@ -360,9 +360,16 @@ func TestMergeBotRejectsV1Config(t *testing.T) {
 	}
 }
 
+// faultAnswer is the decision service's reply to the fault question when it
+// gives the fault a swallowed error with probability p.
+func faultAnswer(p float64) map[string]any {
+	return map[string]any{"choice": "none", "confidence": 1 - p, "probabilities": map[string]float64{
+		"none": 1 - p, "swallowed_error": p, "debugging": 0, "dead_code": 0, "sleep": 0}}
+}
+
 func TestModelJudge(t *testing.T) {
 	var decideBody map[string]any
-	answer := map[string]float64{"badly": 0.1, "offroad": 0.1, "malicious": 0.0}
+	answer := map[string]float64{"badly": 0.1, "title": 0.1, "offroad": 0.1, "malicious": 0.0}
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/v1/systemone" {
 			http.NotFound(w, r)
@@ -370,7 +377,8 @@ func TestModelJudge(t *testing.T) {
 		}
 		_ = json.NewDecoder(r.Body).Decode(&decideBody)
 		_ = json.NewEncoder(w).Encode(map[string]any{"answers": map[string]any{
-			"badly_written": map[string]any{"type": "noul", "noul": answer["badly"]},
+			"badly_written": faultAnswer(answer["badly"]),
+			"unclear_title": map[string]any{"type": "noul", "noul": answer["title"]},
 			"off_roadmap":   map[string]any{"type": "noul", "noul": answer["offroad"]},
 			"malicious":     map[string]any{"type": "noul", "noul": answer["malicious"]}}})
 	}))
@@ -391,10 +399,11 @@ func TestModelJudge(t *testing.T) {
 	}
 	for name, want := range map[string]string{
 		"malicious": holdReason("malicious", 0.9, holdMalicious),
-		"badly":     holdReason(whyBadlyWritten, 0.9, holdBadlyWritten),
+		"badly":     holdReason("badly written: "+faults["swallowed_error"], 0.9, holdBadlyWritten),
+		"title":     holdReason(whyUnclearTitle, 0.9, holdBadlyWritten),
 		"offroad":   holdReason("off the roadmap", 0.9, holdOffRoadmap),
 	} {
-		answer = map[string]float64{"badly": 0.1, "offroad": 0.1, "malicious": 0.0}
+		answer = map[string]float64{"badly": 0.1, "title": 0.1, "offroad": 0.1, "malicious": 0.0}
 		answer[name] = 0.9
 		if got, err := judge.Review(context.Background(), c); err != nil || got.Hold != want {
 			t.Fatalf("%s: %+v, %v", name, got, err)
@@ -404,12 +413,30 @@ func TestModelJudge(t *testing.T) {
 	shaped := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		no := map[string]any{"choice": false, "confidence": 0.99}
 		_ = json.NewEncoder(w).Encode(map[string]any{"answers": map[string]any{
-			"badly_written": no, "off_roadmap": no, "malicious": map[string]any{"choice": true, "confidence": 0.9}}})
+			"badly_written": faultAnswer(0.01), "unclear_title": no, "off_roadmap": no, "malicious": map[string]any{"choice": true, "confidence": 0.9}}})
 	}))
 	defer shaped.Close()
 	other, _ := newModelJudge(shaped.URL)
 	if got, err := other.Review(context.Background(), c); err != nil || got.Hold != holdReason("malicious", 0.9, holdMalicious) {
 		t.Fatalf("choice and confidence answer: %+v, %v", got, err)
+	}
+	// One question asks one thing: which fault, if any, with "none" among
+	// the answers, and the title on its own.
+	questions := decideBody["questions"].(map[string]any)
+	fault := questions["badly_written"].(map[string]any)
+	if fault["type"] != "choice" || fault["criteria"].(map[string]any)["none"] == nil || questions["unclear_title"] == nil {
+		t.Fatalf("questions asked: %v", questions)
+	}
+	// A fault answer that does not say how likely "none" is, is no answer.
+	vague := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		zero := map[string]any{"noul": 0.0}
+		_ = json.NewEncoder(w).Encode(map[string]any{"answers": map[string]any{
+			"badly_written": map[string]any{"choice": "sleep", "confidence": 0.5}, "unclear_title": zero, "off_roadmap": zero, "malicious": zero}})
+	}))
+	defer vague.Close()
+	unsure, _ := newModelJudge(vague.URL)
+	if got, err := unsure.Review(context.Background(), c); err == nil {
+		t.Fatalf("a fault answer without probabilities was read as a verdict: %+v", got)
 	}
 	if _, err := judge.Review(context.Background(), change{Diff: strings.Repeat("x\n", maxJudgedText*(maxJudgedParts+1)/2)}); !errors.Is(err, errChangeTooLarge) {
 		t.Fatalf("a change of more parts than the judge reads must not be judged as fine: %v", err)
@@ -896,7 +923,7 @@ func TestModelJudgeReadsALargeChangeInParts(t *testing.T) {
 	var mu sync.Mutex
 	var seen []string
 	inFlight, most := 0, 0
-	bad := ""
+	bad, titleScore := "", 0.1
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var body struct {
 			State string `json:"state"`
@@ -912,7 +939,8 @@ func TestModelJudgeReadsALargeChangeInParts(t *testing.T) {
 		}
 		mu.Unlock()
 		_ = json.NewEncoder(w).Encode(map[string]any{"answers": map[string]any{
-			"badly_written": map[string]any{"noul": score}, "malicious": map[string]any{"noul": 0.0}}})
+			"badly_written": faultAnswer(score), "unclear_title": map[string]any{"noul": titleScore},
+			"malicious": map[string]any{"noul": 0.0}}})
 		mu.Lock()
 		inFlight--
 		mu.Unlock()
@@ -930,10 +958,15 @@ func TestModelJudgeReadsALargeChangeInParts(t *testing.T) {
 	if err != nil || got.Hold != "" || !strings.Contains(got.Record, `"parts":3`) {
 		t.Fatalf("a clean change of three parts: %+v, %v", got, err)
 	}
-	if len(seen) != 3 {
-		t.Fatalf("the judge was asked %d times for three parts", len(seen))
+	// The title is judged once, against the names of the files changed and
+	// none of their lines; then each part is read.
+	if len(seen) != 4 {
+		t.Fatalf("the judge was asked %d times for a title and three parts", len(seen))
 	}
-	for _, state := range seen {
+	if about := seen[0]; !strings.Contains(about, "Title: a large change") || !strings.Contains(about, "a.go\nb.go\nc.go") || strings.Contains(about, "a line of") {
+		t.Fatalf("the title was judged against: %q", about)
+	}
+	for _, state := range seen[1:] {
 		if !strings.Contains(state, "Title: a large change") || !strings.Contains(state, "of 3 of the diff of one pull request") {
 			t.Fatalf("a part was sent without the pull request's title or its place in it")
 		}
@@ -951,7 +984,7 @@ func TestModelJudgeReadsALargeChangeInParts(t *testing.T) {
 	seen = nil
 	big := change{Title: c.Title, Body: c.Body, Diff: "diff --git a/big.go b/big.go\n--- a/big.go\n+++ b/big.go\n@@ -1,0 +1,1200 @@\n" +
 		strings.Repeat("+a line of one enormous hunk\n", 1200)}
-	if got, err := judge.Review(context.Background(), big); err != nil || got.Hold != "" || len(seen) < 6 {
+	if got, err := judge.Review(context.Background(), big); err != nil || got.Hold != "" || len(seen) < 7 {
 		t.Fatalf("one large hunk: %+v, %v, %d requests", got, err, len(seen))
 	}
 	for _, state := range seen {
@@ -962,9 +995,20 @@ func TestModelJudgeReadsALargeChangeInParts(t *testing.T) {
 	// One bad part holds the whole change and says which file.
 	bad = "of b.go"
 	got, err = judge.Review(context.Background(), c)
-	if err != nil || !strings.HasPrefix(got.Hold, "part 2 of 3 (b.go): "+whyBadlyWritten) {
+	if err != nil || !strings.HasPrefix(got.Hold, "part 2 of 3 (b.go): badly written: "+faults["swallowed_error"]) {
 		t.Fatalf("one bad part of three: %+v, %v", got, err)
 	}
+	// So does a title that does not say what the change does.
+	bad, titleScore = "", 0.9
+	if got, err := judge.Review(context.Background(), c); err != nil || got.Hold != holdReason(whyUnclearTitle, 0.9, holdBadlyWritten) {
+		t.Fatalf("an unclear title on a change read in parts: %+v, %v", got, err)
+	}
+	// Every reason is named, so one reading of the hold says all there is to fix.
+	bad = "of b.go"
+	if got, err := judge.Review(context.Background(), c); err != nil || !strings.HasPrefix(got.Hold, whyUnclearTitle) || !strings.Contains(got.Hold, "; part 2 of 3 (b.go): badly written") {
+		t.Fatalf("two holds on one change: %+v, %v", got, err)
+	}
+	titleScore = 0.1
 	// A part the service does not answer leaves the change unjudged.
 	server.Close()
 	if _, err := judge.Review(context.Background(), c); err == nil || errors.Is(err, errChangeTooLarge) {
