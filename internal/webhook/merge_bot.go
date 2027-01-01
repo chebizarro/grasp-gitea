@@ -80,6 +80,7 @@ type MergeBot struct {
 	republish  func(context.Context, int64) error
 	announce   func(context.Context, *nostr.Event) error
 	identity   string
+	owners     OwnerAnnouncement
 	admitted   chan admittedPR
 	queued     map[string]bool
 	queueMu    sync.Mutex
@@ -312,6 +313,27 @@ func (b *MergeBot) SetStatusPublisher(publish func(context.Context, *nostr.Event
 // accept the maintainer role a repository's owner gives that key.
 func (b *MergeBot) SetIdentity(pubkey string) { b.identity = pubkey }
 
+// OwnerAnnouncement gives the owner's current announcement of a repository.
+type OwnerAnnouncement func(ctx context.Context, m store.Mapping) (*nostr.Event, error)
+
+// SetOwnerAnnouncements sets where the owner's current announcement comes
+// from. The copy stored when the repository was provisioned is not refreshed
+// when the owner later changes the roster, so without this a repository whose
+// maintainers were listed afterwards never gets its acceptance.
+func (b *MergeBot) SetOwnerAnnouncements(current OwnerAnnouncement) { b.owners = current }
+
+// storedAnnouncement is the owner's announcement as stored at provisioning.
+func storedAnnouncement(_ context.Context, m store.Mapping) (*nostr.Event, error) {
+	if m.AnnouncementEventJSON == "" {
+		return nil, nil
+	}
+	var owner nostr.Event
+	if err := json.Unmarshal([]byte(m.AnnouncementEventJSON), &owner); err != nil {
+		return nil, err
+	}
+	return &owner, nil
+}
+
 // maintainerAcceptance is the bridge's own announcement of a repository whose
 // lead lists it as a maintainer. Listing is an invitation: until the invitee
 // announces the repository itself, naming the lead, clients treat what it
@@ -377,17 +399,25 @@ func maintainerAcceptance(owner nostr.Event, me string) *nostr.Event {
 // It is offered at every start and is the same event each time, so a relay
 // that has it takes it again and one that missed it gets it.
 func (b *MergeBot) acceptMaintainership(ctx context.Context, repo string, m store.Mapping) {
-	if b.announce == nil || b.identity == "" || m.AnnouncementEventJSON == "" {
+	if b.announce == nil || b.identity == "" {
 		return
 	}
-	var owner nostr.Event
-	if err := json.Unmarshal([]byte(m.AnnouncementEventJSON), &owner); err != nil {
-		b.logger.Warn("merge bot: maintainer role not accepted, stored announcement unreadable", "repo", repo, "error", err)
+	current := b.owners
+	if current == nil {
+		current = storedAnnouncement
+	}
+	owner, err := current(ctx, m)
+	if err != nil {
+		b.logger.Warn("merge bot: maintainer role not accepted, the owner's announcement is unavailable", "repo", repo, "error", err)
 		return
 	}
-	acceptance := maintainerAcceptance(owner, b.identity)
+	if owner == nil {
+		return
+	}
+	acceptance := maintainerAcceptance(*owner, b.identity)
 	if acceptance == nil {
-		b.logger.Warn("merge bot: the owner's announcement does not invite the bridge as maintainer; its statuses are only suggestions", "repo", repo)
+		b.logger.Warn("merge bot: the owner's announcement does not invite the bridge as maintainer; its statuses are only suggestions",
+			"repo", repo, "owner_announcement", owner.ID.Hex(), "owner_announcement_at", int64(owner.CreatedAt))
 		return
 	}
 	if err := b.announce(ctx, acceptance); err != nil {

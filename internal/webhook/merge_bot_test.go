@@ -791,4 +791,23 @@ func TestMergeBotAcceptsAtStart(t *testing.T) {
 	if len(published) != 1 || published[0].Kind != nostr.KindRepositoryAnnouncement || published[0].Tags.GetD() != "widget" {
 		t.Fatalf("published %v, want one acceptance for widget", published)
 	}
+
+	// The roster it answers is the owner's current one, not the copy stored
+	// at provisioning: a bridge listed afterwards is still invited, and one
+	// since removed is not.
+	published = nil
+	removed := nostr.Event{Kind: nostr.KindRepositoryAnnouncement, CreatedAt: owner.CreatedAt + 60, PubKey: owner.PubKey,
+		Tags: nostr.Tags{{"d", "widget"}, {"maintainers", f.maintainer.Public().Hex()}, {"M", f.maintainer.Public().Hex()}}}
+	f.bot.SetOwnerAnnouncements(func(context.Context, store.Mapping) (*nostr.Event, error) { return &removed, nil })
+	f.bot.sweep(context.Background())
+	if len(published) != 0 {
+		t.Fatalf("accepted a role the owner has taken back: %v", published)
+	}
+	later := owner
+	later.CreatedAt = owner.CreatedAt + 120
+	f.bot.SetOwnerAnnouncements(func(context.Context, store.Mapping) (*nostr.Event, error) { return &later, nil })
+	f.bot.sweep(context.Background())
+	if len(published) != 1 || published[0].CreatedAt != later.CreatedAt+1 {
+		t.Fatalf("published %v, want the acceptance of the owner's current announcement", published)
+	}
 }

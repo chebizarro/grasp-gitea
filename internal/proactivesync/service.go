@@ -182,6 +182,31 @@ func (s *Service) IsWorkflowAuthorAuthorized(ctx context.Context, mapping store.
 	return true, nil
 }
 
+// OwnerAnnouncement is the owner's newest valid announcement of a repository:
+// the one stored at provisioning, or a later one held by a relay that one
+// names. It is what the maintainer check above resolves roles from.
+func (s *Service) OwnerAnnouncement(ctx context.Context, mapping store.Mapping) (*nostr.Event, error) {
+	events, _, err := s.authorityEvents(ctx, mapping)
+	if err != nil {
+		return nil, err
+	}
+	var newest *nostr.Event
+	for i := range events {
+		ev := &events[i]
+		if ev.Kind != nostr.KindRepositoryAnnouncement || ev.PubKey.Hex() != mapping.Pubkey || ev.Tags.GetD() != mapping.RepoID {
+			continue
+		}
+		if newest != nil && (ev.CreatedAt < newest.CreatedAt || (ev.CreatedAt == newest.CreatedAt && ev.ID.Hex() >= newest.ID.Hex())) {
+			continue
+		}
+		if nostrverify.ValidateEventIDAndSignature(ev) != nil {
+			continue
+		}
+		newest = ev
+	}
+	return newest, nil
+}
+
 var errStateMappingNotFound = fmt.Errorf("state mapping not found")
 
 func (s *Service) resolveStateMapping(ctx context.Context, ev *nostr.Event) (store.Mapping, error) {
