@@ -411,7 +411,7 @@ func TestModelJudge(t *testing.T) {
 	if got, err := other.Review(context.Background(), c); err != nil || got.Hold != holdReason("malicious", 0.9, holdMalicious) {
 		t.Fatalf("choice and confidence answer: %+v, %v", got, err)
 	}
-	if _, err := judge.Review(context.Background(), change{Diff: strings.Repeat("x\n", maxJudgedDiff*(maxJudgedParts+1)/2)}); !errors.Is(err, errChangeTooLarge) {
+	if _, err := judge.Review(context.Background(), change{Diff: strings.Repeat("x\n", maxJudgedText*(maxJudgedParts+1)/2)}); !errors.Is(err, errChangeTooLarge) {
 		t.Fatalf("a change of more parts than the judge reads must not be judged as fine: %v", err)
 	}
 	server.Close()
@@ -855,9 +855,10 @@ func fileDiff(name string, size int) string {
 }
 
 func TestSplitDiffKeepsFilesWholeAndEveryByte(t *testing.T) {
+	const limit = 48 << 10
 	small, big := fileDiff("small.go", 20<<10), fileDiff("big.go", 130<<10)
 	diff := small + fileDiff("other.go", 20<<10) + big + fileDiff("last.go", 1<<10)
-	parts := splitDiff(diff, maxJudgedDiff)
+	parts := splitDiff(diff, limit)
 	// Two small files share a part; the big one needs three of its own,
 	// and the last file rides with the end of it or alone.
 	if len(parts) < 4 || len(parts) > 5 {
@@ -866,8 +867,8 @@ func TestSplitDiffKeepsFilesWholeAndEveryByte(t *testing.T) {
 	bigHeader := big[:strings.Index(big, "@@ ")]
 	rebuilt := ""
 	for i, part := range parts {
-		if len(part) > maxJudgedDiff {
-			t.Fatalf("part %d is %d bytes, over the %d the judge reads", i, len(part), maxJudgedDiff)
+		if len(part) > limit {
+			t.Fatalf("part %d is %d bytes, over the %d the judge reads", i, len(part), limit)
 		}
 		if !strings.HasPrefix(part, "diff --git ") {
 			t.Fatalf("part %d does not start with a file header: %q", i, part[:40])
@@ -884,8 +885,8 @@ func TestSplitDiffKeepsFilesWholeAndEveryByte(t *testing.T) {
 	}
 	// A hunk longer than a part is cut between lines, never inside one.
 	one := "diff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -1,0 +1,9999 @@\n" + strings.Repeat("+a line of one enormous hunk\n", 6000)
-	for i, part := range splitDiff(one, maxJudgedDiff) {
-		if len(part) > maxJudgedDiff || !strings.HasSuffix(part, "\n") || !strings.HasPrefix(part, "diff --git a/x b/x\n") {
+	for i, part := range splitDiff(one, limit) {
+		if len(part) > limit || !strings.HasSuffix(part, "\n") || !strings.HasPrefix(part, "diff --git a/x b/x\n") {
 			t.Fatalf("part %d of one enormous hunk: %d bytes, starts %q", i, len(part), part[:20])
 		}
 	}
@@ -894,6 +895,7 @@ func TestSplitDiffKeepsFilesWholeAndEveryByte(t *testing.T) {
 func TestModelJudgeReadsALargeChangeInParts(t *testing.T) {
 	var mu sync.Mutex
 	var seen []string
+	inFlight, most := 0, 0
 	bad := ""
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var body struct {
@@ -902,6 +904,8 @@ func TestModelJudgeReadsALargeChangeInParts(t *testing.T) {
 		_ = json.NewDecoder(r.Body).Decode(&body)
 		mu.Lock()
 		seen = append(seen, body.State)
+		inFlight++
+		most = max(most, inFlight)
 		score := 0.1
 		if bad != "" && strings.Contains(body.State, bad) {
 			score = 0.9
@@ -909,13 +913,19 @@ func TestModelJudgeReadsALargeChangeInParts(t *testing.T) {
 		mu.Unlock()
 		_ = json.NewEncoder(w).Encode(map[string]any{"answers": map[string]any{
 			"badly_written": map[string]any{"noul": score}, "malicious": map[string]any{"noul": 0.0}}})
+		mu.Lock()
+		inFlight--
+		mu.Unlock()
 	}))
 	defer server.Close()
 	judge, err := newModelJudge(server.URL)
 	if err != nil {
 		t.Fatal(err)
 	}
-	c := change{Title: "a large change", Body: "why", Diff: fileDiff("a.go", 40<<10) + fileDiff("b.go", 40<<10) + fileDiff("c.go", 40<<10)}
+	// Three files that each fit in a request and no two together, under a
+	// description longer than a part repeats.
+	c := change{Title: "a large change", Body: strings.Repeat("why this change is wanted. ", 100),
+		Diff: fileDiff("a.go", 4<<10) + fileDiff("b.go", 4<<10) + fileDiff("c.go", 4<<10)}
 	got, err := judge.Review(context.Background(), c)
 	if err != nil || got.Hold != "" || !strings.Contains(got.Record, `"parts":3`) {
 		t.Fatalf("a clean change of three parts: %+v, %v", got, err)
@@ -926,6 +936,27 @@ func TestModelJudgeReadsALargeChangeInParts(t *testing.T) {
 	for _, state := range seen {
 		if !strings.Contains(state, "Title: a large change") || !strings.Contains(state, "of 3 of the diff of one pull request") {
 			t.Fatalf("a part was sent without the pull request's title or its place in it")
+		}
+		// More than this ends the decision service's backend.
+		if len(state) > maxJudgedText {
+			t.Fatalf("a request of %d bytes was sent, over the %d the service survives", len(state), maxJudgedText)
+		}
+	}
+	// The service answers one request at a time; sending more only queues.
+	if most != 1 {
+		t.Fatalf("%d requests were with the service at once", most)
+	}
+	// A hunk larger than a request is cut so that each request, with the
+	// title and description it repeats, still fits.
+	seen = nil
+	big := change{Title: c.Title, Body: c.Body, Diff: "diff --git a/big.go b/big.go\n--- a/big.go\n+++ b/big.go\n@@ -1,0 +1,1200 @@\n" +
+		strings.Repeat("+a line of one enormous hunk\n", 1200)}
+	if got, err := judge.Review(context.Background(), big); err != nil || got.Hold != "" || len(seen) < 6 {
+		t.Fatalf("one large hunk: %+v, %v, %d requests", got, err, len(seen))
+	}
+	for _, state := range seen {
+		if len(state) > maxJudgedText {
+			t.Fatalf("a request of %d bytes was sent, over the %d the service survives", len(state), maxJudgedText)
 		}
 	}
 	// One bad part holds the whole change and says which file.
