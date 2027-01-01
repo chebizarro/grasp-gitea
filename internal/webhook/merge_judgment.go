@@ -57,6 +57,10 @@ const (
 )
 
 // modelJudge asks one decision service all three questions in one call.
+// errChangeTooLarge marks a change the judge will never read, whatever the
+// state of the models: its diff is over maxJudgedDiff.
+var errChangeTooLarge = errors.New("change too large to judge")
+
 type modelJudge struct {
 	decider string
 	client  *http.Client
@@ -93,7 +97,7 @@ func (j *modelJudge) post(ctx context.Context, endpoint string, body, reply any)
 
 func (j *modelJudge) Review(ctx context.Context, c change) (verdict, error) {
 	if len(c.Diff) > maxJudgedDiff {
-		return verdict{}, errors.New("change too large to judge")
+		return verdict{}, fmt.Errorf("%w: %d bytes, the judge reads up to %d", errChangeTooLarge, len(c.Diff), maxJudgedDiff)
 	}
 	roadmap := c.Roadmap
 	if roadmap == "" {

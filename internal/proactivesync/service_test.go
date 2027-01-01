@@ -407,6 +407,17 @@ func TestSyncOnceFetchesMissingStateObjectsAndPRTips(t *testing.T) {
 	if got := git.updates[repoPath+"|refs/heads/main"]; got != stateSHA {
 		t.Errorf("updated main ref = %q, want %q", got, stateSHA)
 	}
+	git.mu.Unlock()
+
+	// The next round finds the state objects and the pull request's tip
+	// already here and asks no clone URL for them again.
+	if err := svc.SyncOnce(ctx); err != nil {
+		t.Fatalf("second SyncOnce() error: %v", err)
+	}
+	git.mu.Lock()
+	if len(git.fetches) != 2 {
+		t.Fatalf("fetches after a second round = %d, want still 2: a tip that is already here was fetched again: %#v", len(git.fetches), git.fetches[2:])
+	}
 }
 
 func TestSyncOnceIgnoresStateEventThatOnlyTagsOwner(t *testing.T) {

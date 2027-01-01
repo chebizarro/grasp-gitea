@@ -659,6 +659,14 @@ func (s *Service) fetchPRTip(ctx context.Context, repoPath string, ev *nostr.Eve
 	if len(cloneURLs) == 0 {
 		return nil
 	}
+	// A tip that is already here is not fetched again. Most are: a pull
+	// request puts its tip here by its own push, and a merged one is part
+	// of its branch. Fetching them anyway asked this server's public name
+	// for every pull request of every repository each hour, which the fetch
+	// policy refuses wherever that name resolves to a private address.
+	if here, err := s.git.ObjectExists(ctx, repoPath, tip[1]); err == nil && here {
+		return nil
+	}
 	ref := "refs/nostr/" + ev.ID.Hex()
 	refspec := "+" + tip[1] + ":" + ref
 	var errs []string

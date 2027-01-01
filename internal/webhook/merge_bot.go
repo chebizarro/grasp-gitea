@@ -699,6 +699,13 @@ func (b *MergeBot) decide(ctx context.Context, m store.Mapping, cfg mergeRepo, r
 		roadmap, _ := git("show", old+":"+roadmapFile)
 		verdict, err := b.judge.Review(ctx, change{Title: prTitle(event), Body: event.Content, Diff: string(diff), Roadmap: roadmap})
 		b.logger.Info("merge bot judgment", "repo", repo, "event", id, "commit", tip, "answers", verdict.Record, "error", err)
+		if errors.Is(err, errChangeTooLarge) {
+			// The same change is as large in five minutes. Calling this
+			// "unavailable" had one 51 KB pull request decided again every
+			// five minutes for a day, asking the relays each time. It is an
+			// answer: the change needs a person, or to be split.
+			return decision{"escalated", "change_too_large", fmt.Sprintf("%d bytes, the judge reads up to %d", len(diff), maxJudgedDiff)}, nil
+		}
 		if err != nil {
 			return decision{"escalated", "judgment_unavailable", ""}, nil
 		}

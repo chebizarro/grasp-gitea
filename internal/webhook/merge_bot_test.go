@@ -285,6 +285,21 @@ func TestMergeBotJudgmentSwitch(t *testing.T) {
 	}(), After: silent}, time.Now()); err != nil || f.head() != silent {
 		t.Fatalf("not merged once the judge answered: %v, head %s", err, f.head())
 	}
+
+	// A change too large for the judge is not a judge that is away: it is
+	// as large at the next attempt. It is escalated once, as decided, and
+	// not handed back to be decided again.
+	f.judge.verdict, f.judge.err = verdict{}, fmt.Errorf("%w: test", errChangeTooLarge)
+	large := f.commit("e.txt", "e\n", "add e")
+	if _, err := f.submit(f.maintainer, large, nil); err != nil {
+		t.Fatalf("a change too large to judge was handed back for another attempt: %v", err)
+	}
+	if f.head() != silent || !strings.HasPrefix(f.last(), "pending escalated: change_too_large (") {
+		t.Fatalf("too large: head %s, status %q", f.head(), f.last())
+	}
+	if rows, _ := f.bot.st.MergeAttempts(context.Background(), "acme/widget", large); len(rows) != 1 || rows[0].State != "done" {
+		t.Fatalf("a change too large to judge was not recorded as decided: %+v", rows)
+	}
 }
 
 func TestMergeBotReplayAndMissingEvent(t *testing.T) {
@@ -382,7 +397,7 @@ func TestModelJudge(t *testing.T) {
 	if got, err := other.Review(context.Background(), c); err != nil || got.Hold != holdReason("malicious", 0.9, holdMalicious) {
 		t.Fatalf("choice and confidence answer: %+v, %v", got, err)
 	}
-	if _, err := judge.Review(context.Background(), change{Diff: strings.Repeat("x", maxJudgedDiff+1)}); err == nil {
+	if _, err := judge.Review(context.Background(), change{Diff: strings.Repeat("x", maxJudgedDiff+1)}); !errors.Is(err, errChangeTooLarge) {
 		t.Fatal("an oversized change must not be judged as fine")
 	}
 	server.Close()
