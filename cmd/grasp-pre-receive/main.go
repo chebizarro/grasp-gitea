@@ -25,6 +25,7 @@ import (
 	"github.com/sharegap/grasp-gitea/internal/nostrstate"
 	"github.com/sharegap/grasp-gitea/internal/nostrverify"
 	"github.com/sharegap/grasp-gitea/internal/refsnostr"
+	"github.com/sharegap/grasp-gitea/internal/relaydial"
 )
 
 type pushUpdate struct {
@@ -373,7 +374,7 @@ func (f relayEventFetcher) FetchEvent(ctx context.Context, id string) (*nostr.Ev
 	if err != nil {
 		return nil, fmt.Errorf("invalid event id: %w", err)
 	}
-	r, err := nostr.RelayConnect(ctx, f.relayURL, nostr.RelayOptions{})
+	r, err := relaydial.Connect(ctx, f.relayURL, nostr.RelayOptions{})
 	if err != nil {
 		return nil, fmt.Errorf("connect relay: %w", err)
 	}

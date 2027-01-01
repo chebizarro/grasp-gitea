@@ -30,6 +30,7 @@ import (
 	"time"
 
 	"fiatjaf.com/nostr"
+	"github.com/sharegap/grasp-gitea/internal/relaydial"
 )
 
 // Kind is the Nostr event kind for OTEL-compatible metric data points.
@@ -191,7 +192,7 @@ func (e *Emitter) publishToRelays(ctx context.Context, ev *nostr.Event, metricNa
 	var succeeded int
 	for _, relayURL := range e.relayURLs {
 		pubCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
-		conn, connErr := nostr.RelayConnect(pubCtx, relayURL, nostr.RelayOptions{})
+		conn, connErr := relaydial.Connect(pubCtx, relayURL, nostr.RelayOptions{})
 		if connErr != nil {
 			cancel()
 			e.logger.Warn("metric relay connect failed", "relay", relayURL, "metric", metricName, "error", connErr)

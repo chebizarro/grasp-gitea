@@ -15,6 +15,7 @@ import (
 	"golang.org/x/net/idna"
 
 	"github.com/sharegap/grasp-gitea/internal/nostrverify"
+	"github.com/sharegap/grasp-gitea/internal/relaydial"
 )
 
 const (
@@ -141,7 +142,7 @@ func VerifyAffiliationFresh(ctx context.Context, pubkey string, relayURLs []stri
 func fetchProfileEvent(ctx context.Context, pubkey nostr.PubKey, relayURL string) (*nostr.Event, error) {
 	fetchCtx, cancel := context.WithTimeout(ctx, resolveTimeout)
 	defer cancel()
-	relay, err := nostr.RelayConnect(fetchCtx, relayURL, nostr.RelayOptions{})
+	relay, err := relaydial.Connect(fetchCtx, relayURL, nostr.RelayOptions{})
 	if err != nil {
 		return nil, fmt.Errorf("connect to relay %s: %w", relayURL, err)
 	}

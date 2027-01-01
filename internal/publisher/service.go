@@ -24,6 +24,7 @@ import (
 	"github.com/sharegap/grasp-gitea/internal/metrics"
 	"github.com/sharegap/grasp-gitea/internal/nostrstate"
 	"github.com/sharegap/grasp-gitea/internal/policy"
+	"github.com/sharegap/grasp-gitea/internal/relaydial"
 
 	"github.com/sharegap/grasp-gitea/internal/store"
 	"github.com/sharegap/grasp-gitea/internal/telemetry"
@@ -595,7 +596,7 @@ func (s *Service) FetchEvent(ctx context.Context, id string) (*nostr.Event, erro
 	var queried int
 	for _, url := range relayURLs {
 		qCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-		r, err := nostr.RelayConnect(qCtx, url, nostr.RelayOptions{})
+		r, err := relaydial.Connect(qCtx, url, nostr.RelayOptions{})
 		if err != nil {
 			cancel()
 			s.logger.Warn("relay connect failed for fetch", "relay", url, "error", err)
@@ -675,7 +676,7 @@ func (s *Service) publishCounting(ctx context.Context, ev *nostr.Event) (succeed
 
 	for _, url := range relayURLs {
 		pubCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
-		r, err := nostr.RelayConnect(pubCtx, url, nostr.RelayOptions{})
+		r, err := relaydial.Connect(pubCtx, url, nostr.RelayOptions{})
 		if err != nil {
 			cancel()
 			s.logger.Warn("relay connect failed", "relay", url, "error", err)

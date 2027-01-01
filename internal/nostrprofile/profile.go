@@ -13,6 +13,7 @@ import (
 	"fiatjaf.com/nostr"
 
 	"github.com/sharegap/grasp-gitea/internal/nostrverify"
+	"github.com/sharegap/grasp-gitea/internal/relaydial"
 )
 
 // ErrProfileNotFound means no valid kind:0 event was found for the pubkey on
@@ -104,7 +105,7 @@ func fetchSnapshotFromRelay(ctx context.Context, pk nostr.PubKey, relayURL strin
 	fetchCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
 	defer cancel()
 
-	relay, err := nostr.RelayConnect(fetchCtx, relayURL, nostr.RelayOptions{})
+	relay, err := relaydial.Connect(fetchCtx, relayURL, nostr.RelayOptions{})
 	if err != nil {
 		return nil, fmt.Errorf("connect to %s: %w", relayURL, err)
 	}

@@ -20,6 +20,7 @@ import (
 	"github.com/sharegap/grasp-gitea/internal/nostrauthz"
 	"github.com/sharegap/grasp-gitea/internal/nostrstate"
 	"github.com/sharegap/grasp-gitea/internal/nostrverify"
+	"github.com/sharegap/grasp-gitea/internal/relaydial"
 
 	"github.com/sharegap/grasp-gitea/internal/safefetch"
 	"github.com/sharegap/grasp-gitea/internal/store"
@@ -861,7 +862,9 @@ func announcementRelayURLs(announcement *nostr.Event) []string {
 		}
 		urls = append(urls, tag[1:]...)
 	}
-	return uniqueNonEmpty(urls)
+	// An announcement names the relays its author likes; only the fleet's
+	// own are asked.
+	return relaydial.Allowed(uniqueNonEmpty(urls))
 }
 
 func uniqueStateSHAs(ctx context.Context, git gitRunner, repoPath string, state nip34.RepositoryState) []string {
@@ -1056,7 +1059,7 @@ func (execGitRunner) Fetch(ctx context.Context, repoPath string, remoteURL strin
 func queryRelaySync(ctx context.Context, relayURL string, filter nostr.Filter) ([]*nostr.Event, error) {
 	qCtx, cancel := context.WithTimeout(ctx, relayQueryTimeout)
 	defer cancel()
-	r, err := nostr.RelayConnect(qCtx, relayURL, nostr.RelayOptions{})
+	r, err := relaydial.Connect(qCtx, relayURL, nostr.RelayOptions{})
 	if err != nil {
 		return nil, err
 	}

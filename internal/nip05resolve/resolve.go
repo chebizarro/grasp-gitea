@@ -19,6 +19,7 @@ import (
 	"fiatjaf.com/nostr/nip05"
 
 	"github.com/sharegap/grasp-gitea/internal/nostrverify"
+	"github.com/sharegap/grasp-gitea/internal/relaydial"
 	"github.com/sharegap/grasp-gitea/internal/safefetch"
 )
 
@@ -134,7 +135,7 @@ func resolveFromRelay(ctx context.Context, pubkey string, relayURL string) (stri
 	ctx, cancel := context.WithTimeout(ctx, resolveTimeout)
 	defer cancel()
 
-	relay, err := nostr.RelayConnect(ctx, relayURL, nostr.RelayOptions{})
+	relay, err := relaydial.Connect(ctx, relayURL, nostr.RelayOptions{})
 	if err != nil {
 		return "", "", fmt.Errorf("connect to relay %s: %w", relayURL, err)
 	}

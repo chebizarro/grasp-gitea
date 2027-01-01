@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"fiatjaf.com/nostr"
+	"github.com/sharegap/grasp-gitea/internal/relaydial"
 )
 
 // Handler processes a nostr event received from a relay subscription.
@@ -92,7 +93,7 @@ func (s *Subscriber) watchRelay(ctx context.Context, relayURL string) {
 		default:
 		}
 
-		relay, err := nostr.RelayConnect(ctx, relayURL, nostr.RelayOptions{})
+		relay, err := relaydial.Connect(ctx, relayURL, nostr.RelayOptions{})
 		if err != nil {
 			s.logger.Error("failed to connect relay", "relay", relayURL, "error", err)
 			sleepOrDone(ctx, 3*time.Second)

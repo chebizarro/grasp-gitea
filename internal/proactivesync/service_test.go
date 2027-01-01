@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -856,5 +857,16 @@ func TestApplyStateEventInAMergeBotRepositoryOnlyAddsAndAdvances(t *testing.T) {
 	}
 	if got := git.updates[repo+"|refs/tags/v2"]; got != newer {
 		t.Errorf("an existing tag was moved: %s", got)
+	}
+}
+
+func TestAnnouncementRelaysLeaveOutPublicRelays(t *testing.T) {
+	announcement := &nostr.Event{Tags: nostr.Tags{
+		{"relays", "wss://relay.sharegap.net", "wss://nos.lol", "wss://relay.damus.io"},
+		{"relays", "wss://relay.nostr.band", "wss://grasp.sharegap.net"},
+	}}
+	got := announcementRelayURLs(announcement)
+	if want := []string{"wss://relay.sharegap.net", "wss://grasp.sharegap.net"}; !slices.Equal(got, want) {
+		t.Fatalf("relays asked = %v, want %v", got, want)
 	}
 }

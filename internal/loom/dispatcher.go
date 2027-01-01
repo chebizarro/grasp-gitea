@@ -19,6 +19,7 @@ import (
 	"github.com/sharegap/grasp-gitea/internal/cashu"
 	"github.com/sharegap/grasp-gitea/internal/nostrverify"
 	"github.com/sharegap/grasp-gitea/internal/relay"
+	"github.com/sharegap/grasp-gitea/internal/relaydial"
 	"github.com/sharegap/grasp-gitea/internal/store"
 	"github.com/sharegap/grasp-gitea/internal/telemetry"
 
@@ -706,7 +707,7 @@ func (d *Dispatcher) publishToRelays(ctx context.Context, ev *nostr.Event) error
 	var accepted int
 	for _, url := range d.relayURLs {
 		pubCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
-		conn, err := nostr.RelayConnect(pubCtx, url, nostr.RelayOptions{})
+		conn, err := relaydial.Connect(pubCtx, url, nostr.RelayOptions{})
 		if err == nil {
 			err = conn.Publish(pubCtx, *ev)
 			conn.Close()

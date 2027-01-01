@@ -29,6 +29,7 @@ import (
 	"github.com/sharegap/grasp-gitea/internal/nostrstate"
 	"github.com/sharegap/grasp-gitea/internal/nostrverify"
 	"github.com/sharegap/grasp-gitea/internal/refsnostr"
+	"github.com/sharegap/grasp-gitea/internal/relaydial"
 
 	"github.com/sharegap/grasp-gitea/internal/safefetch"
 	"github.com/sharegap/grasp-gitea/internal/store"
@@ -430,7 +431,7 @@ func (r *Reflector) issueStatusAuthorized(ctx context.Context, mapping store.Map
 
 	fetchCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	source, err := nostr.RelayConnect(fetchCtx, relayURL, nostr.RelayOptions{})
+	source, err := relaydial.Connect(fetchCtx, relayURL, nostr.RelayOptions{})
 	if err != nil {
 		return false, fmt.Errorf("%w: query maintainer announcements: %w", nostrauthz.ErrAuthorityUnavailable, err)
 	}

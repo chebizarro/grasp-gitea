@@ -12,10 +12,11 @@ import (
 	"fiatjaf.com/nostr/nip34"
 
 	"github.com/sharegap/grasp-gitea/internal/nostrverify"
+	"github.com/sharegap/grasp-gitea/internal/relaydial"
 )
 
 func FetchLatestRepositoryStateForRepo(ctx context.Context, relayURL string, ownerPubkey string, repoID string) (*nostr.Event, *nip34.RepositoryState, []string, error) {
-	relay, err := nostr.RelayConnect(ctx, relayURL, nostr.RelayOptions{})
+	relay, err := relaydial.Connect(ctx, relayURL, nostr.RelayOptions{})
 	if err != nil {
 		return nil, nil, nil, fmt.Errorf("connect relay: %w", err)
 	}

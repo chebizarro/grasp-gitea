@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"fiatjaf.com/nostr"
+	"github.com/sharegap/grasp-gitea/internal/relaydial"
 )
 
 type RelayChecker struct {
@@ -35,7 +36,7 @@ func (c *RelayChecker) HasAcceptedPRWithTip(ctx context.Context, eventID, tipSHA
 	var queried int
 	for _, relayURL := range c.RelayURLs {
 		qCtx, cancel := context.WithTimeout(ctx, c.timeout())
-		r, err := nostr.RelayConnect(qCtx, relayURL, nostr.RelayOptions{})
+		r, err := relaydial.Connect(qCtx, relayURL, nostr.RelayOptions{})
 		if err != nil {
 			cancel()
 			c.warn("relay connect failed for refs/nostr check", "relay", relayURL, "event_id", eventID, "error", err)
