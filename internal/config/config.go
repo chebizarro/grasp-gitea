@@ -35,17 +35,24 @@ type Config struct {
 	PostgresDSN                string
 	PostgresAllowEmptyTakeover bool
 
-	PubkeyAllowlist        map[string]struct{}
-	ProvisionRateLimit     int
-	HookRelayURL           string
-	HookBinaryPath         string
-	GiteaRepositoriesDir   string
-	EmbeddedRelay          bool
-	EmbeddedRelayPort      int
-	EmbeddedRelayDB        string
-	AdminAPIToken          string
-	AuthEnabled            bool
-	BridgePublicURL        string
+	PubkeyAllowlist      map[string]struct{}
+	ProvisionRateLimit   int
+	HookRelayURL         string
+	HookBinaryPath       string
+	GiteaRepositoriesDir string
+	EmbeddedRelay        bool
+	EmbeddedRelayPort    int
+	EmbeddedRelayDB      string
+	AdminAPIToken        string
+	AuthEnabled          bool
+	BridgePublicURL      string
+	// BridgeProfile* are the fields of the kind 0 the bridge publishes about
+	// itself at start (BRIDGE_PROFILE_NAME, _ABOUT, _PICTURE, _BANNER).
+	// Nothing is published when all four are empty.
+	BridgeProfileName      string
+	BridgeProfileAbout     string
+	BridgeProfilePicture   string
+	BridgeProfileBanner    string
 	ChallengeTTL           time.Duration
 	NIP46TrustedProxyCIDRs []string
 	ProactiveSyncInterval  time.Duration
@@ -203,6 +210,10 @@ func Load() (Config, error) {
 		AdminAPIToken:               strings.TrimSpace(os.Getenv("ADMIN_API_TOKEN")),
 		AuthEnabled:                 boolEnv("AUTH_ENABLED", false),
 		BridgePublicURL:             strings.TrimRight(strings.TrimSpace(os.Getenv("BRIDGE_PUBLIC_URL")), "/"),
+		BridgeProfileName:           strings.TrimSpace(os.Getenv("BRIDGE_PROFILE_NAME")),
+		BridgeProfileAbout:          strings.TrimSpace(os.Getenv("BRIDGE_PROFILE_ABOUT")),
+		BridgeProfilePicture:        strings.TrimSpace(os.Getenv("BRIDGE_PROFILE_PICTURE")),
+		BridgeProfileBanner:         strings.TrimSpace(os.Getenv("BRIDGE_PROFILE_BANNER")),
 		ChallengeTTL:                durationEnv("CHALLENGE_TTL", 5*time.Minute),
 		NIP46TrustedProxyCIDRs:      csvEnv("NIP46_TRUSTED_PROXY_CIDRS"),
 		ProactiveSyncInterval:       normalizeProactiveSyncInterval(durationEnv("PROACTIVE_SYNC_INTERVAL", time.Hour)),

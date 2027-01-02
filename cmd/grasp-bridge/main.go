@@ -619,6 +619,21 @@ func main() {
 		publisherSvc.SetStateHeadExclusions(st.ReflectedHeads)
 	}
 	publisherSvc.SetAdditionalRelayURLs(embeddedRelayURL)
+	if profile := (publisher.BridgeProfile{
+		Name: cfg.BridgeProfileName, About: cfg.BridgeProfileAbout,
+		Picture: cfg.BridgeProfilePicture, Banner: cfg.BridgeProfileBanner,
+	}); !profile.IsEmpty() && publisherSvc.Enabled() {
+		// One attempt at each start; a relay that is down then gets the
+		// profile at the next start. It never holds up or fails the start.
+		go func() {
+			ev, err := publisherSvc.PublishBridgeProfile(ctx, profile)
+			if err != nil {
+				logger.Warn("bridge profile not published", "error", err)
+				return
+			}
+			logger.Info("bridge profile published", "event", ev.ID.Hex(), "pubkey", ev.PubKey.Hex())
+		}()
+	}
 	if cfg.GRASP08Enabled {
 		installPrivatePublisher(admission, publisherSvc, embeddedRelayURL)
 	}
