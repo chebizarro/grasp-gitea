@@ -2,6 +2,8 @@ package hiveci
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -112,5 +114,42 @@ func TestDetectWorkflowsUsesOnlyTheFleetsOwnDirectory(t *testing.T) {
 	write(".hive/workflows/release.yml")
 	if got := detect(); got != ".hive/workflows/release.yml" {
 		t.Errorf(".hive must replace .gitea: got %q", got)
+	}
+}
+
+func TestCommitLineageNamesTheTreeAndTheWorkflowBytes(t *testing.T) {
+	dir := t.TempDir()
+	git := func(args ...string) string {
+		t.Helper()
+		cmd := exec.Command("git", append([]string{"-C", dir, "-c", "user.name=t", "-c", "user.email=t@example.invalid"}, args...)...)
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, out)
+		}
+		return strings.TrimSpace(string(out))
+	}
+	const file = ".github/workflows/release.yml"
+	body := []byte("on: push\njobs: {}\n")
+	if err := os.MkdirAll(filepath.Join(dir, filepath.Dir(file)), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, file), body, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	git("init", "-q")
+	git("add", "-A")
+	git("commit", "-q", "-m", "workflow")
+	commit := git("rev-parse", "HEAD")
+	sum := sha256.Sum256(body)
+
+	tree, digest, err := commitLineage(context.Background(), filepath.Join(dir, ".git"), commit, file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if tree != git("rev-parse", "HEAD^{tree}") || digest != hex.EncodeToString(sum[:]) {
+		t.Fatalf("lineage = %s %s", tree, digest)
+	}
+	if _, _, err := commitLineage(context.Background(), filepath.Join(dir, ".git"), commit, "missing.yml"); err == nil {
+		t.Fatal("a workflow that is not in the commit must be an error")
 	}
 }

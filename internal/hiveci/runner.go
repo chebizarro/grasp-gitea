@@ -335,7 +335,17 @@ func (r *Runner) runForCommit(ctx context.Context, mapping store.Mapping, ev *no
 			continue
 		}
 		if r.remote != nil && r.remote.Enabled() && r.dispatchMode != "local" {
+			tree, workflowDigest, err := commitLineage(ctx, repoPath, commit, workflow)
+			if err != nil {
+				r.logger.Warn("HiveCI did not start a workflow whose lineage it could not read", "repo", mapping.RepoID, "commit", commit, "workflow", workflow, "error", err)
+				continue
+			}
+			releaseMark := ""
+			if ev.Kind == nostr.KindRepositoryState {
+				releaseMark = ev.ID.Hex()
+			}
 			handled, dispatchErr := r.remote.Dispatch(ctx, loom.DispatchRequest{
+				Tree: tree, WorkflowDigest: workflowDigest, ReleaseMark: releaseMark,
 				SourceEventID: ev.ID.Hex(), OwnerPubkey: mapping.Pubkey,
 				Owner: mapping.Owner, RepoName: mapping.RepoName, RepoID: mapping.RepoID,
 				CloneURL:  r.cloneURL(mapping),

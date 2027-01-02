@@ -2,8 +2,11 @@ package hiveci
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"os/exec"
+	"strings"
 
 	"github.com/sharegap/grasp-gitea/internal/graspci/workflow"
 	"gopkg.in/yaml.v3"
@@ -69,4 +72,20 @@ func runsOnPush(ctx context.Context, repoPath, commit, file, branch string) (boo
 		return false, fmt.Errorf("parse workflow %s push trigger: %w", file, err)
 	}
 	return triggers.Matches(workflow.Trigger{Kind: workflow.Push, Ref: "refs/heads/" + branch}), nil
+}
+
+// commitLineage returns the tree the commit holds and the SHA-256 of the
+// workflow file at that commit, so the run event names exactly what was built
+// and by which instructions.
+func commitLineage(ctx context.Context, repoPath, commit, file string) (tree, workflowDigest string, err error) {
+	rawTree, err := exec.CommandContext(ctx, "git", "--git-dir", repoPath, "rev-parse", "--verify", commit+"^{tree}").Output()
+	if err != nil {
+		return "", "", fmt.Errorf("read tree of %s: %w", commit, err)
+	}
+	raw, err := exec.CommandContext(ctx, "git", "--git-dir", repoPath, "show", commit+":"+file).Output()
+	if err != nil {
+		return "", "", fmt.Errorf("read workflow %s: %w", file, err)
+	}
+	sum := sha256.Sum256(raw)
+	return strings.TrimSpace(string(rawTree)), hex.EncodeToString(sum[:]), nil
 }

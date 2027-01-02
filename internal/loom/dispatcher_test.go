@@ -238,7 +238,8 @@ func TestDispatcherPublishesExactlyOne5401AndOne5100(t *testing.T) {
 		tagValue(run.Tags, "commit") != req.CommitSHA || tagValue(run.Tags, "branch") != req.Branch ||
 		tagValue(run.Tags, "trigger") != req.Trigger || tagValue(run.Tags, "triggered-by") != req.TriggeredBy ||
 		tagValue(run.Tags, "workflow") != req.WorkflowPath || tagValue(run.Tags, "publisher") == "" ||
-		tagValue(run.Tags, "t") != "hive-ci" {
+		tagValue(run.Tags, "t") != "hive-ci" || tagValue(run.Tags, "tree") != req.Tree ||
+		tagValue(run.Tags, "workflow-digest") != req.WorkflowDigest || tagValue(run.Tags, "release-mark") != req.ReleaseMark {
 		t.Fatalf("invalid kind-5401 tags: %#v", run.Tags)
 	}
 	secretTag := request.Tags.Find("secret")
@@ -606,6 +607,7 @@ func testDispatchRequest(owner string) DispatchRequest {
 		CloneURL:  "https://git.example/alice/repo.git",
 		CommitSHA: stringsOf('b', 40), WorkflowPath: ".github/workflows/ci.yml",
 		Branch: "main", Trigger: "push", TriggeredBy: owner,
+		Tree: stringsOf('c', 40), WorkflowDigest: stringsOf('d', 64), ReleaseMark: stringsOf('e', 64),
 	}
 }
 

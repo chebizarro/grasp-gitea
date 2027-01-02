@@ -61,6 +61,12 @@ type DispatchRequest struct {
 	Branch        string
 	Trigger       string
 	TriggeredBy   string
+	// Tree, WorkflowDigest and ReleaseMark let a release be traced from the
+	// run event alone: the tree the commit holds, the SHA-256 of the workflow
+	// file at that commit, and the branch-state event that started the run.
+	Tree           string
+	WorkflowDigest string
+	ReleaseMark    string
 }
 
 // DispatchSigner signs as the bridge and performs NIP-44 as that same author.
@@ -452,6 +458,13 @@ func (d *Dispatcher) buildAttempt(ctx context.Context, req DispatchRequest, key,
 		{"commit", req.CommitSHA}, {"branch", req.Branch}, {"trigger", req.Trigger},
 		{"triggered-by", req.TriggeredBy}, {"workflow", req.WorkflowPath},
 		{"publisher", ephemeral.Public().Hex()}, {"t", "hive-ci"},
+	}
+	for _, lineage := range []nostr.Tag{
+		{"tree", req.Tree}, {"workflow-digest", req.WorkflowDigest}, {"release-mark", req.ReleaseMark},
+	} {
+		if lineage[1] != "" {
+			runTags = append(runTags, lineage)
+		}
 	}
 	// TODO: use cascadia-go generated trace tag constants after its otelnostr release.
 	if traceparent != "" {
